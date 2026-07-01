@@ -1,0 +1,123 @@
+# Python bytecode and local caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# R session files
+.Rproj.user/
+.Rhistory
+.RData
+.RDataTmp
+.Ruserdata
+
+# Build and installer outputs
+build/
+dist/
+installer_output/
+*.egg-info/
+
+# Local IDE/editor state
+.idea/
+.vscode/
+.trae/
+.qoder/
+.agents/
+.codex/
+.codex_tmp/
+
+# Runtime caches and user-local settings
+Connect/cache_files/
+Connect/temp_files/
+Connect/storage_settings.json
+storage_settings.json
+*.log
+
+# Analysis outputs, test outputs, and generated result folders
+artifacts/
+outputs/
+gsea_results/
+gsva_results/
+tests/
+design-mockups/
+*_results/
+*_output.txt
+*_result.txt
+*_results.txt
+*_out.txt
+*_err.txt
+*_log.txt
+*_check.txt
+*_check_result.txt
+*_test.txt
+test_*.png
+test_*.py
+test.py
+
+# Large or derived data files not required in the source repository
+Connect/function/only3.gz
+Connect/sql/9606.protein.links_sorted.txt
+Connect/sql/gene2gene.txt
+
+# Local scratch scripts and generated manuscripts/reports
+_*.py
+_*.txt
+check_*.py
+chk*.py
+compile_*.txt
+docx_result.json
+extract*.py
+fix_*.py
+generate_workflow.py
+modify_*.py
+read_docx*.py
+translate_docx.py
+update_*.py
+Gene2DiseaseTools_function_report.txt
+Gene2Disease_workflow.*
+
+# Legacy local projects and one-off analysis inputs
+Rfunction/
+gene2d/
+GeneDiseaseApp.spec
+/3.0.0
+/40.8.0
+/GSEA.txt
+/batch_chr19_gene2disease.py
+/normalized_expression_matrix.csv
+/pathway.txt
+/pathway_*.gmt
+/网络图.png
+/check_output*.txt
+/chk_result*.txt
+/err*.txt
+/test_*.txt
+
+# Non-runtime generated/source art and legacy data kept locally
+Connect/assets/app_icon.*
+Connect/assets/app_icon_*preview.png
+Connect/assets/app_icon_lightbridge.png
+Connect/assets/app_icon_lightbridge_*preview.png
+Connect/assets/app_icon_lightbridge_source.png
+Connect/assets/generate_app_icon.py
+Connect/function/ImData.xlsx
+Connect/function/only3_ensg.txt.gz
+
+# Development extraction/check scripts under the sql resource folder
+Connect/sql/*.py
+Connect/sql/*.r
+Connect/sql/*.R
+Connect/sql/*.csv
+Connect/sql/*.pdf
+Connect/sql/hsa00001.json
+Connect/sql/extracted_pathway_genes.txt
+Connect/sql/go_section.txt
+Connect/sql/pathway_sample*.txt
+Connect/sql/pw_counts*.txt
+Connect/sql/*_output.txt
+Connect/sql/threshold_output.txt
+Connect/sql/youNeed.txt
+Connect/function/convert_gene_ids.py
+Connect/function/txthandle.py
+PACKAGING_INNO_GUIDE.md
+THIRD_PARTY_DEPENDENCIES.md

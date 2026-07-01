@@ -1,0 +1,28 @@
+{
+  "species": [
+    {
+      "name": "Human",
+      "code": "hsa",
+      "kegg_file": "hsa00001_parsed.txt.gz",
+      "builtin": true
+    },
+    {
+      "name": "Mus musculus",
+      "code": "mmu",
+      "kegg_file": "mmu00001.keg",
+      "builtin": false
+    },
+    {
+      "name": "（try）Pan troglodytes",
+      "code": "ptr",
+      "kegg_file": "ptr00001.keg",
+      "builtin": false
+    },
+    {
+      "name": "Pan paniscus (bonobo)",
+      "code": "pps",
+      "kegg_file": "pps00001.keg",
+      "builtin": false
+    }
+  ]
+}
