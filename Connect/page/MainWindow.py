@@ -111,7 +111,7 @@ if function_dir not in sys.path:
 
 # Import visualization modules
 try:
-    from function.vis import plot_volcano, plot_heatmap, plot_two_group_comparison_heatmap, plot_pca, plot_venn, plot_upset, plot_omics_correlation, plot_multiomics_evidence_heatmap, plot_multiomics_priority_plot, plot_network, plot_functional_gene_network, plot_functional_evidence_network, plot_four_method_hub_network, calculate_four_method_hub_scores, plot_bubble, plot_pathway, plot_ridge, plot_ridge_cluster_style, plot_pathway_up_down, plot_chord_diagram, plot_volcano_with_methods, plot_go_classification, plot_volcano_with_three_methods, plot_box, plot_violin, plot_chord_chart, plot_pie, plot_line, plot_bar, plot_multi_pathway, plot_multi_pathway_up_down, plot_multi_chord_diagrams, plot_multi_chord_charts, plot_multi_pie, plot_multi_line, plot_multi_bar, compose_image_panels, update_composer_panel_children, create_pdf_component_figure, split_rgba_visible_components, split_rgba_layout_groups
+    from function.vis import plot_volcano, plot_heatmap, plot_two_group_comparison_heatmap, plot_pca, plot_venn, plot_upset, plot_omics_correlation, plot_multiomics_evidence_heatmap, plot_multiomics_priority_plot, plot_network, plot_functional_gene_network, plot_functional_evidence_network, plot_four_method_hub_network, calculate_four_method_hub_scores, plot_bubble, plot_pathway, plot_ridge, plot_ridge_cluster_style, plot_pathway_up_down, plot_chord_diagram, plot_volcano_with_methods, plot_go_classification, plot_volcano_with_three_methods, plot_box, plot_violin, plot_chord_chart, plot_pie, plot_line, plot_bar, plot_multi_pathway, plot_multi_pathway_up_down, plot_multi_chord_diagrams, plot_multi_chord_charts, plot_multi_pie, plot_multi_line, plot_multi_bar, compose_image_panels, update_composer_panel_children, create_pdf_component_figure, split_rgba_visible_components, split_rgba_layout_groups, save_figure_with_editable_text
     from function.vis import create_patchwork, create_overlay, create_facet
 except ImportError:
     import importlib.util
@@ -150,6 +150,7 @@ except ImportError:
     create_pdf_component_figure = vis_module.create_pdf_component_figure
     split_rgba_visible_components = vis_module.split_rgba_visible_components
     split_rgba_layout_groups = vis_module.split_rgba_layout_groups
+    save_figure_with_editable_text = vis_module.save_figure_with_editable_text
 
 # Try to directly import the statis module
 import sys
@@ -21202,7 +21203,7 @@ class GeneDiseaseApp(QMainWindow):
         output_files = []
         for fmt in formats:
             output_path = os.path.join(task_dir, f'figure_composer.{fmt}')
-            fig.savefig(output_path, bbox_inches='tight', dpi=int(args.get('dpi', 300)))
+            save_figure_with_editable_text(fig, output_path, bbox_inches='tight', dpi=int(args.get('dpi', 300)))
             output_files.append(output_path)
         try:
             plt.close(fig)
@@ -21743,7 +21744,7 @@ class GeneDiseaseApp(QMainWindow):
                 ax.set_title(title or 'Network Pathway Graph - Pathway Association Analysis', fontsize=int(args.get('title_fontsize', 14)))
                 ax.axis('off')
                 fig.tight_layout()
-                fig.savefig(output_path, bbox_inches='tight', dpi=int(args.get('dpi', 300)))
+                save_figure_with_editable_text(fig, output_path, bbox_inches='tight', dpi=int(args.get('dpi', 300)))
             elif plot_type in ('box', 'box_plot'):
                 matrix = self._ai_expression_matrix_from_df(df, gene_col=args.get('gene_col'))
                 conditions = self._ai_parse_conditions_arg(args.get('conditions'))
@@ -37973,7 +37974,7 @@ def custom_plot(inputs, params, output):
             if export_size_inches is not None:
                 original_size_inches = tuple(fig.get_size_inches())
                 fig.set_size_inches(*export_size_inches, forward=False)
-            fig.savefig(file_path, **save_kwargs)
+            save_figure_with_editable_text(fig, file_path, **save_kwargs)
         finally:
             if original_size_inches is not None:
                 try:

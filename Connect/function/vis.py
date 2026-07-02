@@ -5,7 +5,6 @@ import matplotlib
 # matplotlib.use('Agg')  # Commented out to support interactive display
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
-import matplotlib.patheffects as path_effects
 import seaborn as sns
 import networkx as nx
 from matplotlib import font_manager
@@ -13,18 +12,105 @@ import warnings
 import requests
 import os
 import re
+from contextlib import contextmanager
 from adjustText import adjust_text
 
 
+_EDITABLE_TEXT_VECTOR_RCPARAMS = {
+    'pdf.fonttype': 42,
+    'ps.fonttype': 42,
+    'svg.fonttype': 'none',
+}
+
+
+def apply_editable_text_export_settings():
+    """Keep vector-exported text editable in Illustrator and similar editors."""
+    for key, value in _EDITABLE_TEXT_VECTOR_RCPARAMS.items():
+        try:
+            plt.rcParams[key] = value
+        except Exception:
+            pass
+
+
+def _is_vector_output_path(output_path):
+    ext = os.path.splitext(str(output_path or '').lower())[1]
+    return ext in {'.pdf', '.svg', '.eps'}
+
+
+@contextmanager
+def editable_text_export_context(fig=None, output_path=None):
+    """Temporarily protect Matplotlib text from being outlined during vector export."""
+    if not _is_vector_output_path(output_path):
+        yield
+        return
+
+    text_states = []
+    proxy_states = []
+    image_states = []
+    try:
+        import matplotlib.text as mpl_text
+
+        with plt.rc_context(_EDITABLE_TEXT_VECTOR_RCPARAMS):
+            if fig is not None:
+                for text in fig.findobj(match=mpl_text.Text):
+                    try:
+                        text_states.append((text, list(text.get_path_effects())))
+                        text.set_path_effects([])
+                    except Exception:
+                        pass
+                    if getattr(text, '_vis_pdf_text_proxy', False):
+                        try:
+                            proxy_states.append((text, text.get_alpha(), text.get_visible()))
+                            text.set_alpha(1.0)
+                            text.set_visible(True)
+                        except Exception:
+                            pass
+
+                for ax in getattr(fig, 'axes', []):
+                    for image in getattr(ax, 'images', []):
+                        if getattr(image, '_vis_pdf_text_visual_component', False):
+                            try:
+                                image_states.append((image, image.get_visible()))
+                                image.set_visible(False)
+                            except Exception:
+                                pass
+            yield
+    finally:
+        for image, visible in image_states:
+            try:
+                image.set_visible(visible)
+            except Exception:
+                pass
+        for text, alpha, visible in proxy_states:
+            try:
+                text.set_alpha(alpha)
+                text.set_visible(visible)
+            except Exception:
+                pass
+        for text, effects in text_states:
+            try:
+                text.set_path_effects(effects)
+            except Exception:
+                pass
+
+
+def save_figure_with_editable_text(fig, output_path, **savefig_kwargs):
+    """Save a figure while keeping vector text as editable text objects."""
+    with editable_text_export_context(fig, output_path):
+        fig.savefig(output_path, **savefig_kwargs)
+
+
 def _apply_label_halo(label_artists, linewidth=2.2, foreground='white'):
-    """Add a subtle white outline so node labels remain readable on colored nodes."""
+    """Add a subtle readable background without converting text to vector paths."""
     try:
         texts = label_artists.values() if isinstance(label_artists, dict) else label_artists
         for text in texts:
-            text.set_path_effects([
-                path_effects.Stroke(linewidth=linewidth, foreground=foreground),
-                path_effects.Normal(),
-            ])
+            text.set_bbox(dict(
+                boxstyle='round,pad=0.12',
+                facecolor=foreground,
+                edgecolor='none',
+                alpha=0.78,
+            ))
     except Exception:
         pass
 
@@ -182,7 +268,7 @@ def _save_publication_figure(fig, output_path, preferred_dpi=1200, max_pixels=80
     ext = os.path.splitext(str(output_path).lower())[1]
     vector_exts = {'.pdf', '.svg', '.eps'}
     if ext in vector_exts:
-        fig.savefig(output_path, **savefig_kwargs)
+        save_figure_with_editable_text(fig, output_path, **savefig_kwargs)
         fig._saved_dpi = 'vector'
         return
     dpi = int(preferred_dpi or 1200)
@@ -194,11 +280,12 @@ def _save_publication_figure(fig, output_path, preferred_dpi=1200, max_pixels=80
             dpi = max(int(min_dpi), int((float(max_pixels) / area) ** 0.5))
     except Exception:
         dpi = int(preferred_dpi or 1200)
-    fig.savefig(output_path, dpi=dpi, **savefig_kwargs)
+    save_figure_with_editable_text(fig, output_path, dpi=dpi, **savefig_kwargs)
     fig._saved_dpi = dpi
 warnings.filterwarnings('ignore')
 
 # Set high resolution to reduce text aliasing
+apply_editable_text_export_settings()
 plt.rcParams['figure.dpi'] = 150  # Increase display DPI for better effect on high-DPI screens
 plt.rcParams['savefig.dpi'] = 1200  # High DPI for saving to ensure clarity
 plt.rcParams['text.antialiased'] = True  # Text antialiasing
@@ -1016,8 +1103,8 @@ def plot_volcano(pvalue_results, output_path=None, pvalue_threshold=0.05, log2fc
     ax.set_ylim(0, y_max)
     
     # Set labels and title
-    ax.set_xlabel('log$_2$(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log$_{10}$(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_title('Volcano Plot', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     
     # Add threshold text annotations
@@ -1157,8 +1244,8 @@ def plot_volcano_with_methods(pvalue_results, output_path=None, pvalue_threshold
     ax.set_ylim(0, y_max)
     
     # Set labels and title
-    ax.set_xlabel('log$_2$(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log$_{10}$(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_title(f'Volcano Plot - {mark_method}', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     
     # Add threshold lines (only in non-Custom Genes mode or when no genes are selected)
@@ -5640,7 +5727,7 @@ def plot_ridge(pvalue_results, output_path=None, top_n=10, pvalue_threshold=0.05
     axes.set_yticklabels(df_selected['gene_name'].values, fontsize=8, fontfamily='Arial')
     
     # 设置标签和标题
-    axes.set_xlabel('log$_2$(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
+    axes.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
     axes.set_ylabel('')  # 不需要 Y 轴标题，基因名已作为标签
     axes.set_title(custom_title if custom_title else f'Ridge Plot - Top {len(df_selected)} Genes',
                    fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
@@ -6356,7 +6443,7 @@ def plot_multi_ridge(datasets, group_names=None, group_colors=None,
         center_line_kwargs={'color': 'black', 'linestyle': '--', 'alpha': 0.6, 'linewidth': 1, 'zorder': 1}
     )
 
-    ax.set_xlabel('log$_2$(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_ylabel('', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_title(
         custom_title if custom_title else f'Multi-Group Ridge Plot - Top {n_genes} Genes',
@@ -8275,8 +8362,8 @@ def _plot_volcano_default_method(df, output_path, pvalue_threshold, log2fc_thres
     ax.set_ylim(0, y_max)
     
     # Labels and title
-    ax.set_xlabel('log$_2$(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log$_{10}$(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_title(custom_title if custom_title else 'Volcano Plot - Default', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     
     # Threshold text
@@ -8396,8 +8483,8 @@ def _plot_specific_genes_volcano(df, selected_genes, output_path, pvalue_thresho
     ax.set_ylim(0, y_max)
     
     # Labels and title
-    ax.set_xlabel('log$_2$(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log$_{10}$(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
     genes_str = ', '.join(matched_genes[:10])
     if len(matched_genes) > 10:
         genes_str += f'... (+{len(matched_genes)-10} more)'
@@ -8577,8 +8664,8 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
     ax.set_ylim(0, y_max)
     
     # Labels and title
-    ax.set_xlabel('log$_2$(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log$_{10}$(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
     reg_label = f'{regulation_type}' if regulation_type != 'Both' else 'Up/Down'
     ax.set_title(custom_title if custom_title else f'Volcano Plot - Top {top_n} {reg_label} Genes',
                 fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
