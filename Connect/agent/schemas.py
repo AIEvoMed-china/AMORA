@@ -55,12 +55,156 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "additionalProperties": True,
         },
     },
+    "understand_user_request": {
+        "name": "understand_user_request",
+        "description": (
+            "Understand the user's goal, requested outputs, constraints, missing "
+            "information, and suitable Gene2DiseaseTools tool space before any "
+            "data processing. This read-only routing tool does not run analysis, "
+            "generate plots, execute code, or read answer keys."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "user_request": {"type": "string"},
+                "input_files": FILE_PATH_SCHEMA,
+                "task_dir": {"type": "string"},
+                "task_text": {"type": "string"},
+                "force_continue": {"type": "boolean"},
+            },
+            "additionalProperties": True,
+        },
+    },
+    "read_text_file": {
+        "name": "read_text_file",
+        "description": (
+            "Read a small preview from a task instruction text file such as "
+            "question.txt, README.txt, or task.json. This is a read-only task "
+            "understanding tool; it does not inspect table columns, execute "
+            "analysis, generate plots, or read answer key files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "max_chars": {"type": "integer", "default": 20000},
+                "start": {"type": "integer", "default": 0},
+            },
+            "required": ["file_path"],
+            "additionalProperties": True,
+        },
+    },
+    "inspect_task_bundle": {
+        "name": "inspect_task_bundle",
+        "description": (
+            "Inspect a task directory in read-only mode: locate question.txt/"
+            "question.md, README, data files, and excluded answer keys. Use "
+            "this before running BixBench-style task folders."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_dir": {"type": "string"},
+                "max_files": {"type": "integer", "default": 300},
+                "include_text_preview": {"type": "boolean", "default": True},
+                "max_text_chars": {"type": "integer", "default": 6000},
+            },
+            "required": ["task_dir"],
+            "additionalProperties": True,
+        },
+    },
+    "inspect_task_collection": {
+        "name": "inspect_task_collection",
+        "description": (
+            "Inspect a root directory containing one or many task subfolders "
+            "in read-only mode. It automatically discovers child folders with "
+            "question.txt/question.md/task.txt/task.md, previews each question, "
+            "lists per-task data files, and reports excluded answer keys without "
+            "reading them. Use this when the user provides a batch benchmark root "
+            "or asks to handle every subfolder."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_root": {"type": "string"},
+                "task_dir": {"type": "string"},
+                "max_tasks": {"type": "integer", "default": 300},
+                "max_files_per_task": {"type": "integer", "default": 300},
+                "include_text_preview": {"type": "boolean", "default": True},
+                "max_text_chars": {"type": "integer", "default": 2500},
+            },
+            "additionalProperties": True,
+        },
+    },
+    "assess_task_feasibility": {
+        "name": "assess_task_feasibility",
+        "description": (
+            "Read-only feasibility assessment for a task question and local "
+            "data files. It suggests which existing Gene2DiseaseTools tools "
+            "may apply, but does not run calculations or plots."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question_text": {"type": "string"},
+                "task_dir": {"type": "string"},
+                "data_files": FILE_PATH_SCHEMA,
+            },
+            "additionalProperties": True,
+        },
+    },
+    "solve_task_collection": {
+        "name": "solve_task_collection",
+        "description": (
+            "Solve supported tasks in a task collection using constrained local "
+            "Gene2DiseaseTools table operations and the built-in PCA variance "
+            "utility. It first relies on the "
+            "general task-understanding layer, never reads answer keys, writes "
+            "task_answers.csv/xlsx/txt/json, and explicitly marks tasks that "
+            "require external databases, ID mappings, unavailable workflows, "
+            "or extra rules as unsupported."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_root": {"type": "string"},
+                "task_dir": {"type": "string"},
+                "output_dir": {"type": "string"},
+                "max_tasks": {"type": "integer", "default": 500},
+                "max_files_per_task": {"type": "integer", "default": 300},
+            },
+            "additionalProperties": True,
+        },
+    },
+    "inspect_answer_keys_for_solved_tasks": {
+        "name": "inspect_answer_keys_for_solved_tasks",
+        "description": (
+            "After task solving, explicitly review answer_key.json files for "
+            "tasks that already have rows in task_answers.csv/xlsx. This is "
+            "for evaluation and comparison, not for solving. It writes "
+            "answer_key_review.csv/xlsx/txt/json with predicted and official "
+            "answers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_root": {"type": "string"},
+                "task_dir": {"type": "string"},
+                "answers_file": {"type": "string"},
+                "status_filter": {"type": "string", "default": "answered"},
+                "output_dir": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
+    },
     "inspect_table_columns": {
         "name": "inspect_table_columns",
         "description": (
-            "Inspect one CSV/TSV/TXT/XLS/XLSX/GMT table, or merge multiple raw "
-            "expression tables with the same Raw Data Analysis merge behavior, "
-            "then write shape, columns, dtypes, and preview files."
+            "Inspect one CSV/TSV/table-like TXT/XLS/XLSX/GMT data table, or "
+            "merge multiple raw expression tables with the same Raw Data "
+            "Analysis merge behavior, then write shape, columns, dtypes, and "
+            "preview files. Do not use this for question.txt, README.txt, or "
+            "other task-instruction text; use read_text_file instead."
         ),
         "inputSchema": {
             "type": "object",

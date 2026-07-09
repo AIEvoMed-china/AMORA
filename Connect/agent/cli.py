@@ -99,6 +99,108 @@ def cmd_inspect_table(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_read_text(args: argparse.Namespace) -> int:
+    runner = _runner_from_args(args)
+    result = runner.call_tool(
+        "read_text_file",
+        {
+            "file_path": args.file_path,
+            "max_chars": args.max_chars,
+            "start": args.start,
+        },
+        input_files=[args.file_path],
+        user_request=args.user_request or "CLI read task text",
+    )
+    _print(result, args.pretty)
+    return 0
+
+
+def cmd_understand_request(args: argparse.Namespace) -> int:
+    runner = _runner_from_args(args)
+    input_files = args.input_file or []
+    result = runner.call_tool(
+        "understand_user_request",
+        {
+            "user_request": args.request,
+            "input_files": input_files,
+            "task_dir": args.task_dir or "",
+            "task_text": args.task_text or "",
+            "force_continue": args.force_continue,
+        },
+        input_files=input_files + ([args.task_dir] if args.task_dir else []),
+        user_request=args.request,
+    )
+    _print(result, args.pretty)
+    return 0
+
+
+def cmd_inspect_task(args: argparse.Namespace) -> int:
+    runner = _runner_from_args(args)
+    result = runner.call_tool(
+        "inspect_task_bundle",
+        {
+            "task_dir": args.task_dir,
+            "max_files": args.max_files,
+            "include_text_preview": args.include_text_preview,
+            "max_text_chars": args.max_text_chars,
+        },
+        input_files=[args.task_dir],
+        user_request=args.user_request or "CLI inspect task bundle",
+    )
+    _print(result, args.pretty)
+    return 0
+
+
+def cmd_inspect_collection(args: argparse.Namespace) -> int:
+    runner = _runner_from_args(args)
+    result = runner.call_tool(
+        "inspect_task_collection",
+        {
+            "task_root": args.task_root,
+            "max_tasks": args.max_tasks,
+            "max_files_per_task": args.max_files_per_task,
+            "include_text_preview": args.include_text_preview,
+            "max_text_chars": args.max_text_chars,
+        },
+        input_files=[args.task_root],
+        user_request=args.user_request or "CLI inspect task collection",
+    )
+    _print(result, args.pretty)
+    return 0
+
+
+def cmd_solve_collection(args: argparse.Namespace) -> int:
+    runner = _runner_from_args(args)
+    result = runner.call_tool(
+        "solve_task_collection",
+        {
+            "task_root": args.task_root,
+            "max_tasks": args.max_tasks,
+            "max_files_per_task": args.max_files_per_task,
+        },
+        input_files=[args.task_root],
+        user_request=args.user_request or "CLI solve task collection",
+    )
+    _print(result, args.pretty)
+    return 0
+
+
+def cmd_review_answer_keys(args: argparse.Namespace) -> int:
+    runner = _runner_from_args(args)
+    result = runner.call_tool(
+        "inspect_answer_keys_for_solved_tasks",
+        {
+            "task_root": args.task_root,
+            "answers_file": args.answers_file or "",
+            "status_filter": args.status_filter or "answered",
+        },
+        input_files=[args.task_root] + ([args.answers_file] if args.answers_file else []),
+        user_request=args.user_request or "CLI review answer keys for solved tasks",
+    )
+    _print(result, args.pretty)
+    return 0
+
+
 def cmd_auto_analyze(args: argparse.Namespace) -> int:
     runner = _runner_from_args(args)
     tool_args: Dict[str, Any] = {
@@ -169,8 +271,55 @@ def build_parser() -> argparse.ArgumentParser:
 
     inspect_parser = subparsers.add_parser("inspect-table", help="Convenience command for inspect_table_columns.")
     _add_common_args(inspect_parser)
-    inspect_parser.add_argument("file_path", help="Input CSV/TSV/TXT/XLS/XLSX/GMT file.")
+    inspect_parser.add_argument("file_path", help="Input CSV/TSV/table-like TXT/XLS/XLSX/GMT file.")
     inspect_parser.set_defaults(func=cmd_inspect_table)
+
+    understand_parser = subparsers.add_parser("understand-request", help="Understand user requirements before analysis.")
+    _add_common_args(understand_parser)
+    understand_parser.add_argument("request", help="Natural-language user request.")
+    understand_parser.add_argument("--input-file", action="append", help="Input file path. Can be used multiple times.")
+    understand_parser.add_argument("--task-dir", default="", help="Optional task/data directory.")
+    understand_parser.add_argument("--task-text", default="", help="Optional task text already available in the conversation.")
+    understand_parser.add_argument("--force-continue", action="store_true", help="Record that the user explicitly asked to continue despite ambiguity.")
+    understand_parser.set_defaults(func=cmd_understand_request)
+
+    text_parser = subparsers.add_parser("read-text", help="Read question/README/task text in read-only mode.")
+    _add_common_args(text_parser)
+    text_parser.add_argument("file_path", help="Input question.txt, README.txt, task.json, or similar text file.")
+    text_parser.add_argument("--max-chars", type=int, default=20000)
+    text_parser.add_argument("--start", type=int, default=0)
+    text_parser.set_defaults(func=cmd_read_text)
+
+    task_parser = subparsers.add_parser("inspect-task", help="Inspect a task folder in read-only mode.")
+    _add_common_args(task_parser)
+    task_parser.add_argument("task_dir", help="Task directory path.")
+    task_parser.add_argument("--max-files", type=int, default=300)
+    task_parser.add_argument("--include-text-preview", action=argparse.BooleanOptionalAction, default=True)
+    task_parser.add_argument("--max-text-chars", type=int, default=6000)
+    task_parser.set_defaults(func=cmd_inspect_task)
+
+    collection_parser = subparsers.add_parser("inspect-collection", help="Inspect a root containing task subfolders in read-only mode.")
+    _add_common_args(collection_parser)
+    collection_parser.add_argument("task_root", help="Task collection root directory path.")
+    collection_parser.add_argument("--max-tasks", type=int, default=300)
+    collection_parser.add_argument("--max-files-per-task", type=int, default=300)
+    collection_parser.add_argument("--include-text-preview", action=argparse.BooleanOptionalAction, default=True)
+    collection_parser.add_argument("--max-text-chars", type=int, default=2500)
+    collection_parser.set_defaults(func=cmd_inspect_collection)
+
+    solve_collection_parser = subparsers.add_parser("solve-collection", help="Solve supported tasks in a task collection and write task_answers files.")
+    _add_common_args(solve_collection_parser)
+    solve_collection_parser.add_argument("task_root", help="Task collection root directory path.")
+    solve_collection_parser.add_argument("--max-tasks", type=int, default=500)
+    solve_collection_parser.add_argument("--max-files-per-task", type=int, default=300)
+    solve_collection_parser.set_defaults(func=cmd_solve_collection)
+
+    review_keys_parser = subparsers.add_parser("review-answer-keys", help="Review answer_key.json for tasks listed in task_answers.")
+    _add_common_args(review_keys_parser)
+    review_keys_parser.add_argument("task_root", help="Task collection root directory path.")
+    review_keys_parser.add_argument("--answers-file", default="", help="task_answers.csv/xlsx from solve-collection.")
+    review_keys_parser.add_argument("--status-filter", default="answered", help="Only review rows with this status. Default: answered.")
+    review_keys_parser.set_defaults(func=cmd_review_answer_keys)
 
     analyze_parser = subparsers.add_parser("auto-analyze", help="Convenience command for auto_analyze_dataset.")
     _add_common_args(analyze_parser)

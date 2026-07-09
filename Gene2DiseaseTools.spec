@@ -74,6 +74,9 @@ hiddenimports += [
     'agent.headless',
     'agent.mcp_server',
     'agent.schemas',
+    'agent.task_solver',
+    'agent.task_understanding',
+    'function.pca_variance',
     'fitz',
     'pymupdf',
 ]

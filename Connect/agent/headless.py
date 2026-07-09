@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from .schemas import AGENT_TOOL_SCHEMAS, list_tool_schemas
+from .task_understanding import (
+    assess_task_feasibility,
+    inspect_task_bundle,
+    inspect_task_collection,
+    read_text_file,
+    understand_user_request,
+)
 
 
 ProgressCallback = Callable[[str], None]
@@ -25,6 +32,11 @@ SENTINEL_PATHS = {
     "ATTACHED_FILES",
     "ATTACHED_INPUT",
     "ATTACHED_INPUTS",
+    "LAST_QUESTION_FILE",
+    "LAST_TASK_DIR",
+    "LAST_TASK_COLLECTION_ROOT",
+    "LAST_TASK_DIRS",
+    "LAST_TEXT_FILE",
     "LAST_PVALUE_RESULT",
     "LAST_ENRICHMENT_RESULT",
     "LAST_GSEA_RESULT",
@@ -37,12 +49,28 @@ SENTINEL_PATHS = {
 
 
 FILE_ARG_KEYS = {
+    "task_root",
+    "task_dir",
     "file_path",
     "input_file",
     "input_files",
+    "data_files",
+    "question_file",
+    "answers_file",
+    "task_answers_file",
+    "output_dir",
     "gmt_file",
     "pvalue_file",
     "image_files",
+}
+
+
+READ_ONLY_TOOLS = {
+    "understand_user_request",
+    "read_text_file",
+    "inspect_task_bundle",
+    "inspect_task_collection",
+    "assess_task_feasibility",
 }
 
 
@@ -100,6 +128,11 @@ class Gene2DiseaseHeadlessRunner:
                 "summary": f"External Agent call: {name}",
                 "steps": [{"tool": name, "args": arguments}],
             }
+            if name in READ_ONLY_TOOLS:
+                resolved_output_root = output_root if output_root is not None else self.output_root
+                self._validate_plan(plan)
+                self._validate_runtime_paths(plan, input_files or [], resolved_output_root)
+                return self._execute_read_only_plan(plan, input_files=input_files, user_request=user_request)
         return self.execute_plan(
             plan,
             input_files=input_files,
@@ -126,6 +159,9 @@ class Gene2DiseaseHeadlessRunner:
         self._validate_plan(plan)
         resolved_output_root = output_root if output_root is not None else self.output_root
         self._validate_runtime_paths(plan, input_files or [], resolved_output_root)
+
+        if self._plan_is_read_only(plan):
+            return self._execute_read_only_plan(plan, input_files=input_files, user_request=user_request)
 
         progress_events: List[str] = []
         callback = progress_callback or self.progress_callback
@@ -185,6 +221,254 @@ class Gene2DiseaseHeadlessRunner:
         window = mainwindow.GeneDiseaseApp()
         window.hide()
         return window
+
+    def _plan_is_read_only(self, plan: Dict[str, Any]) -> bool:
+        steps = plan.get("steps") or []
+        return bool(steps) and all(
+            isinstance(step, dict) and str(step.get("tool", "")).strip() in READ_ONLY_TOOLS
+            for step in steps
+        )
+
+    def _resolve_read_only_value(self, value: Any, state: Dict[str, Any], input_files: Iterable[str]) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: self._resolve_read_only_value(child, state, input_files)
+                for key, child in value.items()
+            }
+        if isinstance(value, list):
+            return [self._resolve_read_only_value(child, state, input_files) for child in value]
+        if not isinstance(value, str):
+            return value
+        token = value.strip()
+        upper = token.upper()
+        if upper in {"ATTACHED_FILE", "ATTACHED_FILES", "ATTACHED_INPUT", "ATTACHED_INPUTS"}:
+            return self._format_read_only_input_files(input_files)
+        if upper == "LAST_USER_REQUEST":
+            return state.get("last_user_request", "")
+        if upper == "LAST_INPUT_FILES":
+            return state.get("last_input_files", [])
+        if upper == "LAST_TASK_DIR":
+            return state.get("last_task_dir", "")
+        if upper == "LAST_TASK_COLLECTION_ROOT":
+            return state.get("last_task_collection_root", "")
+        if upper == "LAST_TASK_DIRS":
+            return state.get("last_task_dirs", [])
+        if upper == "LAST_QUESTION_FILE":
+            return state.get("last_question_file", "")
+        if upper == "LAST_TEXT_FILE":
+            return state.get("last_text_file", "")
+        if upper == "LAST_TEXT_CONTENT":
+            return state.get("last_text_content", "")
+        return value
+
+    def _format_read_only_input_files(self, input_files: Optional[Iterable[str]]) -> str:
+        normalized = self._normalize_file_list(input_files or [])
+        return ";".join(normalized)
+
+    def _execute_read_only_step(self, tool: str, args: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+        if tool == "understand_user_request":
+            result = understand_user_request(
+                user_request=args.get("user_request") or state.get("last_user_request", ""),
+                input_files=args.get("input_files") or state.get("last_input_files", []),
+                task_dir=args.get("task_dir") or state.get("last_task_dir", ""),
+                task_text=args.get("task_text") or state.get("last_text_content", ""),
+            )
+            state["last_requirement_understanding"] = result
+            collections = (result.get("input_context") or {}).get("task_collections") or []
+            if collections:
+                first_collection = collections[0]
+                state["last_task_collection"] = first_collection
+                state["last_task_collection_root"] = first_collection.get("root_dir", "")
+                state["last_task_dirs"] = [
+                    task.get("task_dir", "")
+                    for task in first_collection.get("tasks") or []
+                    if task.get("task_dir")
+                ]
+            bundles = (result.get("input_context") or {}).get("task_bundles") or []
+            if bundles:
+                first_bundle = bundles[0]
+                state["last_task_dir"] = first_bundle.get("task_dir", state.get("last_task_dir", ""))
+                state["last_question_file"] = first_bundle.get("question_file", state.get("last_question_file", ""))
+                if first_bundle.get("question_preview"):
+                    state["last_text_content"] = first_bundle.get("question_preview", "")
+                state["last_data_files"] = [
+                    item.get("path", "")
+                    for item in first_bundle.get("data_files") or []
+                    if item.get("path")
+                ]
+            return {
+                "message": (
+                    "User request understood: "
+                    f"{(result.get('intent_summary') or {}).get('primary_intent', 'unknown')}."
+                ),
+                "data": result,
+                "files": [],
+                "state_updates": {
+                    "last_requirement_understanding": result,
+                    "last_task_dir": state.get("last_task_dir", ""),
+                    "last_question_file": state.get("last_question_file", ""),
+                    "last_text_content": state.get("last_text_content", ""),
+                    "last_data_files": state.get("last_data_files", []),
+                    "last_task_collection_root": state.get("last_task_collection_root", ""),
+                    "last_task_dirs": state.get("last_task_dirs", []),
+                },
+            }
+
+        if tool == "read_text_file":
+            file_path = args.get("file_path") or state.get("last_question_file") or state.get("last_text_file")
+            result = read_text_file(
+                file_path,
+                max_chars=int(args.get("max_chars") or 20000),
+                start=int(args.get("start") or 0),
+            )
+            state["last_text_file"] = result.get("file_path", "")
+            state["last_text_content"] = result.get("content", "")
+            if str(result.get("file_name", "")).lower().startswith("question."):
+                state["last_question_file"] = result.get("file_path", "")
+            return {
+                "message": f"Read text file: {result.get('file_name')} ({result.get('returned_chars')} chars).",
+                "data": result,
+                "files": [],
+                "state_updates": {
+                    "last_text_file": state.get("last_text_file", ""),
+                    "last_text_content": state.get("last_text_content", ""),
+                    "last_question_file": state.get("last_question_file", ""),
+                },
+            }
+
+        if tool == "inspect_task_bundle":
+            task_dir = args.get("task_dir") or args.get("file_path") or state.get("last_task_dir")
+            result = inspect_task_bundle(
+                task_dir,
+                max_files=int(args.get("max_files") or 300),
+                include_text_preview=bool(args.get("include_text_preview", True)),
+                max_text_chars=int(args.get("max_text_chars") or 6000),
+            )
+            state["last_task_dir"] = result.get("task_dir", "")
+            state["last_question_file"] = result.get("question_file", "")
+            state["last_data_files"] = [item.get("path", "") for item in result.get("data_files") or [] if item.get("path")]
+            if result.get("question_preview"):
+                state["last_text_content"] = result.get("question_preview", "")
+            return {
+                "message": (
+                    f"Inspected task bundle: {result.get('file_count')} file(s), "
+                    f"{len(result.get('data_files') or [])} supported data file(s)."
+                ),
+                "data": result,
+                "files": [],
+                "state_updates": {
+                    "last_task_dir": state.get("last_task_dir", ""),
+                    "last_question_file": state.get("last_question_file", ""),
+                    "last_data_files": state.get("last_data_files", []),
+                    "last_text_content": state.get("last_text_content", ""),
+                },
+            }
+
+        if tool == "inspect_task_collection":
+            task_root = (
+                args.get("task_root")
+                or args.get("task_dir")
+                or args.get("file_path")
+                or state.get("last_task_collection_root")
+                or state.get("last_task_dir")
+            )
+            result = inspect_task_collection(
+                task_root,
+                max_tasks=int(args.get("max_tasks") or 300),
+                max_files_per_task=int(args.get("max_files_per_task") or 300),
+                include_text_preview=bool(args.get("include_text_preview", True)),
+                max_text_chars=int(args.get("max_text_chars") or 2500),
+            )
+            state["last_task_collection"] = result
+            state["last_task_collection_root"] = result.get("root_dir", "")
+            state["last_task_dirs"] = [
+                task.get("task_dir", "")
+                for task in result.get("tasks") or []
+                if task.get("task_dir")
+            ]
+            tasks = result.get("tasks") or []
+            if len(tasks) == 1:
+                first_task = tasks[0]
+                state["last_task_dir"] = first_task.get("task_dir", "")
+                state["last_question_file"] = first_task.get("question_file", "")
+                state["last_data_files"] = [
+                    item.get("path", "")
+                    for item in first_task.get("data_files") or []
+                    if item.get("path")
+                ]
+                if first_task.get("question_preview"):
+                    state["last_text_content"] = first_task.get("question_preview", "")
+            return {
+                "message": (
+                    f"Inspected task collection: {result.get('task_count')} task folder(s), "
+                    f"{result.get('supported_data_count')} supported data file(s), "
+                    f"{result.get('unsupported_file_count')} unsupported file(s)."
+                ),
+                "data": result,
+                "files": [],
+                "state_updates": {
+                    "last_task_collection": result,
+                    "last_task_collection_root": state.get("last_task_collection_root", ""),
+                    "last_task_dirs": state.get("last_task_dirs", []),
+                    "last_task_dir": state.get("last_task_dir", ""),
+                    "last_question_file": state.get("last_question_file", ""),
+                    "last_data_files": state.get("last_data_files", []),
+                    "last_text_content": state.get("last_text_content", ""),
+                },
+            }
+
+        if tool == "assess_task_feasibility":
+            result = assess_task_feasibility(
+                question_text=args.get("question_text") or state.get("last_text_content", ""),
+                task_dir=args.get("task_dir") or state.get("last_task_dir", ""),
+                data_files=args.get("data_files") or state.get("last_data_files", []),
+            )
+            state["last_task_feasibility"] = result
+            return {
+                "message": f"Task feasibility: {result.get('status')}.",
+                "data": result,
+                "files": [],
+                "state_updates": {"last_task_feasibility": result},
+            }
+
+        raise ValueError(f"Unsupported read-only Agent tool: {tool}")
+
+    def _execute_read_only_plan(
+        self,
+        plan: Dict[str, Any],
+        *,
+        input_files: Optional[Iterable[str]] = None,
+        user_request: str = "",
+    ) -> Dict[str, Any]:
+        state: Dict[str, Any] = {
+            "last_user_request": user_request or plan.get("summary", ""),
+            "last_input_files": self._normalize_file_list(input_files or []),
+        }
+        results: List[Dict[str, Any]] = []
+        progress: List[str] = []
+        for index, step in enumerate(plan.get("steps") or [], 1):
+            tool = str(step.get("tool", "")).strip()
+            args = self._resolve_read_only_value(step.get("args") or {}, state, input_files or [])
+            progress.append(f"[{index}/{len(plan.get('steps') or [])}] {tool}")
+            result = self._execute_read_only_step(tool, args, state)
+            state.update(result.get("state_updates", {}))
+            progress.append(result.get("message", f"{tool} completed."))
+            results.append({"tool": tool, "result": result})
+        return {
+            "status": "ok",
+            "task_dir": state.get("last_task_dir", ""),
+            "output_files": [],
+            "visible_output_files": [],
+            "results": results,
+            "progress": progress,
+            "summary": {
+                "plan": plan,
+                "results": results,
+                "output_files": [],
+                "task_dir": state.get("last_task_dir", ""),
+                "read_only": True,
+            },
+        }
 
     def _default_ai_settings(
         self,

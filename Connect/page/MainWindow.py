@@ -58,9 +58,57 @@ def get_resource_path(relative_path):
         base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
 
-# Add parent and current directories to Python path to enable module imports
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'function'))
+# Add project, Connect, and function directories to Python path to enable
+# imports in both source runs and PyInstaller worker threads.
+_CONNECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_PROJECT_ROOT = os.path.dirname(_CONNECT_ROOT)
+for _path in (_PROJECT_ROOT, _CONNECT_ROOT, os.path.join(_CONNECT_ROOT, 'function')):
+    if _path and _path not in sys.path:
+        sys.path.append(_path)
+
+_TASK_UNDERSTANDING_MODULE = None
+_TASK_SOLVER_MODULE = None
+try:
+    from Connect.agent import task_understanding as _TASK_UNDERSTANDING_MODULE
+    from Connect.agent import task_solver as _TASK_SOLVER_MODULE
+except Exception:
+    try:
+        from agent import task_understanding as _TASK_UNDERSTANDING_MODULE
+        from agent import task_solver as _TASK_SOLVER_MODULE
+    except Exception:
+        _TASK_UNDERSTANDING_MODULE = None
+        _TASK_SOLVER_MODULE = None
+
+def _import_task_understanding_attr(attr_name):
+    import importlib
+
+    if _TASK_UNDERSTANDING_MODULE is not None and hasattr(_TASK_UNDERSTANDING_MODULE, attr_name):
+        return getattr(_TASK_UNDERSTANDING_MODULE, attr_name)
+
+    errors = []
+    for module_name in ('Connect.agent.task_understanding', 'agent.task_understanding'):
+        try:
+            module = importlib.import_module(module_name)
+            return getattr(module, attr_name)
+        except Exception as exc:
+            errors.append(f'{module_name}: {exc}')
+    raise ImportError(f'Could not import task_understanding.{attr_name}: ' + ' | '.join(errors))
+
+def _import_task_solver_attr(attr_name):
+    import importlib
+
+    if _TASK_SOLVER_MODULE is not None and hasattr(_TASK_SOLVER_MODULE, attr_name):
+        return getattr(_TASK_SOLVER_MODULE, attr_name)
+
+    errors = []
+    for module_name in ('Connect.agent.task_solver', 'agent.task_solver'):
+        try:
+            module = importlib.import_module(module_name)
+            return getattr(module, attr_name)
+        except Exception as exc:
+            errors.append(f'{module_name}: {exc}')
+    raise ImportError(f'Could not import task_solver.{attr_name}: ' + ' | '.join(errors))
+
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                               QHBoxLayout, QLabel, QLineEdit, QPushButton, 
                               QTextEdit, QTextBrowser, QTabWidget, QFileDialog, QMessageBox,
@@ -1563,9 +1611,11 @@ class FunctionTaskWorker(QThread):
     def run(self):
         try:
             result = self._task(self._progress, self._check_cancelled)
+            self._ai_result_emitted = True
             self.result_signal.emit(result)
         except Exception as e:
             import traceback
+            self._ai_error_emitted = True
             self.error_signal.emit(f"{str(e)}\n{traceback.format_exc()}")
 
 
@@ -14817,6 +14867,7 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_agent_runtime_output_root = ''
         self.ai_agent_runtime_ai_settings = {}
         self.ai_agent_runtime_guidance = []
+        self.ai_agent_execution_active = False
         self.ai_runtime_guidance = []
         self.ai_process_log = []
         self.ai_active_run_id = 0
@@ -15639,10 +15690,14 @@ class GeneDiseaseApp(QMainWindow):
         return project
 
     def _clean_ai_message_for_history(self, message):
+        self._ensure_ai_message_timestamp(message)
         clean = {
             'role': str(message.get('role', 'assistant')),
             'content': str(message.get('content', '') or ''),
         }
+        created_at = str(message.get('created_at', '') or '').strip()
+        if created_at:
+            clean['created_at'] = created_at
         files = [str(path) for path in (message.get('files') or []) if path]
         if files:
             clean['files'] = files
@@ -15650,6 +15705,29 @@ class GeneDiseaseApp(QMainWindow):
         if html_text and len(html_text) <= 250000:
             clean['html'] = html_text
         return clean
+
+    def _current_ai_message_timestamp(self):
+        return time.strftime('%Y-%m-%d %H:%M:%S')
+
+    def _ensure_ai_message_timestamp(self, message):
+        if not isinstance(message, dict):
+            return ''
+        created_at = str(message.get('created_at', '') or '').strip()
+        if not created_at:
+            created_at = str(message.get('timestamp', '') or '').strip()
+        if not created_at:
+            created_at = self._current_ai_message_timestamp()
+            message['created_at'] = created_at
+        return created_at
+
+    def _ai_message_time_label(self, message, role=None):
+        created_at = self._ensure_ai_message_timestamp(message)
+        role = role or (message.get('role', 'assistant') if isinstance(message, dict) else 'assistant')
+        if role == 'user':
+            prefix = '\u53d1\u9001\u65f6\u95f4' if self._ai_prefers_chinese() else 'Sent'
+        else:
+            prefix = '\u5b8c\u6210\u65f6\u95f4' if self._ai_prefers_chinese() else 'Completed'
+        return f'{prefix}: {created_at}' if created_at else ''
 
     def _ai_conversation_title_from_messages(self, messages, fallback='New Conversation'):
         for message in messages or []:
@@ -15975,6 +16053,7 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_agent_plan = None
         self.ai_runtime_guidance = []
         self.ai_agent_runtime_guidance = []
+        self.ai_agent_execution_active = False
         self.ai_process_log = []
         self.ai_current_mode = ''
         self.ai_current_question = ''
@@ -16419,8 +16498,10 @@ class GeneDiseaseApp(QMainWindow):
     def _ai_supported_data_file(self, file_path):
         if not file_path:
             return False
+        if os.path.isdir(file_path):
+            return True
         ext = os.path.splitext(file_path)[1].lower()
-        return ext in ('.csv', '.tsv', '.txt', '.xlsx', '.xls', '.gmt') and os.path.exists(file_path)
+        return ext in ('.csv', '.tsv', '.txt', '.md', '.json', '.xlsx', '.xls', '.gmt') and os.path.exists(file_path)
 
     def _normalize_ai_agent_file_list(self, value):
         if value in (None, ''):
@@ -16460,7 +16541,7 @@ class GeneDiseaseApp(QMainWindow):
             return paths[0]
         return '\n'.join(f'- {path}' for path in paths)
 
-    def _extract_ai_agent_files_from_text(self, text):
+    def _extract_ai_agent_files_from_text_legacy(self, text):
         import re
         candidates = []
         for line in (text or '').splitlines():
@@ -16468,7 +16549,11 @@ class GeneDiseaseApp(QMainWindow):
             if cleaned.lower().startswith('file:'):
                 cleaned = cleaned.split(':', 1)[1].strip().strip('"').strip("'")
             candidates.extend(self._normalize_ai_agent_file_list(cleaned))
-        pattern = r'[A-Za-z]:[\\/][^\r\n"<>|?*]+?\.(?:csv|tsv|txt|xlsx|xls|gmt)'
+        quoted_path_pattern = r'["“”\']([A-Za-z]:[\\/][^"“”\']+)["“”\']'
+        candidates.extend(re.findall(quoted_path_pattern, text or '', flags=re.IGNORECASE))
+        unquoted_path_pattern = r'[A-Za-z]:[\\/][^\r\n"<>|?*，,；;。\s\u4e00-\u9fff]+'
+        candidates.extend(re.findall(unquoted_path_pattern, text or '', flags=re.IGNORECASE))
+        pattern = r'[A-Za-z]:[\\/][^\r\n"<>|?*]+?\.(?:csv|tsv|txt|md|json|xlsx|xls|gmt)'
         candidates.extend(re.findall(pattern, text or '', flags=re.IGNORECASE))
         paths = []
         seen = set()
@@ -16481,6 +16566,103 @@ class GeneDiseaseApp(QMainWindow):
                     seen.add(key)
         return paths
 
+    def _extract_ai_agent_files_from_text(self, text):
+        import re
+
+        text = str(text or '')
+        candidates = []
+
+        def add_candidate(value):
+            value = str(value or '').strip().strip('"').strip("'").strip()
+            if not value:
+                return
+            candidates.append(value)
+            trim_chars = ' \t\r\n.,;:)]}>' + '\u3002\uff0c\uff1b\uff1a\uff09\u3001'
+            trimmed = value.rstrip(trim_chars)
+            if trimmed and trimmed != value:
+                candidates.append(trimmed)
+            if trimmed and not os.path.exists(trimmed):
+                for end in range(len(trimmed) - 1, 2, -1):
+                    prefix = trimmed[:end].rstrip(trim_chars)
+                    if prefix and os.path.exists(prefix):
+                        candidates.append(prefix)
+                        break
+
+        for line in text.splitlines():
+            cleaned = line.strip().strip('"').strip("'")
+            lowered = cleaned.lower()
+            if lowered.startswith('file:///'):
+                cleaned = cleaned[8:].strip().strip('"').strip("'")
+            elif lowered.startswith('file://'):
+                cleaned = cleaned[7:].strip().strip('"').strip("'")
+            elif lowered.startswith('file:'):
+                cleaned = cleaned.split(':', 1)[1].strip().strip('"').strip("'")
+            for item in self._normalize_ai_agent_file_list(cleaned):
+                add_candidate(item)
+
+        quoted_path_pattern = r'["\'\u201c\u201d\u2018\u2019]([A-Za-z]:[\\/][^"\'\u201c\u201d\u2018\u2019\r\n]+)["\'\u201c\u201d\u2018\u2019]'
+        for match in re.findall(quoted_path_pattern, text, flags=re.IGNORECASE):
+            add_candidate(match)
+
+        unquoted_path_pattern = r'[A-Za-z]:[\\/][^\r\n"<>|?*]+'
+        for match in re.findall(unquoted_path_pattern, text, flags=re.IGNORECASE):
+            add_candidate(match)
+
+        file_path_pattern = r'[A-Za-z]:[\\/][^\r\n"<>|?*]+?\.(?:csv|tsv|txt|md|json|xlsx|xls|gmt)'
+        for match in re.findall(file_path_pattern, text, flags=re.IGNORECASE):
+            add_candidate(match)
+
+        paths = []
+        seen = set()
+        for candidate in candidates:
+            candidate = candidate.strip().strip('"').strip("'")
+            if self._ai_supported_data_file(candidate):
+                key = os.path.normcase(os.path.abspath(candidate))
+                if key not in seen:
+                    paths.append(os.path.normpath(candidate))
+                    seen.add(key)
+        return paths
+
+    def _extract_ai_agent_files_from_plan(self, plan):
+        candidates = []
+
+        def visit(value):
+            if isinstance(value, dict):
+                for child in value.values():
+                    visit(child)
+                return
+            if isinstance(value, (list, tuple, set)):
+                for child in value:
+                    visit(child)
+                return
+            if not isinstance(value, str):
+                return
+            token = value.strip()
+            if token.upper() in {
+                'ATTACHED_FILE', 'ATTACHED_FILES', 'ATTACHED_INPUT', 'ATTACHED_INPUTS',
+                'LAST_TASK_DIR', 'LAST_TASK_COLLECTION_ROOT', 'LAST_TASK_DIRS',
+                'LAST_QUESTION_FILE', 'LAST_TEXT_FILE', 'LAST_TABLE_FILE',
+                'LAST_PVALUE_RESULT', 'LAST_ENRICHMENT_RESULT',
+            }:
+                return
+            candidates.extend(self._extract_ai_agent_files_from_text(token))
+            for item in self._normalize_ai_agent_file_list(token):
+                if self._ai_supported_data_file(item):
+                    candidates.append(item)
+
+        visit(plan)
+        paths = []
+        seen = set()
+        for candidate in candidates:
+            if not self._ai_supported_data_file(candidate):
+                continue
+            key = os.path.normcase(os.path.abspath(candidate))
+            if key in seen:
+                continue
+            paths.append(os.path.normpath(candidate))
+            seen.add(key)
+        return paths
+
     def _extract_ai_agent_file_from_text(self, text):
         files = self._extract_ai_agent_files_from_text(text)
         return files[0] if files else ''
@@ -16490,7 +16672,7 @@ class GeneDiseaseApp(QMainWindow):
             self,
             'Select Agent Input File(s)',
             '',
-            'Data Files (*.csv *.tsv *.txt *.xlsx *.xls);;CSV Files (*.csv);;Excel Files (*.xlsx *.xls);;All Files (*)'
+            'Agent Input Files (*.csv *.tsv *.txt *.md *.json *.xlsx *.xls *.gmt);;Data Files (*.csv *.tsv *.xlsx *.xls *.gmt);;Task Text (*.txt *.md *.json);;All Files (*)'
         )
         if file_paths:
             self._set_ai_agent_files(file_paths, insert_into_chat=True)
@@ -16596,6 +16778,16 @@ class GeneDiseaseApp(QMainWindow):
             return say(f'阶段结果：{detail}', f'Step outcome: {detail}')
 
         if lower.startswith('[') and ']' in lower:
+            if 'understand_user_request' in lower:
+                return say('Understanding the user request before data processing.', 'Understanding the user request before data processing.')
+            if 'read_text_file' in lower:
+                return say('Reading task instruction text without running analysis.', 'Reading task instruction text without running analysis.')
+            if 'inspect_task_collection' in lower:
+                return say('Automatically discovering child task folders in read-only mode.', 'Automatically discovering child task folders in read-only mode.')
+            if 'inspect_task_bundle' in lower:
+                return say('Inspecting the task folder in read-only mode.', 'Inspecting the task folder in read-only mode.')
+            if 'assess_task_feasibility' in lower:
+                return say('Matching the task to existing tools without calculations.', 'Matching the task to existing tools without calculations.')
             if 'auto_analyze_dataset' in lower:
                 return say('正在检查数据类型，并自动匹配适合的软件分析和可视化。', 'Inspecting the data type and matching supported analyses and visualizations.')
             if 'inspect_table_columns' in lower:
@@ -16668,6 +16860,7 @@ class GeneDiseaseApp(QMainWindow):
 
     def _begin_ai_run(self):
         self.ai_active_run_id = int(getattr(self, 'ai_active_run_id', 0) or 0) + 1
+        self.ai_agent_execution_active = False
         self.ai_runtime_guidance = []
         self.ai_agent_runtime_guidance = []
         self.ai_process_log = []
@@ -16690,12 +16883,16 @@ class GeneDiseaseApp(QMainWindow):
         return run_id is None or run_id == self._current_ai_run_id()
 
     def _ai_is_busy(self):
+        if getattr(self, 'ai_agent_execution_active', False):
+            return True
         if getattr(self, 'ai_pending_active', False):
             return True
         for attr in ('ai_worker', 'ai_agent_worker'):
             worker = getattr(self, attr, None)
             if worker is not None:
                 try:
+                    if getattr(worker, '_ai_completed', False):
+                        continue
                     worker_run_id = getattr(worker, '_ai_run_id', None)
                     if worker_run_id is not None and worker_run_id != self._current_ai_run_id():
                         continue
@@ -16718,6 +16915,15 @@ class GeneDiseaseApp(QMainWindow):
         if hasattr(self, 'ai_interrupt_btn'):
             self.ai_interrupt_btn.setEnabled(busy)
             self.ai_interrupt_btn.setText('停止' if prefers_cn else 'Stop')
+        if hasattr(self, 'ai_agent_plan_btn'):
+            self.ai_agent_plan_btn.setEnabled(not busy)
+        if hasattr(self, 'ai_agent_run_btn'):
+            has_steps = bool((getattr(self, 'ai_agent_plan', None) or {}).get('steps'))
+            self.ai_agent_run_btn.setEnabled((not busy) and has_steps)
+        if hasattr(self, 'ai_agent_open_btn'):
+            self.ai_agent_open_btn.setEnabled((not busy) and bool(getattr(self, 'ai_agent_output_dir', '')))
+        if hasattr(self, 'ai_agent_copy_btn'):
+            self.ai_agent_copy_btn.setEnabled((not busy) and bool(getattr(self, 'ai_agent_output_dir', '')))
         if hasattr(self, 'ai_clear_btn'):
             self.ai_clear_btn.setEnabled(True)
 
@@ -16879,11 +17085,13 @@ class GeneDiseaseApp(QMainWindow):
         if not self._ai_is_busy():
             return
         self.ai_active_run_id = self._current_ai_run_id() + 1
+        self.ai_agent_execution_active = False
         for attr in ('ai_worker', 'ai_agent_worker'):
             worker = getattr(self, attr, None)
             if worker is None:
                 continue
             try:
+                setattr(worker, '_ai_completed', True)
                 if hasattr(worker, 'cancel'):
                     worker.cancel()
             except Exception:
@@ -16941,6 +17149,10 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_pending_detail = ''
         self.ai_current_mode = ''
         self._refresh_ai_action_buttons()
+        try:
+            self._render_ai_chat()
+        except Exception:
+            pass
 
     def _on_ai_pending_timer(self):
         if getattr(self, 'ai_pending_active', False):
@@ -16964,6 +17176,40 @@ class GeneDiseaseApp(QMainWindow):
         if getattr(self, 'ai_pending_active', False):
             return
         self._refresh_ai_action_buttons()
+
+    def _reset_ai_chat_runtime_state(self, *, cancel_workers=False):
+        self.ai_active_run_id = self._current_ai_run_id() + 1
+        for attr in ('ai_worker', 'ai_agent_worker'):
+            worker = getattr(self, attr, None)
+            if worker is None:
+                continue
+            try:
+                setattr(worker, '_ai_completed', True)
+                if cancel_workers and hasattr(worker, 'cancel'):
+                    worker.cancel()
+            except Exception:
+                pass
+            try:
+                if not worker.isRunning():
+                    setattr(self, attr, None)
+            except Exception:
+                setattr(self, attr, None)
+        self.ai_agent_execution_active = False
+        self.ai_pending_active = False
+        self.ai_pending_dirty = False
+        self.ai_pending_title = ''
+        self.ai_pending_detail = ''
+        if hasattr(self, 'ai_pending_timer'):
+            self.ai_pending_timer.stop()
+        self.ai_current_mode = ''
+        self.ai_current_question = ''
+        self.ai_agent_plan = None
+        self.ai_runtime_guidance = []
+        self.ai_agent_runtime_guidance = []
+        self.ai_process_log = []
+        self.ai_last_visible_process_message = ''
+        self.ai_last_chat_render_at = 0
+        self.ai_last_conversation_signature = ''
 
     def _get_ai_agent_input_file(self):
         return self._format_ai_agent_file_list(self._get_ai_agent_input_files())
@@ -16998,6 +17244,14 @@ class GeneDiseaseApp(QMainWindow):
             'Return ONLY a valid JSON object. Do not use markdown fences. '
             'The application will execute the JSON plan immediately, so make the plan complete and executable. '
             'Use only the white-listed tools from the AI Agent Tools context. '
+            'For every request that may lead to data inspection, analysis, plotting, annotation, integration, or report generation, start with understand_user_request. This requirement-understanding step should summarize the user goal, expected outputs, constraints, missing information, and the allowed Gene2DiseaseTools tool space before processing data. '
+            'Use the read-only task-understanding layer before analysis when the selected input is a task folder, task collection root, instruction text, prompt, README, task description, or task JSON. Task understanding is user-need driven and must not be hard-coded to BixBench, question.txt, or a data folder. If a root directory contains multiple child task folders, call inspect_task_collection and do not ask the user to list subfolders manually. For a single task folder, use inspect_task_bundle, then read_text_file, then assess_task_feasibility. '
+            'When the user asks to complete, solve, answer, execute, run, process, or analyze every task in a collection, plan solve_task_collection after understand_user_request and inspect_task_collection; do not stop at inventory-only scanning. '
+            'When the user later asks to view/check/evaluate answer_key.json, official answers, standard answers, or compare solved results against answer keys, plan inspect_answer_keys_for_solved_tasks instead of rerunning solve_task_collection. '
+            'Requirement understanding and task reading are read-only. They may route work and request clarification, but they must not calculate statistics, generate figures, execute code, or claim results. '
+            'Analysis, plotting, answer-key review, and constrained task solving steps must use only Gene2DiseaseTools built-in tools: solve_task_collection, inspect_answer_keys_for_solved_tasks, auto_analyze_dataset, run_pvalue_analysis, integrate_multiomics_results, run_pathway_enrichment, query_gene_list, search_single_gene, generate_visualization_plot, compose_figure_panels, or create_custom_plot_template. '
+            'Never call inspect_table_columns for question.txt, README.txt, markdown instructions, task.json, or any task-description text. inspect_table_columns is only for actual data tables. '
+            'Do not read answer_key.json, solution files, or target-answer files while solving a task; task bundle inspection may report that they exist but must not use their contents. '
             'Use ATTACHED_FILE for the selected input file(s). When multiple expression files are attached, the Agent merges them with the same gene-index, filename-prefix, horizontal merge behavior used by Data Matrix Analysis. '
             'When multiple transcriptome/proteome/metabolome result tables are attached and the user asks for multi-omics integration, use integrate_multiomics_results instead of merging them as raw expression matrices. '
             'Use last_pvalue_result when a plot should use p-value output from a previous step. '
@@ -17070,7 +17324,7 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_worker.progress_signal.connect(self._on_ai_model_progress)
         self.ai_worker.finished_signal.connect(self._on_ai_agent_plan_ready)
         self.ai_worker.error_signal.connect(self._on_ai_agent_plan_error)
-        self.ai_worker.finished.connect(lambda: self.ai_agent_plan_btn.setEnabled(True) if hasattr(self, 'ai_agent_plan_btn') else None)
+        self.ai_worker.finished.connect(self._refresh_ai_action_buttons)
         self.ai_worker.finished.connect(self._enable_ai_send_if_idle)
         self.ai_worker.start()
 
@@ -17301,21 +17555,145 @@ class GeneDiseaseApp(QMainWindow):
                                 break
         return params
 
+    def _ai_input_paths_look_like_task_context(self, file_paths=None):
+        try:
+            is_task_text_path = _import_task_understanding_attr('is_task_text_path')
+        except Exception:
+            def is_task_text_path(path):
+                return os.path.basename(str(path or '')).lower() in (
+                    'question.txt', 'question.md', 'task.txt', 'task.md',
+                    'readme.txt', 'readme.md',
+                )
+
+        paths = self._normalize_ai_agent_file_list(file_paths if file_paths is not None else self._get_ai_agent_input_files())
+        for path in paths:
+            if os.path.isdir(path):
+                return True
+            name = os.path.basename(str(path or '')).lower()
+            if name in ('task.json', 'readme.txt', 'readme.md', 'answer_key.json', 'answers.json', 'solution.json') or is_task_text_path(path):
+                return True
+        return False
+
+    def _ai_selected_input_looks_like_task_collection(self, file_paths=None):
+        paths = self._normalize_ai_agent_file_list(file_paths if file_paths is not None else self._get_ai_agent_input_files())
+        try:
+            has_task_instruction_file = _import_task_understanding_attr('has_task_instruction_file')
+        except Exception:
+            def has_task_instruction_file(path):
+                task_names = (
+                    'question.txt', 'question.md', 'task.txt', 'task.md',
+                    'prompt.txt', 'prompt.md', 'instructions.txt', 'instructions.md',
+                    'description.txt', 'description.md', 'request.txt', 'request.md',
+                    'readme.txt', 'readme.md',
+                )
+                try:
+                    return any(os.path.isfile(os.path.join(path, name)) for name in task_names)
+                except Exception:
+                    return False
+        for path in paths:
+            if not path or not os.path.isdir(path):
+                continue
+            try:
+                child_task_count = 0
+                for name in os.listdir(path):
+                    child = os.path.join(path, name)
+                    if not os.path.isdir(child):
+                        continue
+                    if has_task_instruction_file(child):
+                        child_task_count += 1
+                        if child_task_count >= 2:
+                            return True
+            except Exception:
+                continue
+        return False
+
+    def _build_ai_task_understanding_plan(self, question=None):
+        try:
+            is_answer_key_path = _import_task_understanding_attr('is_answer_key_path')
+        except Exception:
+            def is_answer_key_path(path):
+                name = os.path.basename(str(path or '')).lower()
+                return name in ('answer_key.json', 'answers.json', 'solution.json')
+
+        selected_files = self._get_ai_agent_input_files()
+        first = selected_files[0] if selected_files else ''
+        if selected_files and self._ai_request_wants_answer_key_review(question):
+            return self._build_ai_answer_key_review_plan(question)
+        if selected_files and self._ai_request_wants_task_solution(question):
+            return self._build_ai_task_collection_solver_plan(question)
+        if self._ai_selected_input_looks_like_task_collection(selected_files):
+            if self._ai_request_wants_task_solution(question):
+                return self._build_ai_task_collection_solver_plan(question)
+            return {
+                'summary': 'Inspect the task collection root and list each child task with its question and data files before any analysis.',
+                'steps': [
+                    {'tool': 'understand_user_request', 'args': {'user_request': question or '', 'input_files': 'ATTACHED_FILE'}},
+                    {'tool': 'inspect_task_collection', 'args': {'task_root': 'ATTACHED_FILE', 'max_tasks': 500, 'max_files_per_task': 300, 'include_text_preview': True, 'max_text_chars': 2500}},
+                ],
+            }
+        if first and os.path.isfile(first):
+            task_dir = os.path.dirname(first)
+            text_source = 'last_question_file' if is_answer_key_path(first) else 'ATTACHED_FILE'
+            return {
+                'summary': 'Read task instructions and assess which existing Gene2DiseaseTools workflows may apply without running analysis.',
+                'steps': [
+                    {'tool': 'understand_user_request', 'args': {'user_request': question or '', 'input_files': 'ATTACHED_FILE', 'task_dir': task_dir}},
+                    {'tool': 'inspect_task_bundle', 'args': {'task_dir': task_dir}},
+                    {'tool': 'read_text_file', 'args': {'file_path': text_source, 'max_chars': 20000}},
+                    {'tool': 'assess_task_feasibility', 'args': {'task_dir': task_dir}},
+                ],
+            }
+        return {
+            'summary': 'Inspect the task folder, read its question text, and assess supported workflows without running analysis.',
+            'steps': [
+                {'tool': 'understand_user_request', 'args': {'user_request': question or '', 'input_files': 'ATTACHED_FILE'}},
+                {'tool': 'inspect_task_bundle', 'args': {'task_dir': 'ATTACHED_FILE'}},
+                {'tool': 'read_text_file', 'args': {'file_path': 'last_question_file', 'max_chars': 20000}},
+                {'tool': 'assess_task_feasibility', 'args': {'task_dir': 'last_task_dir'}},
+            ],
+        }
+
+    def _build_ai_task_collection_solver_plan(self, question=None):
+        return {
+            'summary': 'Understand, inspect, and solve supported tasks in the supplied task collection while clearly marking unsupported tasks.',
+            'steps': [
+                {'tool': 'understand_user_request', 'args': {'user_request': question or '', 'input_files': 'ATTACHED_FILE', 'force_continue': True}},
+                {'tool': 'inspect_task_collection', 'args': {'task_root': 'ATTACHED_FILE', 'max_tasks': 500, 'max_files_per_task': 300, 'include_text_preview': True, 'max_text_chars': 2500}},
+                {'tool': 'solve_task_collection', 'args': {'task_root': 'ATTACHED_FILE', 'max_tasks': 500, 'max_files_per_task': 300}},
+            ],
+        }
+
+    def _build_ai_answer_key_review_plan(self, question=None):
+        return {
+            'summary': 'Review answer_key.json for tasks that already produced computed answers.',
+            'steps': [
+                {'tool': 'understand_user_request', 'args': {'user_request': question or '', 'input_files': 'ATTACHED_FILE', 'force_continue': True}},
+                {'tool': 'inspect_answer_keys_for_solved_tasks', 'args': {'task_root': 'ATTACHED_FILE', 'status_filter': 'answered'}},
+            ],
+        }
+
     def _build_ai_auto_analysis_plan(self, question=None):
+        if self._ai_request_wants_answer_key_review(question):
+            return self._build_ai_answer_key_review_plan(question)
+        if self._ai_input_paths_look_like_task_context():
+            return self._build_ai_task_understanding_plan(question)
         args = {'file_path': 'ATTACHED_FILE'}
         args.update(self._extract_ai_agent_inline_params(question))
+        understand_args = {'user_request': question or '', 'input_files': 'ATTACHED_FILE'}
+        if self._ai_request_insists_on_running(question):
+            args.setdefault('force_continue', True)
+            args.setdefault('assume_if_ambiguous', True)
+            args.setdefault('allow_inferred_groups', True)
+            understand_args.setdefault('force_continue', True)
         selected_files = self._get_ai_agent_input_files()
         if len(selected_files) >= 2 and self._ai_request_wants_multiomics_integration(question):
             return {
                 'summary': 'Integrate the selected transcriptome/proteome/metabolome result tables into reviewable multi-omics candidate tables.',
                 'steps': [
+                    {'tool': 'understand_user_request', 'args': understand_args},
                     {'tool': 'integrate_multiomics_results', 'args': args}
                 ],
             }
-        if self._ai_request_insists_on_running(question):
-            args.setdefault('force_continue', True)
-            args.setdefault('assume_if_ambiguous', True)
-            args.setdefault('allow_inferred_groups', True)
         if self._ai_request_wants_full_downstream(question) or self._is_generic_auto_analysis_request(question):
             args.setdefault('run_downstream', True)
             args.setdefault('top_n', 20)
@@ -17323,17 +17701,149 @@ class GeneDiseaseApp(QMainWindow):
         return {
             'summary': 'Inspect the dataset, choose the safest matching software workflow, generate supported core outputs, and explain the method/parameter choices clearly.',
             'steps': [
+                {'tool': 'understand_user_request', 'args': understand_args},
                 {'tool': 'auto_analyze_dataset', 'args': args}
             ],
         }
 
-    def _should_run_direct_auto_analysis(self, question):
-        return bool(self._get_ai_agent_input_files()) and self._is_generic_auto_analysis_request(question)
+    def _ai_request_mentions_local_execution(self, question):
+        text = (question or '').strip().lower()
+        if not text:
+            return False
+        action_terms = (
+            '\u5b8c\u6210', '\u6267\u884c', '\u8fd0\u884c', '\u5904\u7406',
+            '\u5206\u6790', '\u6279\u91cf', '\u904d\u5386', '\u626b\u63cf',
+            '\u68c0\u67e5', '\u6bcf\u4e2a\u5b50\u6587\u4ef6\u5939',
+            '\u6240\u6709\u4efb\u52a1', '\u5168\u90e8\u4efb\u52a1',
+            'complete', 'execute', 'run', 'process', 'analyze', 'analyse',
+            'batch', 'scan', 'inspect', 'all tasks', 'each subfolder',
+            'every subfolder',
+        )
+        return any(term in text for term in action_terms)
+
+    def _ai_request_wants_task_solution(self, question):
+        text = (question or '').strip().lower()
+        if not text:
+            return False
+        if self._ai_request_wants_answer_key_review(question):
+            return False
+        solve_terms = (
+            '\u5b8c\u6210', '\u6267\u884c', '\u8fd0\u884c', '\u5904\u7406',
+            '\u5206\u6790', '\u8ba1\u7b97', '\u6c42\u89e3', '\u56de\u7b54',
+            '\u7ed9\u51fa\u7b54\u6848', '\u6700\u7ec8\u7b54\u6848',
+            '\u8ba1\u7b97\u7b54\u6848', '\u7b97\u7b54\u6848', '\u7b54\u6848\u8868',
+            '\u7ed9\u7b54\u6848', '\u4ea7\u751f\u7b54\u6848', '\u5b9e\u9645\u8ba1\u7b97',
+            '\u4e0d\u80fd\u8ba1\u7b97', '\u80fd\u4e0d\u80fd\u8ba1\u7b97', '\u4e0d\u80fd\u7b97',
+            '\u80fd\u4e0d\u80fd\u7b97', '\u4e3a\u4ec0\u4e48\u4e0d\u7b97',
+            'complete', 'execute', 'run', 'process', 'analyze', 'analyse',
+            'solve', 'answer', 'compute', 'calculate', 'final answer',
+            'calculate answer', 'compute answer', 'answer table',
+        )
+        inspect_only_terms = (
+            '\u4ec5\u68c0\u67e5', '\u53ea\u68c0\u67e5', '\u4ec5\u626b\u63cf',
+            '\u53ea\u626b\u63cf', '\u5217\u51fa', '\u6574\u7406\u6e05\u5355',
+            'inspect only', 'scan only', 'list only', 'inventory only',
+        )
+        return any(term in text for term in solve_terms) and not any(term in text for term in inspect_only_terms)
+
+    def _ai_request_wants_answer_key_review(self, question):
+        text = (question or '').strip().lower()
+        if not text:
+            return False
+        terms = (
+            'answer_key', 'answer key', 'answer-key', 'ideal_answer',
+            '\u5b98\u65b9\u7b54\u6848', '\u6807\u51c6\u7b54\u6848', '\u53c2\u8003\u7b54\u6848',
+            '\u67e5\u770b\u7b54\u6848', '\u6838\u5bf9\u7b54\u6848', '\u5bf9\u7167\u7b54\u6848',
+            '\u5bf9\u5e94\u7684answer_key', '\u5bf9\u5e94\u7684 answer_key',
+        )
+        return any(term in text for term in terms)
+
+    def _ai_has_previous_task_answer_context(self):
+        try:
+            return bool(self._ai_find_previous_task_answers_file())
+        except Exception:
+            return False
+
+    def _ai_message_contains_windows_path(self, text):
+        import re
+        return bool(re.search(r'[A-Za-z]:[\\/]', text or ''))
+
+    def _should_run_direct_auto_analysis(self, question, file_paths=None):
+        input_files = self._normalize_ai_agent_file_list(file_paths) if file_paths is not None else self._get_ai_agent_input_files()
+        if self._ai_request_wants_answer_key_review(question) and self._ai_has_previous_task_answer_context():
+            return True
+        if not input_files:
+            return False
+        if self._ai_request_wants_answer_key_review(question) and self._ai_input_paths_look_like_task_context(input_files):
+            return True
+        if self._ai_request_wants_task_solution(question) and self._ai_input_paths_look_like_task_context(input_files):
+            return True
+        if self._ai_request_mentions_local_execution(question) or self._is_generic_auto_analysis_request(question):
+            return True
+        return (
+            self._ai_input_paths_look_like_task_context(input_files)
+        )
+
+    def _ai_direct_start_message(self, question):
+        if self._ai_request_wants_answer_key_review(question) and (
+            self._ai_input_paths_look_like_task_context() or self._ai_has_previous_task_answer_context()
+        ):
+            return (
+                '\u6211\u4f1a\u6309\u4f60\u8fd9\u6b21\u7684\u65b0\u6307\u4ee4\u67e5\u770b\u5df2\u5f97\u51fa\u7ed3\u679c\u4efb\u52a1\u5bf9\u5e94\u7684 answer_key.json\uff0c\u5e76\u751f\u6210\u9884\u6d4b\u7b54\u6848\u4e0e\u5b98\u65b9\u7b54\u6848\u7684\u5bf9\u7167\u8868\uff1b\u8fd9\u4e00\u6b65\u4e0d\u4f1a\u91cd\u65b0\u8dd1\u7b2c\u4e00\u6b21\u7684\u6279\u91cf\u6c42\u89e3\u3002'
+                if self._ai_prefers_chinese() else
+                'I will follow this new instruction and review answer_key.json for tasks that already produced answers, generating a predicted-vs-official comparison table instead of rerunning the previous solve task.'
+            )
+        if self._ai_request_wants_task_solution(question) and self._ai_input_paths_look_like_task_context():
+            return (
+                '可以计算。我会按你的指令逐个读取任务说明和本地数据，能在 Gene2DiseaseTools 本地功能空间内复现的任务会直接写出答案；不能计算的任务会在答案表里标明 unsupported 和具体原因，而不是只返回文件清单。'
+                if self._ai_prefers_chinese() else
+                'Yes. I will compute the task answers where the local Gene2DiseaseTools function space can reproduce them, and mark unsupported tasks with concrete reasons instead of only returning a file inventory.'
+            )
+        return (
+            '\u5df2\u8bc6\u522b\u5230\u672c\u5730\u8f93\u5165\uff0c\u6b63\u5728\u542f\u52a8\u672c\u5730 Agent \u5de5\u5177\u6267\u884c\u4efb\u52a1...'
+            if self._ai_prefers_chinese() else
+            'Local input detected. Starting the local Agent tools now...'
+        )
 
     def _normalize_ai_agent_plan_for_request(self, plan, question):
         steps = plan.get('steps') or []
+        if self._ai_request_wants_answer_key_review(question) and self._ai_has_previous_task_answer_context():
+            return self._build_ai_answer_key_review_plan(question)
         if not self._get_ai_agent_input_files():
             return plan
+        if self._ai_input_paths_look_like_task_context():
+            read_only_tools = {'understand_user_request', 'read_text_file', 'inspect_task_bundle', 'inspect_task_collection', 'assess_task_feasibility'}
+            task_execution_tools = {'solve_task_collection', 'inspect_answer_keys_for_solved_tasks'}
+            if (
+                not steps or
+                self._ai_selected_input_looks_like_task_collection() or
+                any(isinstance(step, dict) and step.get('tool') in ('inspect_table_columns', 'auto_analyze_dataset') for step in steps) or
+                not all(isinstance(step, dict) and step.get('tool') in read_only_tools.union(task_execution_tools) for step in steps)
+            ):
+                if self._ai_request_wants_answer_key_review(question):
+                    return self._build_ai_answer_key_review_plan(question)
+                if self._ai_request_wants_task_solution(question):
+                    return self._build_ai_task_collection_solver_plan(question)
+                return self._build_ai_task_understanding_plan(question)
+        execution_tools = {
+            'inspect_table_columns', 'auto_analyze_dataset', 'run_pvalue_analysis',
+            'integrate_multiomics_results', 'generate_visualization_plot',
+            'run_pathway_enrichment', 'query_gene_list', 'search_single_gene',
+            'compose_figure_panels', 'create_custom_plot_template',
+            'solve_task_collection',
+            'inspect_answer_keys_for_solved_tasks',
+        }
+        has_execution_tool = any(isinstance(step, dict) and step.get('tool') in execution_tools for step in steps)
+        has_understanding = any(isinstance(step, dict) and step.get('tool') == 'understand_user_request' for step in steps)
+        if has_execution_tool and not has_understanding:
+            understand_args = {'user_request': question or '', 'input_files': 'ATTACHED_FILE'}
+            if self._ai_request_insists_on_running(question):
+                understand_args['force_continue'] = True
+            steps.insert(0, {
+                'tool': 'understand_user_request',
+                'args': understand_args
+            })
+            plan['steps'] = steps
         if len(self._get_ai_agent_input_files()) >= 2 and self._ai_request_wants_multiomics_integration(question):
             if (
                 not steps or
@@ -17461,6 +17971,7 @@ class GeneDiseaseApp(QMainWindow):
         # Chat-produced Agent plans run immediately. Execution is still limited
         # to white-listed local tools and writes to a fresh task output folder.
         self.ai_current_mode = 'agent_execution'
+        self.ai_agent_execution_active = True
 
         if hasattr(self, 'ai_agent_run_btn'):
             self.ai_agent_run_btn.setEnabled(False)
@@ -17476,6 +17987,36 @@ class GeneDiseaseApp(QMainWindow):
             if self._ai_prefers_chinese() else
             'I am matching the dataset to supported analyses and visualizations now; when possible, I will also expand into downstream figures and result files.'
         )
+        plan_tools = {
+            str(step.get('tool', '')).strip()
+            for step in steps
+            if isinstance(step, dict)
+        }
+        execution_tools = {
+            'auto_analyze_dataset', 'run_pvalue_analysis', 'integrate_multiomics_results',
+            'generate_visualization_plot', 'run_pathway_enrichment', 'query_gene_list',
+            'search_single_gene', 'compose_figure_panels', 'create_custom_plot_template',
+            'solve_task_collection',
+            'inspect_answer_keys_for_solved_tasks',
+        }
+        if 'inspect_answer_keys_for_solved_tasks' in plan_tools:
+            running_text = (
+                '\u6b63\u5728\u6309\u4f60\u7684\u65b0\u6307\u4ee4\u67e5\u770b\u5df2\u5f97\u51fa\u7ed3\u679c\u4efb\u52a1\u5bf9\u5e94\u7684 answer_key.json\uff0c\u5e76\u751f\u6210\u9884\u6d4b\u7b54\u6848\u4e0e\u5b98\u65b9\u7b54\u6848\u7684\u5bf9\u7167\u8868\u3002'
+                if self._ai_prefers_chinese() else
+                'I am reviewing answer_key.json for tasks that already produced answers and generating a predicted-vs-official comparison table.'
+            )
+        elif 'solve_task_collection' in plan_tools:
+            running_text = (
+                '\u6b63\u5728\u6279\u91cf\u7406\u89e3\u5e76\u6c42\u89e3\u4efb\u52a1\u96c6\u5408\uff1a\u53ef\u5728\u672c\u5730 Gene2DiseaseTools \u529f\u80fd\u7a7a\u95f4\u5185\u5b8c\u6210\u7684\u4efb\u52a1\u4f1a\u5199\u5165\u7b54\u6848\u8868\uff0c\u4e0d\u80fd\u5b8c\u6210\u7684\u4f1a\u660e\u786e\u6807\u6ce8\u539f\u56e0\u3002'
+                if self._ai_prefers_chinese() else
+                'I am solving the task collection now. Tasks that can be completed inside the local Gene2DiseaseTools function space will be written to an answer table; unsupported tasks will be labeled with reasons.'
+            )
+        if 'inspect_task_collection' in plan_tools and not plan_tools.intersection(execution_tools):
+            running_text = (
+                '\u6b63\u5728\u53ea\u8bfb\u626b\u63cf\u4efb\u52a1\u96c6\u5408\uff1a\u8bfb\u53d6 question.txt \u548c data \u6587\u4ef6\u6e05\u5355\uff0c\u4f46\u4e0d\u4f1a\u4ea7\u751f\u6bcf\u4e2a\u5b50\u4efb\u52a1\u7684\u6700\u7ec8\u7b54\u6848\u3002'
+                if self._ai_prefers_chinese() else
+                'I am scanning the task collection in read-only mode. This reads question.txt and data-file lists, but it will not produce final answers for each child task.'
+            )
         self.ai_messages.append({'role': 'assistant', 'content': running_text})
         if getattr(self, 'ai_pending_active', False):
             self._update_ai_pending_status(
@@ -17494,13 +18035,65 @@ class GeneDiseaseApp(QMainWindow):
             parent=self
         )
         self.ai_agent_worker._ai_run_id = self._current_ai_run_id()
+        self.ai_agent_worker._ai_completed = False
+        self.ai_agent_worker._ai_result_emitted = False
+        self.ai_agent_worker._ai_error_emitted = False
+        self.ai_agent_payload_received = False
+        self.ai_agent_payload_handled = False
         self.ai_agent_worker.progress_signal.connect(self._on_ai_agent_progress)
         self.ai_agent_worker.result_signal.connect(self._on_ai_agent_execution_result)
         self.ai_agent_worker.error_signal.connect(self._on_ai_agent_execution_error)
-        self.ai_agent_worker.finished.connect(lambda: self.ai_agent_plan_btn.setEnabled(True) if hasattr(self, 'ai_agent_plan_btn') else None)
-        self.ai_agent_worker.finished.connect(lambda: self.ai_agent_run_btn.setEnabled(bool(self.ai_agent_plan)) if hasattr(self, 'ai_agent_run_btn') else None)
-        self.ai_agent_worker.finished.connect(lambda: self.ai_ask_btn.setEnabled(True) if hasattr(self, 'ai_ask_btn') else None)
+        self.ai_agent_worker.finished.connect(self._on_ai_agent_worker_finished)
         self.ai_agent_worker.start()
+        self._refresh_ai_action_buttons()
+
+    def _on_ai_agent_worker_finished(self):
+        worker = self.sender()
+        run_id = getattr(worker, '_ai_run_id', None)
+        if worker is not None:
+            try:
+                setattr(worker, '_ai_completed', True)
+            except Exception:
+                pass
+        QTimer.singleShot(1000, lambda w=worker, r=run_id: self._finalize_ai_agent_worker_if_unhandled(w, r))
+
+    def _finalize_ai_agent_worker_if_unhandled(self, worker=None, run_id=None):
+        if run_id is not None and run_id != self._current_ai_run_id():
+            return
+        if bool(getattr(self, 'ai_agent_payload_handled', False)):
+            self._refresh_ai_action_buttons()
+            return
+        if worker is not None and (
+            getattr(worker, '_ai_result_emitted', False) or getattr(worker, '_ai_error_emitted', False)
+        ):
+            self._append_ai_agent_log('Agent worker returned a payload, but the UI did not finish rendering it.')
+            self.ai_agent_execution_active = False
+            self._stop_ai_pending_status()
+            self.ai_messages.append({
+                'role': 'assistant',
+                'content': (
+                    'Agent 任务已经返回结果，但结果展示阶段没有正常收尾。请打开输出目录查看已生成文件；我也会避免继续显示“运行中”。'
+                    if self._ai_prefers_chinese() else
+                    'The Agent task returned a result, but the UI did not finish rendering it. Open the output folder to inspect generated files; I have cleared the stale running state.'
+                ),
+            })
+            self._render_ai_chat()
+            return
+        if getattr(self, 'ai_agent_execution_active', False):
+            self.ai_agent_execution_active = False
+            self._stop_ai_pending_status()
+            self._append_ai_agent_log('Agent worker finished without a result payload.')
+            self.ai_messages.append({
+                'role': 'assistant',
+                'content': (
+                    'Agent 本地任务已结束，但没有返回标准结果。请查看运行日志或重新发送任务。'
+                    if self._ai_prefers_chinese() else
+                    'The local Agent task ended without a standard result payload. Check the run log or send the task again.'
+                ),
+            })
+            self._render_ai_chat()
+            return
+        self._refresh_ai_action_buttons()
 
     def _default_ai_agent_output_root(self):
         if _IS_FROZEN:
@@ -17591,6 +18184,16 @@ class GeneDiseaseApp(QMainWindow):
             return selected_file
         if not value:
             return selected_file
+        if value == 'last_task_dir':
+            return state.get('last_task_dir') or selected_file
+        if value == 'last_task_collection_root':
+            return state.get('last_task_collection_root') or selected_file
+        if value == 'last_task_dirs':
+            return self._format_ai_agent_file_list(state.get('last_task_dirs') or [])
+        if value == 'last_question_file':
+            return state.get('last_question_file') or selected_file
+        if value == 'last_text_file':
+            return state.get('last_text_file') or state.get('last_question_file') or selected_file
         if value == 'last_pvalue_result':
             return state.get('last_pvalue_result') or selected_file
         if value == 'last_enrichment_result':
@@ -17989,7 +18592,9 @@ class GeneDiseaseApp(QMainWindow):
             return False
         hidden_fragments = (
             'parameters', 'params', 'dataset_profile', 'table_inspection',
-            'gene_query_summary', 'task_summary', 'ai_reproducibility'
+            'gene_query_summary', 'task_summary', 'ai_reproducibility',
+            'task_bundle', 'task_feasibility', 'text_file_read',
+            'requirement_understanding'
         )
         return any(fragment in name for fragment in hidden_fragments)
 
@@ -18294,6 +18899,75 @@ class GeneDiseaseApp(QMainWindow):
 
     def _ai_manual_gui_map(self, tool):
         mapping = {
+            'understand_user_request': {
+                'page': 'AI Assistant requirement understanding',
+                'sections': [
+                    'User goal parsing',
+                    'Requested outputs',
+                    'Missing information',
+                    'Allowed Gene2DiseaseTools tool space',
+                ],
+                'purpose': 'Clarify the user request before any data processing while keeping later analysis and plotting inside Gene2DiseaseTools functions.',
+            },
+            'read_text_file': {
+                'page': 'AI Assistant read-only task understanding',
+                'sections': [
+                    'Task text preview',
+                    'Instruction/question extraction',
+                ],
+                'purpose': 'Read question.txt, README.txt, or similar instruction text without treating it as a data table.',
+            },
+            'inspect_task_bundle': {
+                'page': 'AI Assistant read-only task understanding',
+                'sections': [
+                    'Task folder scan',
+                    'Question file detection',
+                    'Data file inventory',
+                    'Answer-key exclusion',
+                ],
+                'purpose': 'Identify task files and supported data files before choosing any analysis workflow.',
+            },
+            'inspect_task_collection': {
+                'page': 'AI Assistant read-only task understanding',
+                'sections': [
+                    'Task collection root scan',
+                    'Child task folder discovery',
+                    'Per-task question preview',
+                    'Per-task data file inventory',
+                    'Answer-key exclusion',
+                ],
+                'purpose': 'Automatically identify every child task folder in a benchmark-style root directory before choosing which tasks to run.',
+            },
+            'assess_task_feasibility': {
+                'page': 'AI Assistant read-only task understanding',
+                'sections': [
+                    'Question signal detection',
+                    'Data-format support check',
+                    'Recommended existing Agent tools',
+                ],
+                'purpose': 'Decide which existing Gene2DiseaseTools workflows may apply without running calculations or plots.',
+            },
+            'solve_task_collection': {
+                'page': 'AI Assistant constrained task solving',
+                'sections': [
+                    'General task instruction discovery',
+                    'Per-task data inventory',
+                    'Deterministic local table/PCA solvers',
+                    'Unsupported-task reason reporting',
+                    'Answer table export',
+                ],
+                'purpose': 'Solve supported task-folder questions from local data while clearly marking tasks that require unavailable external databases, ID mappings, or unsupported workflows.',
+            },
+            'inspect_answer_keys_for_solved_tasks': {
+                'page': 'AI Assistant answer-key review',
+                'sections': [
+                    'Previous task_answers result table',
+                    'Solved-task selection',
+                    'answer_key.json review',
+                    'Predicted-vs-official comparison export',
+                ],
+                'purpose': 'After task solving, read explicitly requested answer_key.json files for tasks with computed answers and create review tables for evaluation.',
+            },
             'inspect_table_columns': {
                 'page': 'Data Matrix Analysis',
                 'sections': [
@@ -18739,6 +19413,13 @@ class GeneDiseaseApp(QMainWindow):
             display_args.setdefault('include_pathways', True)
             display_args.setdefault('include_go', False)
         key_map = {
+            'understand_user_request': ['user_request', 'input_files', 'task_dir', 'task_text', 'force_continue'],
+            'read_text_file': ['file_path', 'max_chars', 'start'],
+            'inspect_task_bundle': ['task_dir', 'max_files', 'include_text_preview', 'max_text_chars'],
+            'inspect_task_collection': ['task_root', 'task_dir', 'max_tasks', 'max_files_per_task', 'include_text_preview', 'max_text_chars'],
+            'assess_task_feasibility': ['task_dir', 'question_text', 'data_files'],
+            'solve_task_collection': ['task_root', 'task_dir', 'max_tasks', 'max_files_per_task'],
+            'inspect_answer_keys_for_solved_tasks': ['task_root', 'answers_file', 'status_filter'],
             'auto_analyze_dataset': [
                 'file_path', 'top_n', 'fdr_threshold', 'pvalue_threshold',
                 'log2fc_threshold', 'run_downstream', 'downstream_filter',
@@ -18797,6 +19478,20 @@ class GeneDiseaseApp(QMainWindow):
     def _ai_step_reasoning_summary(self, tool, args, index, total, prefer_cn=False):
         args = args or {}
         if prefer_cn:
+            if tool == 'understand_user_request':
+                return f'Step {index}/{total}: I am understanding the user goal, requested outputs, constraints, and missing information before any data processing. Later analysis and plotting must stay inside Gene2DiseaseTools functions.'
+            if tool == 'read_text_file':
+                return f'Step {index}/{total}: I am reading task instruction text only. This does not parse a table, run analysis, generate plots, or read answer keys.'
+            if tool == 'inspect_task_bundle':
+                return f'Step {index}/{total}: I am scanning the task folder in read-only mode to find question text, data files, and excluded answer keys before choosing any workflow.'
+            if tool == 'inspect_task_collection':
+                return f'Step {index}/{total}: I am scanning the task collection root in read-only mode, automatically discovering child task folders, question text, data files, and excluded answer keys before choosing which tasks can run.'
+            if tool == 'assess_task_feasibility':
+                return f'Step {index}/{total}: I am matching the question and data formats to existing Gene2DiseaseTools tools without executing calculations or visualizations.'
+            if tool == 'solve_task_collection':
+                return f'Step {index}/{total}: I am solving supported tasks from discovered instruction text and local data tables. Unsupported tasks will be labeled with the missing dependency or workflow instead of being counted as completed.'
+            if tool == 'inspect_answer_keys_for_solved_tasks':
+                return f'Step {index}/{total}: I am following the latest user instruction to review answer_key.json for tasks that already produced answers, and I will write a comparison table instead of rerunning task solving.'
             if tool == 'inspect_table_columns':
                 return f'第 {index}/{total} 步：我先检查输入表格的列名、数据类型和预览行。这样做是为了确认哪一列是基因/通路/分组信息，哪些列能参与数值分析，避免在不了解数据结构时直接套用统计方法。'
             if tool == 'auto_analyze_dataset':
@@ -18829,6 +19524,20 @@ class GeneDiseaseApp(QMainWindow):
             if tool == 'create_custom_plot_template':
                 return f'第 {index}/{total} 步：这个需求超出内置图像时，我只生成可审查的自定义绘图模板和参数，不直接运行任意代码。这样用户能先检查逻辑，再决定是否执行。'
             return f'第 {index}/{total} 步：我正在调用软件中的对应功能，并会把输入、参数、输出和可复现记录保存到本次任务目录。'
+        if tool == 'understand_user_request':
+            return f'Step {index}/{total}: I am understanding the user goal, requested outputs, constraints, and missing information before any data processing. Later analysis and plotting must stay inside Gene2DiseaseTools functions.'
+        if tool == 'read_text_file':
+            return f'Step {index}/{total}: I am reading task instruction text only. This does not parse a table, run analysis, generate plots, or read answer keys.'
+        if tool == 'inspect_task_bundle':
+            return f'Step {index}/{total}: I am scanning the task folder in read-only mode to find question text, data files, and excluded answer keys before choosing any workflow.'
+        if tool == 'inspect_task_collection':
+            return f'Step {index}/{total}: I am scanning the task collection root in read-only mode, automatically discovering child task folders, question text, data files, and excluded answer keys before choosing which tasks can run.'
+        if tool == 'assess_task_feasibility':
+            return f'Step {index}/{total}: I am matching the question and data formats to existing Gene2DiseaseTools tools without executing calculations or visualizations.'
+        if tool == 'solve_task_collection':
+            return f'Step {index}/{total}: I am solving supported tasks from discovered instruction text and local data tables. Unsupported tasks will be labeled with the missing dependency or workflow instead of being counted as completed.'
+        if tool == 'inspect_answer_keys_for_solved_tasks':
+            return f'Step {index}/{total}: I am reviewing answer_key.json for tasks that already produced answers and writing a predicted-vs-official comparison table.'
         if tool == 'inspect_table_columns':
             return f'Step {index}/{total}: I am checking column names, data types, and preview rows before choosing any calculation. This identifies gene/pathway/group columns and which numeric columns are safe for analysis.'
         if tool == 'auto_analyze_dataset':
@@ -18906,7 +19615,21 @@ class GeneDiseaseApp(QMainWindow):
                     if prefer_cn else
                     'Agent adjustment: If the groups, thresholds, top_n, or downstream setting do not match your intent, add guidance now and I will apply it to later adjustable steps.'
                 )
-            if tool == 'inspect_table_columns':
+            if tool == 'understand_user_request':
+                result = self._ai_tool_understand_user_request(args, state)
+            elif tool == 'read_text_file':
+                result = self._ai_tool_read_text_file(args, state)
+            elif tool == 'inspect_task_bundle':
+                result = self._ai_tool_inspect_task_bundle(args, state)
+            elif tool == 'inspect_task_collection':
+                result = self._ai_tool_inspect_task_collection(args, state)
+            elif tool == 'assess_task_feasibility':
+                result = self._ai_tool_assess_task_feasibility(args, state)
+            elif tool == 'solve_task_collection':
+                result = self._ai_tool_solve_task_collection(args, state, log)
+            elif tool == 'inspect_answer_keys_for_solved_tasks':
+                result = self._ai_tool_inspect_answer_keys_for_solved_tasks(args, state, log)
+            elif tool == 'inspect_table_columns':
                 result = self._ai_tool_inspect_table_columns(args, state)
             elif tool == 'auto_analyze_dataset':
                 result = self._ai_tool_auto_analyze_dataset(args, state, log)
@@ -19023,8 +19746,344 @@ class GeneDiseaseApp(QMainWindow):
             f.write('\n'.join(run_log))
         return summary
 
+    def _ai_tool_understand_user_request(self, args, state):
+        import json
+        understand_user_request = _import_task_understanding_attr('understand_user_request')
+
+        args = args or {}
+        user_request = args.get('user_request') or getattr(self, 'ai_agent_last_question', '') or getattr(self, 'ai_current_question', '')
+        input_files = args.get('input_files') or args.get('file_path') or 'ATTACHED_FILE'
+        resolved_files = self._resolve_ai_agent_file_arg(input_files, state)
+        input_file_list = self._normalize_ai_agent_file_list(resolved_files)
+        task_dir_arg = args.get('task_dir') or ''
+        if task_dir_arg:
+            task_dir_arg = self._resolve_ai_agent_file_arg(task_dir_arg, state)
+            task_paths = self._normalize_ai_agent_file_list(task_dir_arg)
+            task_dir_arg = task_paths[0] if task_paths else task_dir_arg
+        result = understand_user_request(
+            user_request=user_request,
+            input_files=input_file_list,
+            task_dir=task_dir_arg,
+            task_text=args.get('task_text') or state.get('last_text_content', ''),
+        )
+        task_dir = state['task_dir']
+        output_path = self._ai_unique_output_path(os.path.join(task_dir, 'requirement_understanding.json'))
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        txt_path = self._ai_write_readable_record(output_path, result, title='User Requirement Understanding')
+
+        state_updates = {'last_requirement_understanding': result}
+        collections = (result.get('input_context') or {}).get('task_collections') or []
+        if collections:
+            first_collection = collections[0]
+            state_updates.update({
+                'last_task_collection': first_collection,
+                'last_task_collection_root': first_collection.get('root_dir', ''),
+                'last_task_dirs': [item.get('task_dir', '') for item in first_collection.get('tasks') or [] if item.get('task_dir')],
+            })
+        bundles = (result.get('input_context') or {}).get('task_bundles') or []
+        if bundles:
+            first_bundle = bundles[0]
+            state_updates.update({
+                'last_task_dir': first_bundle.get('task_dir', ''),
+                'last_question_file': first_bundle.get('question_file', ''),
+                'last_data_files': [item.get('path', '') for item in first_bundle.get('data_files') or [] if item.get('path')],
+            })
+            if first_bundle.get('question_preview'):
+                state_updates['last_text_content'] = first_bundle.get('question_preview', '')
+        needs_user_input = bool(result.get('needs_user_confirmation')) and not self._ai_bool(args.get('force_continue'), False)
+        missing = (result.get('intent_summary') or {}).get('missing_or_ambiguous_info') or []
+        message = (
+            'Understood user request before data processing: '
+            f'{(result.get("intent_summary") or {}).get("primary_intent", "unknown")}.'
+        )
+        if needs_user_input and missing:
+            message += ' More information is needed before running analysis: ' + '; '.join(map(str, missing))
+        return {
+            'message': message,
+            'files': [output_path, txt_path],
+            'state_updates': state_updates,
+            'needs_user_input': needs_user_input,
+        }
+
+    def _ai_tool_read_text_file(self, args, state):
+        import json
+        read_text_file = _import_task_understanding_attr('read_text_file')
+
+        args = args or {}
+        resolved = self._resolve_ai_agent_file_arg(args.get('file_path') or state.get('last_question_file') or state.get('last_text_file'), state)
+        paths = self._normalize_ai_agent_file_list(resolved)
+        file_path = paths[0] if paths else resolved
+        result = read_text_file(
+            file_path,
+            max_chars=int(args.get('max_chars') or 20000),
+            start=int(args.get('start') or 0),
+        )
+        task_dir = state['task_dir']
+        safe_name = os.path.splitext(os.path.basename(str(result.get('file_path') or 'text_file')))[0] or 'text_file'
+        output_path = self._ai_unique_output_path(os.path.join(task_dir, f'text_file_read_{safe_name}.json'))
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        txt_path = self._ai_write_readable_record(output_path, result, title='Read-Only Task Text')
+        state_updates = {
+            'last_text_file': result.get('file_path', ''),
+            'last_text_content': result.get('content', ''),
+        }
+        if str(result.get('file_name', '')).lower().startswith('question.'):
+            state_updates['last_question_file'] = result.get('file_path', '')
+        return {
+            'message': f'Read task text: {result.get("file_name")} ({result.get("returned_chars")} chars returned).',
+            'files': [output_path, txt_path],
+            'state_updates': state_updates,
+        }
+
+    def _ai_tool_inspect_task_bundle(self, args, state):
+        import json
+        inspect_task_bundle = _import_task_understanding_attr('inspect_task_bundle')
+
+        args = args or {}
+        resolved = self._resolve_ai_agent_file_arg(args.get('task_dir') or args.get('file_path') or 'ATTACHED_FILE', state)
+        paths = self._normalize_ai_agent_file_list(resolved)
+        task_dir_arg = paths[0] if paths else resolved
+        result = inspect_task_bundle(
+            task_dir_arg,
+            max_files=int(args.get('max_files') or 300),
+            include_text_preview=self._ai_bool(args.get('include_text_preview', True), True),
+            max_text_chars=int(args.get('max_text_chars') or 6000),
+        )
+        task_dir = state['task_dir']
+        output_path = self._ai_unique_output_path(os.path.join(task_dir, 'task_bundle_inspection.json'))
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        txt_path = self._ai_write_readable_record(output_path, result, title='Read-Only Task Bundle Inspection')
+        return {
+            'message': (
+                f'Inspected task bundle: {result.get("file_count")} file(s), '
+                f'{len(result.get("data_files") or [])} supported data file(s).'
+            ),
+            'data': result,
+            'files': [output_path, txt_path],
+            'state_updates': {
+                'last_task_dir': result.get('task_dir', ''),
+                'last_question_file': result.get('question_file', ''),
+                'last_data_files': [item.get('path', '') for item in result.get('data_files') or [] if item.get('path')],
+                'last_text_content': result.get('question_preview', '') or state.get('last_text_content', ''),
+                'last_task_bundle': result,
+            },
+        }
+
+    def _ai_tool_inspect_task_collection(self, args, state):
+        import json
+        inspect_task_collection = _import_task_understanding_attr('inspect_task_collection')
+
+        args = args or {}
+        resolved = self._resolve_ai_agent_file_arg(
+            args.get('task_root') or args.get('task_dir') or args.get('file_path') or 'ATTACHED_FILE',
+            state
+        )
+        paths = self._normalize_ai_agent_file_list(resolved)
+        task_root_arg = paths[0] if paths else resolved
+        result = inspect_task_collection(
+            task_root_arg,
+            max_tasks=int(args.get('max_tasks') or 300),
+            max_files_per_task=int(args.get('max_files_per_task') or 300),
+            include_text_preview=self._ai_bool(args.get('include_text_preview', True), True),
+            max_text_chars=int(args.get('max_text_chars') or 2500),
+        )
+        task_dir = state['task_dir']
+        output_path = self._ai_unique_output_path(os.path.join(task_dir, 'task_collection_inspection.json'))
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        txt_path = self._ai_write_readable_record(output_path, result, title='Read-Only Task Collection Inspection')
+
+        tasks = result.get('tasks') or []
+        state_updates = {
+            'last_task_collection': result,
+            'last_task_collection_root': result.get('root_dir', ''),
+            'last_task_dirs': [item.get('task_dir', '') for item in tasks if item.get('task_dir')],
+        }
+        if len(tasks) == 1:
+            first_task = tasks[0]
+            state_updates.update({
+                'last_task_dir': first_task.get('task_dir', ''),
+                'last_question_file': first_task.get('question_file', ''),
+                'last_data_files': [item.get('path', '') for item in first_task.get('data_files') or [] if item.get('path')],
+                'last_text_content': first_task.get('question_preview', '') or state.get('last_text_content', ''),
+            })
+        return {
+            'message': (
+                f'Inspected task collection: {result.get("task_count")} task folder(s), '
+                f'{result.get("supported_data_count")} supported data file(s), '
+                f'{result.get("unsupported_file_count")} unsupported file(s).'
+            ),
+            'data': result,
+            'files': [output_path, txt_path],
+            'state_updates': state_updates,
+        }
+
+    def _ai_tool_solve_task_collection(self, args, state, log):
+        import json
+        solve_task_collection = _import_task_solver_attr('solve_task_collection')
+
+        args = args or {}
+        resolved = self._resolve_ai_agent_file_arg(
+            args.get('task_root') or args.get('task_dir') or args.get('file_path') or state.get('last_task_collection_root') or 'ATTACHED_FILE',
+            state
+        )
+        paths = self._normalize_ai_agent_file_list(resolved)
+        task_root_arg = paths[0] if paths else resolved
+        task_dir = state['task_dir']
+        output_dir = self._ai_output_subdir(task_dir, '02_results')
+        user_request = getattr(self, 'ai_agent_last_question', '') or getattr(self, 'ai_current_question', '')
+        log('Solving task collection with constrained local task solver...')
+        result = solve_task_collection(
+            task_root_arg,
+            user_request=user_request,
+            output_dir=output_dir,
+            max_tasks=int(args.get('max_tasks') or 500),
+            max_files_per_task=int(args.get('max_files_per_task') or 300),
+        )
+        output_path = self._ai_unique_output_path(os.path.join(task_dir, 'task_collection_solution_summary.json'))
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, ensure_ascii=False, indent=2, default=str)
+        txt_path = self._ai_write_readable_record(output_path, result, title='Constrained Task Collection Solver Summary')
+        files = list(result.get('files') or [])
+        files.extend([output_path, txt_path])
+        answered = int(result.get('answered_count') or 0)
+        unsupported = int(result.get('unsupported_count') or 0)
+        errors = int(result.get('error_count') or 0)
+        total = int(result.get('task_count') or 0)
+        return {
+            'message': (
+                f'Solved task collection: {answered}/{total} answered, '
+                f'{unsupported} unsupported, {errors} error(s). '
+                'See task_answers.csv/xlsx/txt for per-task final status.'
+            ),
+            'data': result,
+            'files': files,
+            'state_updates': {
+                'last_task_solution': result,
+                'last_task_solution_files': files,
+                'last_task_collection_root': result.get('task_root', task_root_arg),
+            },
+        }
+
+    def _ai_find_previous_task_answers_file(self):
+        candidates = []
+        previous_output = getattr(self, 'ai_agent_output_dir', '') or ''
+        if previous_output and os.path.isdir(previous_output):
+            direct = os.path.join(previous_output, '02_results', 'task_answers.csv')
+            if os.path.exists(direct):
+                return direct
+            try:
+                for root, _dirs, files in os.walk(previous_output):
+                    if 'task_answers.csv' in files:
+                        candidates.append(os.path.join(root, 'task_answers.csv'))
+            except Exception:
+                pass
+        output_root = self._get_ai_output_root_setting() if hasattr(self, '_get_ai_output_root_setting') else ''
+        if output_root and os.path.isdir(output_root):
+            try:
+                for root, _dirs, files in os.walk(output_root):
+                    if 'task_answers.csv' in files:
+                        candidates.append(os.path.join(root, 'task_answers.csv'))
+            except Exception:
+                pass
+        candidates = [path for path in candidates if os.path.exists(path)]
+        if not candidates:
+            return ''
+        candidates.sort(key=lambda path: os.path.getmtime(path), reverse=True)
+        return candidates[0]
+
+    def _ai_tool_inspect_answer_keys_for_solved_tasks(self, args, state, log):
+        import json
+        inspect_answer_keys_for_solved_tasks = _import_task_solver_attr('inspect_answer_keys_for_solved_tasks')
+
+        args = args or {}
+        resolved = self._resolve_ai_agent_file_arg(
+            args.get('task_root') or args.get('task_dir') or args.get('file_path') or state.get('last_task_collection_root') or 'ATTACHED_FILE',
+            state
+        )
+        paths = self._normalize_ai_agent_file_list(resolved)
+        task_root_arg = paths[0] if paths else resolved
+        answers_file = args.get('answers_file') or args.get('task_answers_file') or state.get('last_task_answers_file') or self._ai_find_previous_task_answers_file()
+        if answers_file:
+            answers_file = self._resolve_ai_agent_file_arg(answers_file, state)
+            answer_paths = self._normalize_ai_agent_file_list(answers_file)
+            answers_file = answer_paths[0] if answer_paths else answers_file
+        task_dir = state['task_dir']
+        output_dir = self._ai_output_subdir(task_dir, '02_results')
+        log('Reviewing answer_key.json for tasks with computed answers...')
+        result = inspect_answer_keys_for_solved_tasks(
+            task_root_arg,
+            answers_file=answers_file,
+            output_dir=output_dir,
+            status_filter=args.get('status_filter') or 'answered',
+        )
+        output_path = self._ai_unique_output_path(os.path.join(task_dir, 'answer_key_review_summary.json'))
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, ensure_ascii=False, indent=2, default=str)
+        txt_path = self._ai_write_readable_record(output_path, result, title='Answer Key Review Summary')
+        files = list(result.get('files') or [])
+        files.extend([output_path, txt_path])
+        count = int(result.get('record_count') or 0)
+        preview = []
+        for item in (result.get('records') or [])[:6]:
+            preview.append(f'{item.get("task_id", "")}: predicted={item.get("predicted_answer", "")}; ideal={item.get("ideal_answer", "")}')
+        message = f'Reviewed answer_key.json for {count} answered task(s).'
+        if preview:
+            message += ' ' + ' | '.join(preview)
+        return {
+            'message': message,
+            'data': result,
+            'files': files,
+            'state_updates': {
+                'last_answer_key_review': result,
+                'last_answer_key_review_files': files,
+                'last_task_answers_file': result.get('answers_file', answers_file),
+            },
+        }
+
+    def _ai_tool_assess_task_feasibility(self, args, state):
+        import json
+        assess_task_feasibility = _import_task_understanding_attr('assess_task_feasibility')
+
+        args = args or {}
+        task_dir_arg = args.get('task_dir') or state.get('last_task_dir', '')
+        if task_dir_arg:
+            task_dir_arg = self._resolve_ai_agent_file_arg(task_dir_arg, state)
+            task_paths = self._normalize_ai_agent_file_list(task_dir_arg)
+            task_dir_arg = task_paths[0] if task_paths else task_dir_arg
+        data_files = args.get('data_files') or state.get('last_data_files', [])
+        if isinstance(data_files, str):
+            data_files = self._normalize_ai_agent_file_list(self._resolve_ai_agent_file_arg(data_files, state))
+        result = assess_task_feasibility(
+            question_text=args.get('question_text') or state.get('last_text_content', ''),
+            task_dir=task_dir_arg,
+            data_files=data_files,
+        )
+        task_dir = state['task_dir']
+        output_path = self._ai_unique_output_path(os.path.join(task_dir, 'task_feasibility.json'))
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        txt_path = self._ai_write_readable_record(output_path, result, title='Read-Only Task Feasibility Assessment')
+        return {
+            'message': f'Task feasibility assessment completed: {result.get("status")}.',
+            'files': [output_path, txt_path],
+            'state_updates': {'last_task_feasibility': result},
+        }
+
     def _ai_tool_inspect_table_columns(self, args, state):
         import json
+        is_task_text_path = _import_task_understanding_attr('is_task_text_path')
+
+        resolved = self._resolve_ai_agent_file_arg((args or {}).get('file_path'), state)
+        for path in self._normalize_ai_agent_file_list(resolved):
+            if os.path.isfile(path) and is_task_text_path(path):
+                raise ValueError(
+                    f'{os.path.basename(path)} is a task instruction text file. '
+                    'Use read_text_file for question/README text, then inspect_table_columns only for data tables.'
+                )
         file_path, df, source_files = self._prepare_ai_agent_table_input((args or {}).get('file_path'), state)
         task_dir = state['task_dir']
         inspection = {
@@ -22381,6 +23440,21 @@ def custom_plot(inputs, params, output):
         name = os.path.basename(str(file_path or '')).lower()
         ext = os.path.splitext(name)[1]
 
+        if name.startswith('task_answers'):
+            return (
+                'Task Answer Table',
+                '逐任务最终状态表：包含 task_id、answered/unsupported/error 状态、答案、证据、使用文件和不能完成的原因。'
+                if prefer_cn else
+                'Per-task final status table with task_id, answered/unsupported/error status, answer, evidence, files used, and unsupported reasons.'
+            )
+        if name.startswith('answer_key_review'):
+            return (
+                'Answer Key Review',
+                '已得出结果任务的预测答案与 answer_key.json 官方答案对照表，用于评价 Agent 答案是否正确。'
+                if prefer_cn else
+                'Comparison of predicted answers against official answer_key.json values for tasks that produced answers.'
+            )
+
         if name.startswith('ai_guide_'):
             for info in self._ai_guide_screenshot_catalog().values():
                 if name == str(info.get('filename', '')).lower():
@@ -23252,6 +24326,7 @@ def custom_plot(inputs, params, output):
         import html
         if not lines:
             return ''
+
         parts = [
             f'<div style="font-size:15px; font-weight:700; color:#1f3554; margin:14px 0 7px 0;">{html.escape(title)}</div>',
             '<div style="border:1px solid #d7e2ef; background:#fbfdff; padding:8px 10px; margin-bottom:8px;">',
@@ -23368,6 +24443,10 @@ def custom_plot(inputs, params, output):
                 overview_lines.append('Gene-level changes were summarized at pathway level to identify coordinated biological signals.')
             if image_files:
                 overview_lines.append(f'{len(image_files)} supported figure file(s) were generated; each figure is annotated with purpose, reading guide, and interpretation limits.')
+
+        natural_summary = self._ai_natural_completion_summary(summary)
+        if natural_summary:
+            overview_lines = list(str(natural_summary).splitlines()) + overview_lines
 
         if needs_user_input and overview_lines:
             overview_lines[0] = (
@@ -23509,6 +24588,13 @@ def custom_plot(inputs, params, output):
         tools = [item.get('tool') for item in results if isinstance(item, dict)]
         files = [path for path in summary.get('output_files', []) if path and os.path.exists(path)]
         lines = []
+        if 'solve_task_collection' in tools:
+            if prefer_cn:
+                lines.append('- 任务求解: 本次不是只读扫描；软件已经逐个子任务尝试计算答案，并把 answered、unsupported、error 状态写入 task_answers 结果表。')
+                lines.append('- 结果边界: answered 表示当前本地 Gene2DiseaseTools 功能空间内已得到可复现答案；unsupported 表示需要外部数据库、ID 映射、未启用的统计流程或额外规则，不能算作已完成。')
+            else:
+                lines.append('- Task solving: This run did more than scan files. It attempted each child task and wrote answered, unsupported, and error statuses into task_answers result files.')
+                lines.append('- Result boundary: answered means a reproducible local result was computed; unsupported means the task requires an external database, ID mapping, unavailable workflow, or extra rule.')
         if prefer_cn:
             if 'auto_analyze_dataset' in tools:
                 lines.append('- 本次任务性质: 这是一次自动初筛式分析。它会把已经实际执行的步骤讲清楚，但不会把未运行的富集、注释或网络分析写成结论。')
@@ -23547,12 +24633,233 @@ def custom_plot(inputs, params, output):
                 break
         return lines
 
+    def _ai_natural_completion_summary_legacy(self, summary):
+        results = summary.get('results', []) if isinstance(summary, dict) else []
+        prefer_cn = self._ai_prefers_chinese()
+        lines = []
+
+        for item in results:
+            if not isinstance(item, dict) or item.get('tool') != 'inspect_task_collection':
+                continue
+            result = item.get('result') or {}
+            data = result.get('data') or (result.get('state_updates') or {}).get('last_task_collection') or {}
+            if not isinstance(data, dict):
+                continue
+            tasks = data.get('tasks') or []
+            if prefer_cn:
+                lines.append(
+                    f'已完成任务集合检查：发现 {data.get("task_count", len(tasks))} 个子任务，'
+                    f'{data.get("supported_data_count", 0)} 个可读取数据文件，'
+                    f'{data.get("unsupported_file_count", 0)} 个暂不支持格式文件。'
+                )
+                if data.get('answer_key_task_count'):
+                    lines.append('答案文件只检测到存在，没有读取内容。')
+                lines.append('任务完成列表：')
+                for task in tasks[:20]:
+                    tool_text = ', '.join(task.get('recommended_tools') or [])
+                    lines.append(
+                        f'- {task.get("task_id", "task")}: '
+                        f'{task.get("supported_data_count", 0)} 个数据文件；'
+                        f'建议工具：{tool_text or "需进一步判断"}'
+                    )
+                if len(tasks) > 20:
+                    lines.append(f'- 其余 {len(tasks) - 20} 个任务已写入输出报告。')
+            else:
+                lines.append(
+                    f'Task collection inspection completed: {data.get("task_count", len(tasks))} task folders, '
+                    f'{data.get("supported_data_count", 0)} supported data files, '
+                    f'{data.get("unsupported_file_count", 0)} unsupported files.'
+                )
+                if data.get('answer_key_task_count'):
+                    lines.append('Answer-key files were detected but not read.')
+                lines.append('Completed task list:')
+                for task in tasks[:20]:
+                    tool_text = ', '.join(task.get('recommended_tools') or [])
+                    lines.append(
+                        f'- {task.get("task_id", "task")}: '
+                        f'{task.get("supported_data_count", 0)} data file(s); '
+                        f'recommended tools: {tool_text or "needs review"}'
+                    )
+                if len(tasks) > 20:
+                    lines.append(f'- {len(tasks) - 20} more task(s) are written in the output report.')
+            return '\n'.join(lines)
+
+        completed = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            result = item.get('result') or {}
+            message = result.get('message') if isinstance(result, dict) else ''
+            tool = item.get('tool', 'tool')
+            if message:
+                completed.append(f'- {tool}: {message}')
+        if not completed:
+            return ''
+        heading = '已完成步骤：' if prefer_cn else 'Completed steps:'
+        return heading + '\n' + '\n'.join(completed[:12])
+
+    def _ai_natural_completion_summary(self, summary):
+        results = summary.get('results', []) if isinstance(summary, dict) else []
+        prefer_cn = self._ai_prefers_chinese()
+
+        for item in results:
+            if not isinstance(item, dict) or item.get('tool') != 'solve_task_collection':
+                continue
+            result = item.get('result') or {}
+            data = result.get('data') or (result.get('state_updates') or {}).get('last_task_solution') or {}
+            if not isinstance(data, dict):
+                continue
+            tasks = data.get('tasks') or []
+            answered = int(data.get('answered_count') or 0)
+            unsupported = int(data.get('unsupported_count') or 0)
+            errors = int(data.get('error_count') or 0)
+            total = int(data.get('task_count') or len(tasks))
+            answered_tasks = [task for task in tasks if task.get('status') == 'answered']
+            lines = []
+            if prefer_cn:
+                lines.append(f'已按你的指令计算任务答案：{answered}/{total} 个任务得到本地可复现答案，{unsupported} 个任务标记为 unsupported，{errors} 个任务异常。')
+                if answered_tasks:
+                    lines.append('已计算出的答案：')
+                    for task in answered_tasks[:12]:
+                        lines.append(f'- {task.get("task_id", "task")}: {task.get("answer", "")}（{task.get("method", "")}）')
+                if unsupported:
+                    lines.append('未支持的任务没有被算作完成，原因已逐行写入 task_answers.csv / task_answers.xlsx / task_answers.txt。')
+                lines.append('没有读取 answer key / solution / target-answer 文件。')
+            else:
+                lines.append(f'Computed task answers as requested: {answered}/{total} task(s) answered, {unsupported} unsupported, {errors} error(s).')
+                if answered_tasks:
+                    lines.append('Answered tasks:')
+                    for task in answered_tasks[:12]:
+                        lines.append(f'- {task.get("task_id", "task")}: {task.get("answer", "")} ({task.get("method", "")})')
+                if unsupported:
+                    lines.append('Unsupported tasks were not counted as completed; each reason is written in task_answers.csv/xlsx/txt.')
+                lines.append('No answer-key, solution, or target-answer files were read.')
+            return '\n'.join(lines)
+
+        for item in results:
+            if not isinstance(item, dict) or item.get('tool') != 'inspect_answer_keys_for_solved_tasks':
+                continue
+            result = item.get('result') or {}
+            data = result.get('data') or (result.get('state_updates') or {}).get('last_answer_key_review') or {}
+            if not isinstance(data, dict):
+                continue
+            records = data.get('records') or []
+            lines = []
+            if prefer_cn:
+                lines.append(f'已按你的第二次指令查看 answer_key.json：共核对 {len(records)} 个已得出结果的任务。')
+                for record in records[:12]:
+                    lines.append(
+                        f'- {record.get("task_id", "task")}: '
+                        f'预测={record.get("predicted_answer", "")}；'
+                        f'官方={record.get("ideal_answer", "")}'
+                    )
+                lines.append('完整对照表已写入 answer_key_review.csv / answer_key_review.xlsx / answer_key_review.txt。')
+            else:
+                lines.append(f'Reviewed answer_key.json for {len(records)} answered task(s) as requested.')
+                for record in records[:12]:
+                    lines.append(
+                        f'- {record.get("task_id", "task")}: '
+                        f'predicted={record.get("predicted_answer", "")}; '
+                        f'official={record.get("ideal_answer", "")}'
+                    )
+                lines.append('Full comparison is written to answer_key_review.csv/xlsx/txt.')
+            return '\n'.join(lines)
+
+        for item in results:
+            if not isinstance(item, dict) or item.get('tool') != 'inspect_task_collection':
+                continue
+            result = item.get('result') or {}
+            data = result.get('data') or (result.get('state_updates') or {}).get('last_task_collection') or {}
+            if not isinstance(data, dict):
+                continue
+            tasks = data.get('tasks') or []
+            lines = []
+            if prefer_cn:
+                lines.append(
+                    f'\u53ea\u5b8c\u6210\u4e86\u4efb\u52a1\u96c6\u5408\u626b\u63cf\uff1a\u53d1\u73b0 {data.get("task_count", len(tasks))} \u4e2a\u5b50\u4efb\u52a1\uff0c'
+                    f'{data.get("supported_data_count", 0)} \u4e2a\u53ef\u8bfb\u53d6\u6570\u636e\u6587\u4ef6\uff0c'
+                    f'{data.get("unsupported_file_count", 0)} \u4e2a\u6682\u4e0d\u652f\u6301\u683c\u5f0f\u6587\u4ef6\u3002'
+                )
+                if data.get('answer_key_task_count'):
+                    lines.append('\u7b54\u6848\u6587\u4ef6\u53ea\u68c0\u6d4b\u5230\u5b58\u5728\uff0c\u6ca1\u6709\u8bfb\u53d6\u5185\u5bb9\u3002')
+                lines.append('\u6ce8\u610f\uff1a\u8fd9\u4e0d\u662f\u6700\u7ec8\u7b54\u6848\uff0c\u4e5f\u6ca1\u6709\u9010\u4e2a\u5b50\u4efb\u52a1\u8fd0\u884c\u5206\u6790\u3002\u4e0b\u9762\u53ea\u662f\u5f85\u6267\u884c\u4efb\u52a1\u6e05\u5355\uff1a')
+                for task in tasks[:20]:
+                    tool_text = ', '.join(task.get('recommended_tools') or [])
+                    tool_text = tool_text or '\u9700\u8fdb\u4e00\u6b65\u5224\u65ad'
+                    lines.append(
+                        f'- {task.get("task_id", "task")}: '
+                        f'{task.get("supported_data_count", 0)} \u4e2a\u6570\u636e\u6587\u4ef6\uff1b'
+                        f'\u5efa\u8bae\u5de5\u5177\uff1a{tool_text}'
+                    )
+                if len(tasks) > 20:
+                    lines.append(f'- \u5176\u4f59 {len(tasks) - 20} \u4e2a\u4efb\u52a1\u5df2\u5199\u5165\u8f93\u51fa\u62a5\u544a\u3002')
+            else:
+                lines.append(
+                    f'Read-only task collection scan completed: {data.get("task_count", len(tasks))} task folders, '
+                    f'{data.get("supported_data_count", 0)} supported data files, '
+                    f'{data.get("unsupported_file_count", 0)} unsupported files.'
+                )
+                if data.get('answer_key_task_count'):
+                    lines.append('Answer-key files were detected but not read.')
+                lines.append('This is not the final answer and no child task analysis has been run yet. Pending task list:')
+                for task in tasks[:20]:
+                    tool_text = ', '.join(task.get('recommended_tools') or [])
+                    lines.append(
+                        f'- {task.get("task_id", "task")}: '
+                        f'{task.get("supported_data_count", 0)} data file(s); '
+                        f'recommended tools: {tool_text or "needs review"}'
+                    )
+                if len(tasks) > 20:
+                    lines.append(f'- {len(tasks) - 20} more task(s) are written in the output report.')
+            return '\n'.join(lines)
+
+        completed = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            result = item.get('result') or {}
+            message = result.get('message') if isinstance(result, dict) else ''
+            tool = item.get('tool', 'tool')
+            if message:
+                completed.append(f'- {tool}: {message}')
+        if not completed:
+            return ''
+        heading = '\u5df2\u5b8c\u6210\u6b65\u9aa4\uff1a' if prefer_cn else 'Completed steps:'
+        return heading + '\n' + '\n'.join(completed[:12])
+
+    def _clean_ai_error_for_chat(self, error):
+        text = str(error or '').strip()
+        if not text:
+            return 'Unknown error'
+        lines = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith('Traceback') or line.startswith('File "') or line.startswith('^'):
+                continue
+            if line.startswith('at '):
+                continue
+            lines.append(line)
+            if len(lines) >= 3:
+                break
+        return '\n'.join(lines) if lines else text.splitlines()[0][:500]
+
     def _on_ai_agent_execution_result(self, summary):
         if not self._is_current_ai_sender():
             return
+        sender = self.sender()
+        if sender is not None:
+            try:
+                setattr(sender, '_ai_completed', True)
+            except Exception:
+                pass
+        self.ai_agent_payload_received = True
+        self.ai_agent_execution_active = False
         self._stop_ai_pending_status()
         self.ai_agent_output_dir = summary.get('task_dir', '')
         self.ai_agent_plan = None
+        self._refresh_ai_action_buttons()
         needs_user_input = any(
             isinstance(item, dict) and isinstance(item.get('result'), dict) and item['result'].get('needs_user_input')
             for item in summary.get('results', [])
@@ -23580,12 +24887,32 @@ def custom_plot(inputs, params, output):
             message = result.get('message')
             if message:
                 completed_steps.append(f'- {item.get("tool", "tool")}: {message}')
+        tools_ran = [
+            item.get('tool')
+            for item in summary.get('results', [])
+            if isinstance(item, dict)
+        ]
+        execution_tools_ran = {
+            'auto_analyze_dataset', 'run_pvalue_analysis', 'integrate_multiomics_results',
+            'generate_visualization_plot', 'run_pathway_enrichment', 'query_gene_list',
+            'search_single_gene', 'compose_figure_panels', 'create_custom_plot_template',
+            'solve_task_collection', 'inspect_answer_keys_for_solved_tasks',
+        }.intersection(set(tools_ran))
+        read_only_collection_scan = 'inspect_task_collection' in tools_ran and not execution_tools_ran
         step_text = '\n'.join(completed_steps[:8])
         if len(completed_steps) > 8:
             step_text += f'\n...and {len(completed_steps) - 8} more completed step(s).'
         if step_text:
-            step_text = f'\n\nCompleted actions:\n{step_text}'
-        explanation_lines = self._ai_build_output_explanations(summary)
+            step_heading = (
+                '\u672c\u6b21\u53ea\u8bfb\u6b65\u9aa4' if read_only_collection_scan and self._ai_prefers_chinese()
+                else ('Read-only steps' if read_only_collection_scan else 'Completed actions')
+            )
+            step_text = f'\n\n{step_heading}:\n{step_text}'
+        try:
+            explanation_lines = self._ai_build_output_explanations(summary)
+        except Exception as e:
+            explanation_lines = []
+            self._append_ai_agent_log(f'Could not build output explanations: {e}')
         explanation_text = ''
         if explanation_lines:
             explanation_header = '为什么生成这些结果，以及怎么。' if self._ai_prefers_chinese() else 'Why these outputs were generated and how to use them'
@@ -23609,7 +24936,32 @@ def custom_plot(inputs, params, output):
                         pass
             except Exception as e:
                 self._append_ai_agent_log(f'Could not write output guide: {e}')
-        report_html = self._ai_result_report_html(summary, output_lines, completed_steps)
+        if read_only_collection_scan:
+            import html
+            report_html = (
+                '<div style="font-family:Segoe UI,Microsoft YaHei,Arial; color:#1f3554;">'
+                '<div style="font-size:18px; font-weight:700; margin-bottom:8px;">'
+                '\u4efb\u52a1\u96c6\u5408\u626b\u63cf\uff0c\u4e0d\u662f\u6700\u7ec8\u7b54\u6848'
+                '</div>'
+                '<div style="line-height:1.6;">'
+                '\u672c\u6b21\u53ea\u8bfb\u53d6\u4e86 question.txt \u548c data \u6587\u4ef6\u6e05\u5355\uff0c'
+                '\u8fd8\u6ca1\u6709\u5bf9\u6bcf\u4e2a\u5b50\u4efb\u52a1\u8fd0\u884c\u7edf\u8ba1\u5206\u6790\u6216\u8ba1\u7b97\u7b54\u6848\u3002'
+                '</div>'
+                f'<div style="margin-top:8px;">Output folder: {html.escape(str(self.ai_agent_output_dir or ""))}</div>'
+                '</div>'
+            )
+        else:
+            try:
+                report_html = self._ai_result_report_html(summary, output_lines, completed_steps)
+            except Exception as e:
+                self._append_ai_agent_log(f'Could not build HTML result report: {e}')
+                import html
+                report_html = (
+                    '<div style="font-family:Segoe UI,Microsoft YaHei,Arial; color:#1f3554;">'
+                    '<div style="font-size:18px; font-weight:700; margin-bottom:8px;">AI Assistant Result</div>'
+                    f'<div>Agent execution completed. Output folder: {html.escape(str(self.ai_agent_output_dir or ""))}</div>'
+                    '</div>'
+                )
         try:
             reports_dir = self._ai_output_subdir(self.ai_agent_output_dir, '05_reports')
             report_path = os.path.join(reports_dir, 'output_answer.html')
@@ -23638,34 +24990,71 @@ def custom_plot(inputs, params, output):
                 if self._ai_prefers_chinese() else
                 'Agent execution completed. The outputs are organized by what was actually done, output limits, and file purpose.'
             )
+        if read_only_collection_scan:
+            chat_status = (
+                '\u53ea\u5b8c\u6210\u4e86\u4efb\u52a1\u96c6\u5408\u626b\u63cf\uff0c\u8fd8\u6ca1\u6709\u4ea7\u751f\u6bcf\u4e2a\u5b50\u4efb\u52a1\u7684\u6700\u7ec8\u7b54\u6848\u3002'
+                if self._ai_prefers_chinese() else
+                'Only the task collection scan is complete; final answers for child tasks have not been produced yet.'
+            )
         visible_output_lines = self._ai_user_visible_output_files(output_lines)
         file_text = '\n'.join(visible_output_lines[:12])
         if len(visible_output_lines) > 12:
             file_text += f'\n...and {len(visible_output_lines) - 12} more file(s).'
+        try:
+            completion_summary = self._ai_natural_completion_summary(summary)
+        except Exception as e:
+            completion_summary = ''
+            self._append_ai_agent_log(f'Could not build natural completion summary: {e}')
+        completion_text = f'\n\n{completion_summary}' if completion_summary else ''
+        files_section = f'\n\nFiles:\n{file_text}' if file_text else ''
         self.ai_messages.append({
             'role': 'assistant',
-            'content': f'{chat_status}\nOutput folder:\n{self.ai_agent_output_dir}{step_text}{explanation_text}\n\nFiles:\n{file_text}',
+            'content': f'{chat_status}{completion_text}\n\nOutput folder:\n{self.ai_agent_output_dir}{step_text}{explanation_text}{files_section}',
             'files': list(visible_output_lines),
             'html': report_html,
         })
         self._render_ai_chat()
+        self.ai_agent_payload_handled = True
         QTimer.singleShot(1200, self._ensure_ai_guide_screenshot_library)
 
     def _on_ai_agent_execution_error(self, error):
         if not self._is_current_ai_sender():
             return
+        sender = self.sender()
+        if sender is not None:
+            try:
+                setattr(sender, '_ai_completed', True)
+            except Exception:
+                pass
+        self.ai_agent_payload_received = True
+        self.ai_agent_execution_active = False
         if 'Task cancelled' in str(error):
             self._stop_ai_pending_status()
             if hasattr(self, 'ai_ask_btn'):
                 self.ai_ask_btn.setEnabled(True)
             self._refresh_ai_action_buttons()
+            self.ai_agent_payload_handled = True
             return
         self._stop_ai_pending_status()
         self._append_ai_agent_log(f'\nAgent execution failed:\n{error}')
         self.ai_ask_btn.setEnabled(True)
-        self.ai_messages.append({'role': 'assistant', 'content': f'Agent execution failed:\n{error}'})
+        clean_error = self._clean_ai_error_for_chat(error)
+        if self._ai_prefers_chinese():
+            chat_error = (
+                '这次 Agent 任务没有正常完成。\n\n'
+                f'原因：{clean_error}\n\n'
+                '我已经把详细错误写入运行日志；请根据上面的原因补充路径、参数或重新发送任务。'
+            )
+        else:
+            chat_error = (
+                'The Agent task did not complete normally.\n\n'
+                f'Reason: {clean_error}\n\n'
+                'The detailed error was kept in the run log; update the path or parameters and send the task again.'
+            )
+        self.ai_messages.append({'role': 'assistant', 'content': chat_error})
         self._render_ai_chat()
-        QMessageBox.warning(self, 'AI Agent', f'Agent execution failed:\n{error[:1500]}')
+        self.ai_agent_payload_handled = True
+        QMessageBox.warning(self, 'AI Agent', f'Agent execution failed:\n{clean_error[:1500]}')
 
     def _open_ai_agent_output_folder(self):
         folder = self.ai_agent_output_dir
@@ -23767,6 +25156,12 @@ def custom_plot(inputs, params, output):
         text = (question or '').strip().lower()
         if not text:
             return False
+        if any(term in text for term in (
+            '\u5b8c\u6210', '\u6267\u884c', '\u8fd0\u884c', '\u5904\u7406', '\u5206\u6790',
+            '\u6bcf\u4e2a\u5b50\u6587\u4ef6\u5939', '\u6240\u6709\u4efb\u52a1', '\u5168\u90e8\u4efb\u52a1',
+            '\u6279\u91cf', '\u904d\u5386', '\u626b\u63cf', '\u68c0\u67e5',
+        )):
+            return True
         readonly_words = (
             '是什么', '什么', '哪些', '哪几', '有没有', '是不是', '对不对',
             '为什么', '为何', '解释', '说明', '怎么理解', '什么意思',
@@ -23824,15 +25219,29 @@ def custom_plot(inputs, params, output):
 
     def _maybe_run_agent_plan_from_chat_answer(self, answer):
         question = getattr(self, 'ai_current_question', '') or self._ai_last_user_question()
-        if not self._get_ai_agent_input_files():
-            return False
-        if not (self._should_use_ai_agent(question) or self._is_generic_auto_analysis_request(question)):
-            return False
         try:
             plan = self._extract_ai_agent_plan_json(answer)
         except Exception:
             return False
+        plan_paths = self._extract_ai_agent_files_from_plan(plan)
+        if plan_paths and not self._get_ai_agent_input_files():
+            self._set_ai_agent_files(plan_paths, insert_into_chat=False, append=True)
+        has_agent_input = bool(self._get_ai_agent_input_files() or plan_paths)
+        if not has_agent_input and self._ai_request_wants_answer_key_review(question) and self._ai_has_previous_task_answer_context():
+            has_agent_input = True
+        if not has_agent_input:
+            return False
+        if not (
+            self._should_use_ai_agent(question)
+            or self._is_generic_auto_analysis_request(question)
+            or bool(plan_paths)
+        ):
+            return False
         allowed_tools = {
+            'understand_user_request',
+            'read_text_file', 'inspect_task_bundle', 'inspect_task_collection', 'assess_task_feasibility',
+            'solve_task_collection',
+            'inspect_answer_keys_for_solved_tasks',
             'inspect_table_columns', 'auto_analyze_dataset', 'run_pvalue_analysis',
             'integrate_multiomics_results', 'generate_visualization_plot', 'run_pathway_enrichment',
             'query_gene_list', 'search_single_gene', 'compose_figure_panels',
@@ -23849,22 +25258,66 @@ def custom_plot(inputs, params, output):
         if not plan.get('steps'):
             return False
 
-        self._stop_ai_pending_status()
         self.ai_agent_last_question = question
         self.ai_agent_plan = plan
+        self._begin_ai_run()
+        transition_detail = (
+            '模型已返回可执行计划，正在转入本地 Agent 工具执行。'
+            if self._ai_prefers_chinese() else
+            'The model returned an executable plan; starting local Agent tools now.'
+        )
+        if getattr(self, 'ai_pending_active', False):
+            self._update_ai_pending_status(
+                title='正在运行 Agent 任务' if self._ai_prefers_chinese() else 'Running Agent task',
+                detail=transition_detail,
+                force=True,
+            )
+        else:
+            self._start_ai_pending_status(
+                title='正在运行 Agent 任务' if self._ai_prefers_chinese() else 'Running Agent task',
+                detail=transition_detail,
+            )
         self._append_ai_agent_log(
             'Agent adjustment: 模型返回的是可执行计划，我会把它转成本地 Agent 任务直接运行，而不是把 JSON 当作最终回答展示。'
             if self._ai_prefers_chinese() else
             'Agent adjustment: The model returned an executable plan, so I will run it as a local Agent task instead of showing raw JSON.'
         )
         self._append_ai_agent_log(self._describe_ai_agent_plan(plan))
-        self._begin_ai_run()
         if hasattr(self, 'ai_ask_btn'):
             self.ai_ask_btn.setEnabled(False)
         self.ai_current_mode = 'agent_execution'
         self.ai_current_question = question
         self._run_ai_agent_plan(confirmed=True)
         return True
+
+    def _agent_plan_from_answer(self, answer):
+        try:
+            plan = self._extract_ai_agent_plan_json(answer)
+        except Exception:
+            return None
+        if not isinstance(plan, dict):
+            return None
+        steps = plan.get('steps')
+        if not isinstance(steps, list):
+            return None
+        return plan
+
+    def _format_unexecuted_agent_plan_message(self, plan, question=''):
+        steps = (plan.get('steps') or []) if isinstance(plan, dict) else []
+        tools = [
+            str(step.get('tool', '')).strip()
+            for step in steps
+            if isinstance(step, dict) and str(step.get('tool', '')).strip()
+        ]
+        tool_text = ', '.join(tools[:8]) if tools else '没有可执行步骤'
+        if self._ai_prefers_chinese():
+            reason = '我识别到了一个 Agent 执行计划，但当前没有拿到可执行的本地输入路径，或计划中的工具不在白名单内，所以没有把代码块直接展示为结果。'
+            path_hint = '请把数据文件/任务文件夹拖入输入框，或在消息中粘贴完整本地路径，然后重新发送任务。'
+            if self._extract_ai_agent_files_from_text(question or ''):
+                path_hint = '我已经识别到路径，但这次计划没有成功接管执行。请重新发送同一句任务，Agent 会直接进入运行状态。'
+            return f'{reason}\n\n识别到的计划步骤：{tool_text}\n\n{path_hint}'
+        reason = 'I detected an Agent execution plan, but it did not have a runnable local input path or it used tools outside the allow-list, so I did not show the code block as the final result.'
+        return f'{reason}\n\nDetected plan steps: {tool_text}\n\nAttach the input file/folder or paste a full local path, then send the task again.'
 
     def _ask_ai_assistant(self):
         """Handle one chat turn: answer, plan an Agent task, or run a local Agent task."""
@@ -23887,6 +25340,7 @@ def custom_plot(inputs, params, output):
 
         self.ai_messages.append({'role': 'user', 'content': question})
         self.ai_question_edit.clear()
+        self._render_ai_chat()
 
         if self._handle_ai_local_command(question):
             self._refresh_ai_action_buttons()
@@ -23898,18 +25352,79 @@ def custom_plot(inputs, params, output):
             self._run_ai_agent_plan(confirmed=True)
             return
 
-        if self._should_run_direct_auto_analysis(question):
+        if self._should_run_direct_auto_analysis(question, detected_files or None):
             self._begin_ai_run()
             self.ai_ask_btn.setEnabled(False)
             self.ai_current_mode = 'agent_execution'
             self.ai_current_question = question
-            self._start_direct_ai_auto_analysis(question)
+            self.ai_messages.append({
+                'role': 'assistant',
+                'content': self._ai_direct_start_message(question),
+            })
+            self._render_ai_chat()
+            try:
+                self._start_direct_ai_auto_analysis(question)
+                worker = getattr(self, 'ai_agent_worker', None)
+                worker_running = False
+                try:
+                    worker_running = bool(worker is not None and worker.isRunning())
+                except Exception:
+                    worker_running = worker is not None
+                if not getattr(self, 'ai_agent_execution_active', False) and not worker_running:
+                    self._refresh_ai_action_buttons()
+                    self.ai_messages.append({
+                        'role': 'assistant',
+                        'content': (
+                            '\u5df2\u751f\u6210 Agent \u4efb\u52a1\u8ba1\u5212\uff0c\u4f46\u672c\u5730\u6267\u884c worker \u6ca1\u6709\u6210\u529f\u542f\u52a8\u3002'
+                            '\u8bf7\u68c0\u67e5 Agent \u53c2\u6570\u533a\u662f\u5426\u6709\u975e\u6cd5 JSON/\u53c2\u6570\uff0c\u6216\u91cd\u65b0\u53d1\u9001\u540c\u4e00\u4efb\u52a1\u3002'
+                        ),
+                    })
+                    self._render_ai_chat()
+            except Exception as e:
+                self.ai_agent_execution_active = False
+                self._stop_ai_pending_status()
+                self._refresh_ai_action_buttons()
+                self.ai_messages.append({
+                    'role': 'assistant',
+                    'content': (
+                        'I recognized the local task input, but failed to start the local Agent tools:\n'
+                        f'{e}'
+                    ),
+                })
+                self._render_ai_chat()
+            return
+
+        if self._ai_request_mentions_local_execution(question) and self._ai_message_contains_windows_path(question):
+            self.ai_messages.append({
+                'role': 'assistant',
+                'content': (
+                    'I found a Windows path in your request, but I could not access it as a supported local file or folder. '
+                    'Please check that the path exists from this running app, then send the same task again.'
+                ),
+            })
+            self._render_ai_chat()
             return
 
         if not api_base:
+            self.ai_messages.append({
+                'role': 'assistant',
+                'content': (
+                    'I could not start the local Agent task automatically, and no API Base URL is configured for model planning. '
+                    'Please attach or paste a supported local task/data path, or configure the API Base URL.'
+                ),
+            })
+            self._render_ai_chat()
             QMessageBox.warning(self, 'AI Assistant', 'Please enter an API Base URL.')
             return
         if not model:
+            self.ai_messages.append({
+                'role': 'assistant',
+                'content': (
+                    'I could not start the local Agent task automatically, and no model is selected for model planning. '
+                    'Please attach or paste a supported local task/data path, or select a model.'
+                ),
+            })
+            self._render_ai_chat()
             QMessageBox.warning(self, 'AI Assistant', 'Please enter a model name.')
             return
 
@@ -23953,6 +25468,13 @@ def custom_plot(inputs, params, output):
         if not self._is_current_ai_sender():
             return
         if self._maybe_run_agent_plan_from_chat_answer(answer):
+            return
+        plan = self._agent_plan_from_answer(answer)
+        if plan is not None:
+            self._stop_ai_pending_status()
+            message = self._format_unexecuted_agent_plan_message(plan, getattr(self, 'ai_current_question', ''))
+            self.ai_messages.append({'role': 'assistant', 'content': message})
+            self._render_ai_chat()
             return
         self._stop_ai_pending_status()
         files = []
@@ -24954,22 +26476,23 @@ def custom_plot(inputs, params, output):
             confirm_box.exec_()
             if confirm_box.clickedButton() != clear_button:
                 return
-        if self._ai_is_busy():
-            self._interrupt_ai_assistant()
-        self._stop_ai_pending_status()
+        self._reset_ai_chat_runtime_state(cancel_workers=busy)
         self.ai_question_edit.clear()
+        self.ai_question_edit.setEnabled(True)
         self.ai_messages = []
         self.ai_history_summary = ''
-        self.ai_agent_plan = None
-        self.ai_runtime_guidance = []
-        self.ai_agent_runtime_guidance = []
-        self.ai_process_log = []
         conv_id = getattr(self, 'ai_current_conversation_id', '')
         if conv_id in getattr(self, 'ai_conversations', {}):
             self.ai_conversations[conv_id]['title'] = self._default_ai_conversation_title()
             self.ai_conversations[conv_id]['auto_title'] = True
+            self.ai_conversations[conv_id]['messages'] = []
+            self.ai_conversations[conv_id]['history_summary'] = ''
         self._refresh_ai_action_buttons()
         self._render_ai_chat()
+        try:
+            self.ai_question_edit.setFocus()
+        except Exception:
+            pass
 
     def _render_ai_chat(self, pending=False):
         """Render chat history as message bubbles."""
@@ -25018,6 +26541,7 @@ def custom_plot(inputs, params, output):
             role = message.get('role', 'assistant')
             label = 'You' if role == 'user' else 'AI Assistant'
             is_user = role == 'user'
+            time_label = self._ai_message_time_label(message, role)
             bg = '#e8f3ff' if is_user else '#ffffff'
             border = '#aacdf0' if is_user else '#dce7f2'
             label_color = '#1f5fa8' if is_user else '#18324f'
@@ -25048,7 +26572,10 @@ def custom_plot(inputs, params, output):
                 f'{leading_cell}'
                 f'<td width="{bubble_width}" style="background:{bg}; border:1px solid {border}; border-radius:8px; '
                 'padding:12px 14px;">'
-                f'<div style="font-weight:700; color:{label_color}; margin-bottom:5px;">{html.escape(label)}</div>'
+                f'<div style="font-weight:700; color:{label_color}; margin-bottom:5px;">'
+                f'{html.escape(label)}'
+                f'<span style="font-weight:400; color:#6f8298; font-size:11px; margin-left:10px;">'
+                f'{html.escape(time_label)}</span></div>'
                 f'<div style="color:#1f3554;">{text}</div>{previews}'
                 '</td>'
                 f'{trailing_cell}'
@@ -25060,6 +26587,12 @@ def custom_plot(inputs, params, output):
             title = getattr(self, 'ai_pending_title', '') or ('正在处理' if prefers_cn else 'Working')
             detail = getattr(self, 'ai_pending_detail', '') or ('任务仍在运行，完成后会自动显示结果。' if prefers_cn else 'The task is still running. Results will appear automatically when it finishes.')
             elapsed_label = '已用。' if prefers_cn else 'Elapsed'
+            running_label = '运行中' if prefers_cn else 'Running'
+            current_time_label = (
+                f'\u5f53\u524d\u65f6\u95f4: {self._current_ai_message_timestamp()}'
+                if prefers_cn else
+                f'Current time: {self._current_ai_message_timestamp()}'
+            )
             trace_lines = getattr(self, 'ai_process_log', [])[-16:]
             trace_heading = '工作过程（可随时补充指令。' if prefers_cn else 'Work Trail (you can add guidance anytime)'
             trace_html = ''
@@ -25075,10 +26608,14 @@ def custom_plot(inputs, params, output):
                 )
             blocks.append(
                 '<table width="100%" cellspacing="0" cellpadding="0" style="margin:8px 0;">'
-                '<tr><td width="92%" style="background:#ffffff; border:1px solid #dce7f2; '
+                '<tr><td width="92%" style="background:#f7fbff; border:2px solid #8fc5ff; '
                 'border-radius:8px; padding:12px 14px;">'
-                '<div style="font-weight:700; color:#18324f; margin-bottom:5px;">AI Assistant</div>'
-                f'<div><span style="font-weight:700; color:#1f5fa8;">{html.escape(title)}</span>'
+                '<div style="font-weight:700; color:#18324f; margin-bottom:5px;">AI Assistant'
+                f'<span style="font-weight:400; color:#6f8298; font-size:11px; margin-left:10px;">'
+                f'{html.escape(current_time_label)}</span></div>'
+                f'<div><span style="display:inline-block; background:#1f73c9; color:#ffffff; '
+                f'border-radius:999px; padding:2px 8px; font-size:12px; margin-right:8px;">{html.escape(running_label)}</span>'
+                f'<span style="font-weight:700; color:#1f5fa8;">{html.escape(title)}</span>'
                 f'<span style="color:#60758a;"> | {html.escape(elapsed_label)} {html.escape(elapsed)}</span></div>'
                 f'<div style="color:#405a78; margin-top:4px;">{html.escape(detail)}</div>'
                 f'{trace_html}'

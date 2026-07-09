@@ -30,13 +30,146 @@ If a white-listed tool can perform the requested software operation, plan that t
 
 Execution tools must delegate to the same application functions/workers used by the GUI pages wherever those functions exist. Do not plan a parallel algorithm with different defaults for an existing software feature.
 
+PCA boundaries: PCA Plot can display PC coordinate columns and variance columns from software-generated PCA plot tables such as `pca_plot_data.csv` or `raw_analysis_pca_scores.csv`. The Agent may read `PC1_variance_percent`/`PC2_variance_percent` from those files. When a task explicitly asks for PCA explained variance and no plot table exists, the Agent may use the built-in Gene2DiseaseTools PCA variance utility only; record the transform, denominator, sample/feature counts, and any benchmark-compatibility mode. Do not compute PCA variance with any separate ad hoc PCA/SVD path.
+
 When a tool has adjustable parameters, include concrete values in `args` instead of relying on vague defaults whenever the user request or data profile makes a reasonable choice possible. Important values include `top_n`, `pvalue_threshold`, `fdr_threshold`, `log2fc_threshold`, `export_formats`, `test_group`, `control_group`, statistical method/data scale, downstream filtering rule, `run_downstream`, and Excel export settings. Default figure export is `["pdf"]`; request PNG/SVG or multiple formats only when the user explicitly asks for them. Every executable tool corresponds to a GUI page and settings area; the executor writes `ai_manual_reproduction_guide.md` so users can rerun the same settings manually. The application will show these values in the visible progress log and write user-readable parameter `.txt` files for reproducibility. Internal JSON may exist for machine audit but should not be presented as the main user-facing record.
 
 ## Tools
 
+### understand_user_request
+
+Purpose: understand the user's goal before any data processing. Use this for ordinary user requests, not only benchmark tasks.
+
+This read-only layer extracts:
+
+- primary intent and secondary intents
+- structured task intent: requested metric/output, target gene/protein/entity, contrast/context, modality, metric candidates, and interpretation warnings
+- requested outputs such as tables, figures, annotations, reports, or short answers
+- missing information that may affect downstream analysis, such as sample grouping, expression scale, contrast direction, enrichment gene sets, or output format
+- constraints and assumptions
+- which existing Gene2DiseaseTools Agent tools are allowed next
+
+Args:
+
+```json
+{
+  "user_request": "Original user message",
+  "input_files": "ATTACHED_FILE",
+  "task_dir": "",
+  "task_text": ""
+}
+```
+
+This tool must not process data, calculate statistics, generate figures, execute arbitrary code, or read answer keys. Analysis and plotting after this step must stay inside the Gene2DiseaseTools tool space.
+
+### read_text_file
+
+Purpose: read task-instruction text such as `question.txt`, `question.md`, `README.txt`, `README.md`, or `task.json` in read-only mode.
+
+Use this for BixBench-style task questions and task descriptions. Do not use `inspect_table_columns` for question or README text files.
+
+Args:
+
+```json
+{
+  "file_path": "ATTACHED_FILE",
+  "max_chars": 20000,
+  "start": 0
+}
+```
+
+This tool does not run analysis, generate plots, modify files, execute code, or read answer keys.
+
+### inspect_task_bundle
+
+Purpose: inspect a task folder in read-only mode, locate `question.txt`/`question.md`, list supported data files, and note excluded answer-key files without reading them.
+
+Use this first when the user provides a task directory such as a BixBench task folder.
+
+Args:
+
+```json
+{
+  "task_dir": "ATTACHED_FILE",
+  "max_files": 300,
+  "include_text_preview": true,
+  "max_text_chars": 6000
+}
+```
+
+### inspect_task_collection
+
+Purpose: inspect a root directory containing one or many task subfolders in read-only mode. It automatically discovers child folders with `question.txt`, `question.md`, `task.txt`, or `task.md`, previews each task question, lists each task's data files, and notes excluded answer-key files without reading them.
+
+Use this when the user provides a benchmark root directory, asks to process every subfolder, or asks why the Agent cannot identify files by itself. If a root path is supplied, do not ask the user to manually list child task folders.
+
+Args:
+
+```json
+{
+  "task_root": "ATTACHED_FILE",
+  "max_tasks": 300,
+  "max_files_per_task": 300,
+  "include_text_preview": true,
+  "max_text_chars": 2500
+}
+```
+
+This tool does not run calculations, generate figures, modify files, execute code, or read answer keys. After it returns the task inventory, any selected analysis or plotting must use only Gene2DiseaseTools white-listed tools.
+
+### solve_task_collection
+
+Purpose: solve supported tasks in a user-provided task collection after the general task-understanding scan. This tool is not tied to BixBench or `question.txt`; it uses discovered task instruction text, explicit user request text, and local supported data tables. It writes per-task answer/status files and never reads answer-key or solution files.
+
+Use this when the user asks to complete, run, solve, answer, or process every task/subfolder. Do not use it for inventory-only requests such as "just list tasks" or "scan only".
+
+Args:
+
+```json
+{
+  "task_root": "ATTACHED_FILE",
+  "max_tasks": 500,
+  "max_files_per_task": 300
+}
+```
+
+Outputs include `task_answers.csv`, `task_answers.xlsx` when Excel export is available, `task_answers.txt`, and `task_answers.json`. Each row contains task id, status (`answered`, `unsupported`, or `error`), answer, method, evidence, files used, and limitations. `unsupported` is an honest final status for tasks requiring unavailable external gene-set libraries, ID mappings, unsupported statistical workflows, or additional user rules.
+
+### inspect_answer_keys_for_solved_tasks
+
+Purpose: after solving tasks, review the official `answer_key.json` files for tasks that already produced rows in `task_answers`. Use this only when the user explicitly asks to view, check, evaluate, or compare against answer keys. Do not use answer keys during solving.
+
+Args:
+
+```json
+{
+  "task_root": "ATTACHED_FILE",
+  "answers_file": "path/to/task_answers.csv",
+  "status_filter": "answered"
+}
+```
+
+If `answers_file` is omitted, the GUI executor uses the latest `task_answers.csv` from the previous Agent output when available. Outputs include `answer_key_review.csv`, `answer_key_review.xlsx` when Excel export is available, `answer_key_review.txt`, and `answer_key_review.json`.
+
+### assess_task_feasibility
+
+Purpose: match the task question and available data files to existing Gene2DiseaseTools Agent tools. This is an assessment step only.
+
+Args:
+
+```json
+{
+  "task_dir": "last_task_dir"
+}
+```
+
+This tool does not run calculations or visualizations. It only recommends possible next tools and lists limitations.
+
 ### inspect_table_columns
 
-Purpose: read one CSV, TSV, TXT, XLS, or XLSX table, or merge multiple raw expression tables with the Data Matrix Analysis method, then report shape, columns, dtypes, and a small preview.
+Purpose: read one CSV, TSV, table-like TXT, XLS, XLSX, or GMT data table, or merge multiple raw expression tables with the Data Matrix Analysis method, then report shape, columns, dtypes, and a small preview.
+
+Do not use this for `question.txt`, `README.txt`, Markdown instructions, or task-description text. Use `read_text_file` instead.
 
 Args:
 

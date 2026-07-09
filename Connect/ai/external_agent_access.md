@@ -31,6 +31,36 @@ Call one tool with JSON arguments:
 python gene2disease_cli.py call inspect_table_columns --args-json "{""file_path"":""normalized_expression_matrix.csv""}" --pretty
 ```
 
+Understand a user request before any data processing:
+
+```powershell
+python gene2disease_cli.py understand-request "Run differential analysis and make a volcano plot" --input-file normalized_expression_matrix.csv --pretty
+```
+
+Read task instruction text without treating it as a data table:
+
+```powershell
+python gene2disease_cli.py call read_text_file --args-json "{""file_path"":""C:\path\to\task\question.txt""}" --pretty
+```
+
+Inspect a task folder before choosing analysis tools:
+
+```powershell
+python gene2disease_cli.py call inspect_task_bundle --args-json "{""task_dir"":""C:\path\to\task""}" --pretty
+```
+
+Inspect a root directory containing many task subfolders:
+
+```powershell
+python gene2disease_cli.py inspect-collection "C:\path\to\task_root" --pretty
+```
+
+Solve supported tasks in a task collection and write `task_answers` outputs:
+
+```powershell
+python gene2disease_cli.py solve-collection "C:\path\to\task_root" --allow-external-paths --output-root "C:\path\to\outputs" --pretty
+```
+
 Run a multi-step plan:
 
 ```powershell
