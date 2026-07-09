@@ -453,6 +453,193 @@ def _heatmap_gene_label_column(df, selected_cols=None):
     return None
 
 
+def _volcano_gene_label_column(df):
+    """Find the best label column for volcano point annotations."""
+    if df is None or getattr(df, 'empty', True):
+        return None
+
+    preferred_names = [
+        'gene_name', 'feature_name', 'feature_label', 'gene symbol',
+        'gene_symbol', 'genesymbol', 'symbol', 'GeneName', 'Gene Name',
+        'GeneSymbol', 'Gene_Symbol', 'GeneID', 'geneid', 'gene_id',
+        'gene', 'feature_key', 'feature_id', 'protein', 'protein_name',
+        'metabolite', 'metabolite_name', 'id',
+    ]
+    excluded_names = {
+        'source_row', 'row', 'row_id', 'rowid', 'index', 'idx', 'number',
+        'rank', 'source_index', 'source row', 'unnamed: 0',
+    }
+    excluded_prefixes = ('expr__', 'raw__', 'normalized__', 'processed__')
+    column_by_lower = {str(col).strip().lower(): col for col in df.columns}
+
+    def usable(col, allow_metric_name=False):
+        if col is None:
+            return False
+        lower = str(col).strip().lower()
+        if lower in excluded_names or lower.startswith(excluded_prefixes):
+            return False
+        if not allow_metric_name and _is_pvalue_metric_column_name(col):
+            return False
+        values = df[col].astype(str).str.strip()
+        values = values[~values.str.lower().isin(['', 'nan', 'none', 'null', '<na>'])]
+        return not values.empty
+
+    for name in preferred_names:
+        col = column_by_lower.get(name.lower())
+        if usable(col, allow_metric_name=True):
+            return col
+
+    for col in df.columns:
+        lower = str(col).strip().lower()
+        if lower in excluded_names or lower.startswith(excluded_prefixes):
+            continue
+        if _is_pvalue_metric_column_name(col):
+            continue
+        if pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        if usable(col):
+            return col
+    return None
+
+
+def _ensure_volcano_gene_name_column(df):
+    """Populate gene_name with readable feature names rather than row numbers."""
+    if df is None or getattr(df, 'empty', True):
+        return df
+
+    label_col = _volcano_gene_label_column(df)
+    if label_col is not None and label_col in df.columns:
+        labels = df[label_col].astype(str).str.strip()
+    elif df.index.dtype == 'object' or df.index.dtype.name == 'string':
+        labels = pd.Series(df.index, index=df.index).astype(str).str.strip()
+    else:
+        labels = pd.Series([f'Feature_{i + 1}' for i in range(len(df))], index=df.index)
+
+    invalid = {'', 'nan', 'none', 'null', '<na>'}
+    cleaned = []
+    for i, value in enumerate(labels.tolist()):
+        text = str(value).strip()
+        if not text or text.lower() in invalid:
+            text = f'Feature_{i + 1}'
+        cleaned.append(text)
+    df['gene_name'] = cleaned
+    return df
+
+
+def _volcano_display_label(row, fallback=''):
+    """Return a display-safe volcano annotation label."""
+    value = row.get('gene_name', '') if hasattr(row, 'get') else ''
+    text = str(value).strip()
+    if not text or text.lower() in {'nan', 'none', 'null', '<na>'}:
+        return str(fallback).strip() or 'Feature'
+    return text
+
+
+def _volcano_category_for_row(row, pvalue_threshold, log2fc_threshold):
+    """Classify one volcano point by adjusted p-value and log2FC thresholds."""
+    try:
+        padj = float(row.get('padj', np.nan))
+        log2fc = float(row.get('log2fc', np.nan))
+    except Exception:
+        return 'not_significant'
+    if not (np.isfinite(padj) and np.isfinite(log2fc)):
+        return 'not_significant'
+    if padj < pvalue_threshold and log2fc > log2fc_threshold:
+        return 'up_regulated'
+    if padj < pvalue_threshold and log2fc < -log2fc_threshold:
+        return 'down_regulated'
+    return 'not_significant'
+
+
+def _assign_volcano_categories(df, pvalue_threshold, log2fc_threshold):
+    """Assign volcano regulation categories in place and return the DataFrame."""
+    df['category'] = 'not_significant'
+    up_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] > log2fc_threshold)
+    df.loc[up_mask, 'category'] = 'up_regulated'
+    down_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] < -log2fc_threshold)
+    df.loc[down_mask, 'category'] = 'down_regulated'
+    return df
+
+
+def _volcano_base_colors(up_color, down_color, ns_color='#CCCCCC'):
+    return {
+        'not_significant': ns_color,
+        'up_regulated': up_color,
+        'down_regulated': down_color,
+    }
+
+
+def _volcano_selected_color(color):
+    """Use a richer same-hue shade for selected volcano points."""
+    try:
+        import colorsys
+        rgb = matplotlib.colors.to_rgb(color)
+        hue, lightness, saturation = colorsys.rgb_to_hls(*rgb)
+
+        selected_saturation = min(0.76, max(0.58, saturation * 1.08))
+        selected_lightness = 0.56 if lightness > 0.70 else max(0.40, lightness * 0.90)
+
+        # Pastel red/blue defaults should become clear deep red/deep blue, not gray-black.
+        if 0.50 <= hue <= 0.72:
+            selected_lightness = min(selected_lightness, 0.45)
+            selected_saturation = max(selected_saturation, 0.62)
+        elif hue <= 0.05 or hue >= 0.92:
+            selected_lightness = min(selected_lightness, 0.54)
+            selected_saturation = max(selected_saturation, 0.64)
+
+        selected_rgb = colorsys.hls_to_rgb(hue, selected_lightness, selected_saturation)
+        return matplotlib.colors.to_hex(selected_rgb)
+    except Exception:
+        return color
+
+
+def _volcano_color_for_category(category, up_color, down_color, ns_color='#666666', selected=False):
+    colors = _volcano_base_colors(up_color, down_color, ns_color)
+    color = colors.get(category, ns_color)
+    return _volcano_selected_color(color) if selected else color
+
+
+def _volcano_color_for_row(row, pvalue_threshold, log2fc_threshold, up_color, down_color,
+                           ns_color='#666666', selected=False):
+    category = _volcano_category_for_row(row, pvalue_threshold, log2fc_threshold)
+    return _volcano_color_for_category(category, up_color, down_color, ns_color, selected=selected)
+
+
+def _scatter_volcano_categories(ax, df, pvalue_threshold, log2fc_threshold,
+                                up_color, down_color, ns_color='#CCCCCC',
+                                point_size=30, alpha=0.62, label_counts=True):
+    """Draw not-significant, down-regulated, and up-regulated points as separate layers."""
+    if df is None or getattr(df, 'empty', True):
+        return
+    _assign_volcano_categories(df, pvalue_threshold, log2fc_threshold)
+    colors = _volcano_base_colors(up_color, down_color, ns_color)
+    labels = {
+        'not_significant': 'Not Significant',
+        'down_regulated': 'Down-regulated',
+        'up_regulated': 'Up-regulated',
+    }
+    plot_order = ['not_significant', 'down_regulated', 'up_regulated']
+    for category in plot_order:
+        subset = df[df['category'] == category]
+        if subset.empty:
+            continue
+        label = labels[category]
+        if label_counts:
+            label = f'{label} (n={len(subset)})'
+        zorder = 1 if category == 'not_significant' else 2
+        point_alpha = min(float(alpha or 0.62), 0.50) if category == 'not_significant' else alpha
+        ax.scatter(
+            subset['log2fc'],
+            subset['-log10_padj'],
+            c=colors[category],
+            alpha=point_alpha,
+            s=point_size,
+            label=label,
+            edgecolors='none',
+            zorder=zorder,
+        )
+
+
 def _heatmap_gene_labels(df, numeric_df):
     """Return display labels for heatmap rows, preferring real gene/feature names."""
     fallback = pd.Series(numeric_df.index, index=numeric_df.index).astype(str)
@@ -1169,24 +1356,7 @@ def plot_volcano_with_methods(pvalue_results, output_path=None, pvalue_threshold
     # Create copy to avoid modifying original data
     df = pvalue_results.copy()
     
-    # Ensure gene_name column exists, try common gene name columns
-    if 'gene_name' not in df.columns:
-        gene_col_candidates = ['Gene', 'gene', 'GeneID', 'gene_id', 'GeneName',
-                               'Symbol', 'symbol', 'SYMBOL', 'Gene_name', 'GENE']
-        found_gene_col = None
-        for candidate in gene_col_candidates:
-            if candidate in df.columns:
-                found_gene_col = candidate
-                break
-        if found_gene_col:
-            df['gene_name'] = df[found_gene_col].astype(str).str.strip()
-        elif df.index.dtype == 'object' or df.index.dtype.name == 'string':
-            df['gene_name'] = df.index.astype(str).str.strip()
-        else:
-            first_col = df.columns[0]
-            df['gene_name'] = df[first_col].astype(str).str.strip()
-    else:
-        df['gene_name'] = df['gene_name'].astype(str).str.strip()
+    df = _ensure_volcano_gene_name_column(df)
     
     # Create figure - A4 paper size
     fig, ax = plt.subplots(figsize=(8.27, 11.69))
@@ -7709,9 +7879,11 @@ def _mark_top_n_genes(ax, df, pvalue_threshold, log2fc_threshold, top_n, up_colo
     # Plot highlighted points and collect text objects
     for idx, gene_idx in enumerate(marked_indices):
         row = df.loc[gene_idx]
-        is_up = row['log2fc'] > 0
-        color = up_color if is_up else down_color
-        label_text = row['gene_name'] if pd.notna(row['gene_name']) and row['gene_name'] != '' else str(gene_idx)
+        color = _volcano_color_for_row(
+            row, pvalue_threshold, log2fc_threshold, up_color, down_color,
+            ns_color='#666666', selected=True
+        )
+        label_text = _volcano_display_label(row, fallback=f'Feature_{gene_idx}')
         
         # Plot with thin black circle outline (保持原有大小30，不放大到80)
         ax.scatter(row['log2fc'], row['-log10_padj'], 
@@ -7763,15 +7935,12 @@ def _mark_custom_genes(ax, df, selected_genes, pvalue_threshold, log2fc_threshol
     
     # Plot highlighted points for each selected gene and collect text objects
     for idx, (gene_idx, row) in enumerate(matching_genes.iterrows()):
-        # Determine color based on regulation status
-        if (row['padj'] < pvalue_threshold) and (row['log2fc'] > log2fc_threshold):
-            color = up_color  # Up-regulated
-        elif (row['padj'] < pvalue_threshold) and (row['log2fc'] < -log2fc_threshold):
-            color = down_color  # Down-regulated
-        else:
-            color = '#666666'  # Not significant
+        color = _volcano_color_for_row(
+            row, pvalue_threshold, log2fc_threshold, up_color, down_color,
+            ns_color='#666666', selected=True
+        )
         
-        label_text = row['gene_name'] if pd.notna(row['gene_name']) and row['gene_name'] != '' else str(gene_idx)
+        label_text = _volcano_display_label(row, fallback=f'Feature_{gene_idx}')
         
         # Plot with thin black circle outline (保持原有大小30，不放大到80)
         ax.scatter(row['log2fc'], row['-log10_padj'], 
@@ -8213,27 +8382,7 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
     # Create copy to avoid modifying original data
     df = pvalue_results.copy()
     
-    # Ensure gene_name column exists, try common gene name columns first
-    if 'gene_name' not in df.columns:
-        gene_col_candidates = ['Gene', 'gene', 'GeneID', 'gene_id', 'GeneName', 
-                               'Symbol', 'symbol', 'SYMBOL', 'Gene_name', 'GENE',
-                               'gene_symbol', 'Gene_Symbol', 'GeneSymbol']
-        found_gene_col = None
-        for candidate in gene_col_candidates:
-            if candidate in df.columns:
-                found_gene_col = candidate
-                break
-        
-        if found_gene_col:
-            df['gene_name'] = df[found_gene_col].astype(str).str.strip()
-        elif df.index.dtype == 'object' or df.index.dtype.name == 'string':
-            df['gene_name'] = df.index.astype(str).str.strip()
-        else:
-            # Last resort: use the first column as gene name
-            first_col = df.columns[0]
-            df['gene_name'] = df[first_col].astype(str).str.strip()
-    else:
-        df['gene_name'] = df['gene_name'].astype(str).str.strip()
+    df = _ensure_volcano_gene_name_column(df)
     
     # Handle invalid values
     df = df.dropna(subset=['padj', 'log2fc'])
@@ -8410,20 +8559,10 @@ def _plot_specific_genes_volcano(df, selected_genes, output_path, pvalue_thresho
         padj_zero_df['-log10_padj'] = y_max
         df = pd.concat([df, padj_zero_df], ignore_index=True)
     
-    # First plot all genes in ns_color
-    ax.scatter(df['log2fc'], df['-log10_padj'],
-              c=ns_color, alpha=0.5, s=point_size, label='All Genes', edgecolors='none')
-    
-    # Categorize all genes for threshold lines
-    df['category'] = 'not_significant'
-    up_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] > log2fc_threshold)
-    df.loc[up_mask, 'category'] = 'up_regulated'
-    down_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] < -log2fc_threshold)
-    df.loc[down_mask, 'category'] = 'down_regulated'
-    
-    up_count = (df['category'] == 'up_regulated').sum()
-    down_count = (df['category'] == 'down_regulated').sum()
-    not_sig_count = (df['category'] == 'not_significant').sum()
+    _scatter_volcano_categories(
+        ax, df, pvalue_threshold, log2fc_threshold, up_color, down_color,
+        ns_color=ns_color, point_size=point_size, alpha=0.65, label_counts=True
+    )
     
     # Build a lowercase lookup map for case-insensitive matching
     gene_name_lower_map = {}  # lowercase -> original gene_name value
@@ -8449,18 +8588,17 @@ def _plot_specific_genes_volcano(df, selected_genes, output_path, pvalue_thresho
         if len(gene_rows) > 0:
             matched_genes.append(gene)
             for idx, row in gene_rows.iterrows():
-                # Determine color based on regulation
-                if row['log2fc'] > 0:
-                    color = up_color
-                else:
-                    color = down_color
+                color = _volcano_color_for_row(
+                    row, pvalue_threshold, log2fc_threshold, up_color, down_color,
+                    ns_color='#666666', selected=True
+                )
                 
                 ax.scatter(row['log2fc'], row['-log10_padj'],
                           c=color, alpha=0.9, s=highlight_point_size, 
                           edgecolors='black', linewidths=1, zorder=5)
                 
                 # Add gene label
-                ax.annotate(gene, 
+                ax.annotate(_volcano_display_label(row, fallback=gene), 
                           xy=(row['log2fc'], row['-log10_padj']),
                           xytext=(5, 5), textcoords='offset points',
                           fontsize=gene_label_fontsize, fontweight='bold', fontfamily='Arial',
@@ -8601,9 +8739,10 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
         padj_zero_df['padj'] = 1e-300  # 确保能通过显著性过滤
         df = pd.concat([df, padj_zero_df], ignore_index=True)
     
-    # First plot all genes in ns_color
-    ax.scatter(df['log2fc'], df['-log10_padj'],
-              c=ns_color, alpha=0.5, s=point_size, label='All Genes', edgecolors='none')
+    _scatter_volcano_categories(
+        ax, df, pvalue_threshold, log2fc_threshold, up_color, down_color,
+        ns_color=ns_color, point_size=point_size, alpha=0.65, label_counts=True
+    )
     
     # Filter significant genes
     sig_df = df[(df['padj'] < pvalue_threshold) & (abs(df['log2fc']) > log2fc_threshold)].copy()
@@ -8629,20 +8768,24 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
         # Color by regulation direction
         up_genes = sig_df[sig_df['log2fc'] > 0]
         down_genes = sig_df[sig_df['log2fc'] < 0]
+        selected_up_color = _volcano_selected_color(up_color)
+        selected_down_color = _volcano_selected_color(down_color)
         
         if len(up_genes) > 0:
             ax.scatter(up_genes['log2fc'], up_genes['-log10_padj'],
-                      c=up_color, alpha=0.8, s=highlight_point_size, label=f'Up-regulated (n={len(up_genes)})',
-                      edgecolors='black', linewidths=0.5, zorder=5)
+                      c=selected_up_color, alpha=0.95, s=highlight_point_size,
+                      label=f'Selected Up-regulated (n={len(up_genes)})',
+                      edgecolors='black', linewidths=0.7, zorder=5)
         
         if len(down_genes) > 0:
             ax.scatter(down_genes['log2fc'], down_genes['-log10_padj'],
-                      c=down_color, alpha=0.8, s=highlight_point_size, label=f'Down-regulated (n={len(down_genes)})',
-                      edgecolors='black', linewidths=0.5, zorder=5)
+                      c=selected_down_color, alpha=0.95, s=highlight_point_size,
+                      label=f'Selected Down-regulated (n={len(down_genes)})',
+                      edgecolors='black', linewidths=0.7, zorder=5)
         
         # Add gene labels
         for idx, row in sig_df.iterrows():
-            ax.annotate(row['gene_name'],
+            ax.annotate(_volcano_display_label(row),
                        xy=(row['log2fc'], row['-log10_padj']),
                        xytext=(5, 5),
                        textcoords='offset points',
