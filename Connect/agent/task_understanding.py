@@ -799,6 +799,139 @@ def _metric_candidate(name: str, score: int, reason: str, column_aliases: Iterab
     return {"name": name, "score": score, "reason": reason, "column_aliases": list(column_aliases)}
 
 
+def _extract_pca_semantics(text: str) -> Dict[str, Any]:
+    """Interpret PCA preprocessing state and explained-variance denominator."""
+    lower = str(text or "").lower()
+    pseudocount_match = re.search(r"\bpseudocount(?:\s+of|\s*=|\s*:)?\s*([0-9]+(?:\.[0-9]+)?)", lower)
+    pseudocount = float(pseudocount_match.group(1)) if pseudocount_match else None
+
+    pretransformed_log10 = bool(
+        re.search(r"\b(?:already\s+)?log\s*10[-\s]?transformed\b", lower)
+        or re.search(r"\blog[-\s]?transformed\b[^.?!;]{0,40}\bbase\s*10\b", lower)
+        or re.search(r"\blog\s*10\s*(?:转换|轉換|转化|轉化)后", lower)
+    )
+    pretransformed_log2 = bool(
+        re.search(r"\b(?:already\s+)?log\s*2[-\s]?transformed\b", lower)
+        or re.search(r"\blog[-\s]?transformed\b[^.?!;]{0,40}\bbase\s*2\b", lower)
+        or re.search(r"\blog\s*2\s*(?:转换|轉換|转化|轉化)后", lower)
+    )
+    pretransformed_log_generic = bool(
+        re.search(r"\b(?:already\s+)?log[-\s]?transformed\b", lower)
+        or re.search(r"(?:已|已经|已經).{0,12}\blog.{0,8}(?:转换|轉換|转化|轉化)", lower)
+        or re.search(r"\blog.{0,8}(?:转换|轉換|转化|轉化)后", lower)
+    )
+    explicit_log10_action = bool(
+        re.search(r"\b(?:apply|perform|run|use)\b[^.?!;]{0,60}\blog\s*10\b", lower)
+        or re.search(r"\blog\s*10[-\s]?transform(?:ing)?\b", lower)
+        or re.search(r"\btransform\b[^.?!;]{0,60}\b(?:using|with)\s+log\s*10\b", lower)
+        or re.search(r"(?:进行|執行|执行|应用|套用|apply).{0,20}\blog\s*10", lower)
+    )
+    explicit_log2_action = bool(
+        re.search(r"\b(?:apply|perform|run|use)\b[^.?!;]{0,60}\blog\s*2\b", lower)
+        or re.search(r"\blog\s*2[-\s]?transform(?:ing)?\b", lower)
+        or re.search(r"\btransform\b[^.?!;]{0,60}\b(?:using|with)\s+log\s*2\b", lower)
+        or re.search(r"(?:进行|執行|执行|应用|套用|apply).{0,20}\blog\s*2", lower)
+    )
+    explicit_log_generic_action = bool(
+        re.search(r"\b(?:apply|perform|run|use)\b[^.?!;]{0,60}\blog\b", lower)
+        or re.search(r"(?:进行|執行|执行|应用|套用|apply).{0,20}\blog.{0,8}(?:转换|轉換|转化|轉化)", lower)
+    )
+
+    if pretransformed_log10 and not explicit_log10_action:
+        preprocessing = {
+            "input_state": "already_transformed",
+            "input_scale": "log10",
+            "apply_transform": "raw",
+            "pseudocount": pseudocount,
+            "reason": (
+                "The wording describes a log10-transformed matrix as the PCA input, so the "
+                "stored values are used directly and log10 is not applied a second time."
+            ),
+        }
+    elif pretransformed_log2 and not explicit_log2_action:
+        preprocessing = {
+            "input_state": "already_transformed",
+            "input_scale": "log2",
+            "apply_transform": "raw",
+            "pseudocount": pseudocount,
+            "reason": (
+                "The wording describes a log2-transformed matrix as the PCA input, so the "
+                "stored values are used directly and log2 is not applied a second time."
+            ),
+        }
+    elif pretransformed_log_generic and not explicit_log_generic_action:
+        preprocessing = {
+            "input_state": "already_transformed",
+            "input_scale": "log",
+            "apply_transform": "raw",
+            "pseudocount": pseudocount,
+            "reason": (
+                "The wording describes an already log-transformed matrix as the PCA input, so "
+                "the stored values are used directly and no additional log transform is applied."
+            ),
+        }
+    elif explicit_log10_action:
+        preprocessing = {
+            "input_state": "requires_transform",
+            "input_scale": "raw",
+            "apply_transform": "log10p1",
+            "pseudocount": 1.0 if pseudocount is None else pseudocount,
+            "reason": "The wording explicitly instructs the workflow to apply a log10 transformation before PCA.",
+        }
+    elif explicit_log2_action:
+        preprocessing = {
+            "input_state": "requires_transform",
+            "input_scale": "raw",
+            "apply_transform": "log2p1",
+            "pseudocount": 1.0 if pseudocount is None else pseudocount,
+            "reason": "The wording explicitly instructs the workflow to apply a log2 transformation before PCA.",
+        }
+    elif explicit_log_generic_action:
+        preprocessing = {
+            "input_state": "requires_transform",
+            "input_scale": "raw",
+            "apply_transform": "log1p",
+            "pseudocount": 1.0 if pseudocount is None else pseudocount,
+            "reason": "The wording explicitly instructs the workflow to apply a log transformation before PCA, but no base is specified.",
+        }
+    else:
+        preprocessing = {
+            "input_state": "as_provided",
+            "input_scale": "unspecified",
+            "apply_transform": "raw",
+            "pseudocount": pseudocount,
+            "reason": "No explicit preprocessing action was requested; PCA uses the supplied matrix values.",
+        }
+
+    top_n_match = re.search(
+        r"\b(?:top|leading|first)\s+(\d+)\s+(?:principal\s+components|pcs?)\b",
+        lower,
+    )
+    if top_n_match:
+        top_n = max(1, int(top_n_match.group(1)))
+        denominator = {
+            "mode": "top_n",
+            "top_n": top_n,
+            "reason": f"The request explicitly limits the variance denominator to the first {top_n} components.",
+        }
+    else:
+        denominator = {
+            "mode": "all",
+            "top_n": None,
+            "reason": (
+                "Total dataset variance means the sum across all available principal components."
+                if re.search(r"\btotal\s+variance\b|\bvariance\s+in\s+the\s+(?:data|dataset|matrix)\b", lower)
+                else "No truncated-component denominator was requested; all available components are used."
+            ),
+        }
+
+    preprocessing["requires_data_scale_profile"] = bool(
+        re.search(r"\blog\b|\blog\s*2\b|\blog\s*10\b|转换|轉換|转化|轉化|transformed|transform", lower)
+    )
+
+    return {"preprocessing": preprocessing, "variance_denominator": denominator}
+
+
 def extract_task_intent(question_text: str = "", user_request: str = "") -> Dict[str, Any]:
     """Read the full request into a structured intent before choosing columns."""
     text = "\n".join(part.strip() for part in (question_text or "", user_request or "") if part and str(part).strip())
@@ -834,6 +967,7 @@ def extract_task_intent(question_text: str = "", user_request: str = "") -> Dict
     if between:
         contrast = {"left": between.group(1).strip(), "right": between.group(2).strip(), "type": "between"}
 
+    pca_semantics = _extract_pca_semantics(text) if primary.get("name") == "pca_pc1_variance_percent" else {}
     return {
         "raw_text": text,
         "operation": "pca" if primary.get("name") == "pca_pc1_variance_percent" else ("unknown" if primary.get("name") == "unspecified" else "table_lookup"),
@@ -842,6 +976,7 @@ def extract_task_intent(question_text: str = "", user_request: str = "") -> Dict
         "target_entities": {"genes_or_proteins": _semantic_gene_candidates(text)},
         "contrast": contrast,
         "modality": modality,
+        "pca": pca_semantics,
         "interpretation_warnings": [
             "Multiple measurement terms were found; lower-priority terms are treated as context."
         ] if len(metrics) > 1 else [],

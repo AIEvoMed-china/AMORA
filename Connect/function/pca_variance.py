@@ -27,6 +27,157 @@ SAMPLE_ID_COLUMNS = (
 )
 
 
+def _finite_numeric_values(
+    data: pd.DataFrame,
+    sample_order: Optional[Iterable[str]] = None,
+) -> np.ndarray:
+    """Return finite numeric expression values used for scale profiling."""
+    numeric = _numeric_expression_frame(data, sample_order)
+    if numeric.empty:
+        return np.array([], dtype=float)
+    values = numeric.to_numpy(dtype=float).ravel()
+    return values[np.isfinite(values)]
+
+
+def infer_expression_log_state(
+    expression: pd.DataFrame,
+    *,
+    sample_order: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Infer whether an expression matrix already looks log-transformed.
+
+    This is intentionally heuristic. It is used as a preflight guard so the
+    Agent can avoid silently applying log transforms twice and can report when
+    task wording conflicts with the observed data scale.
+    """
+    values = _finite_numeric_values(expression, sample_order)
+    if values.size == 0:
+        return {
+            "inferred_state": "unknown",
+            "likely_log_base": "unknown",
+            "confidence": "low",
+            "reason": "No finite numeric expression values were available for scale profiling.",
+            "statistics": {},
+        }
+
+    abs_values = np.abs(values)
+    integer_fraction = float(np.mean(np.isclose(values, np.round(values), atol=1e-8)))
+    nonnegative_fraction = float(np.mean(values >= 0))
+    stats = {
+        "count": int(values.size),
+        "min": float(np.nanmin(values)),
+        "max": float(np.nanmax(values)),
+        "median": float(np.nanmedian(values)),
+        "q95": float(np.nanpercentile(values, 95)),
+        "q99": float(np.nanpercentile(values, 99)),
+        "integer_fraction": integer_fraction,
+        "nonnegative_fraction": nonnegative_fraction,
+    }
+
+    q99 = stats["q99"]
+    max_value = stats["max"]
+    median = stats["median"]
+
+    if nonnegative_fraction >= 0.98 and max_value <= 8 and q99 <= 6:
+        inferred_state = "likely_log_transformed"
+        likely_log_base = "log10_or_small_log_scale"
+        confidence = "medium"
+        reason = (
+            "Most values are non-negative and compressed into a small range "
+            "(q99 <= 6, max <= 8), which is consistent with log10/log-scale data."
+        )
+    elif max_value <= 30 and q99 <= 20 and integer_fraction < 0.95:
+        inferred_state = "likely_log_transformed"
+        likely_log_base = "log2_or_normalized_log_scale"
+        confidence = "medium"
+        reason = (
+            "Values are compressed into a typical log-expression range and are "
+            "not almost entirely integer counts."
+        )
+    elif max_value >= 100 or q99 >= 50 or (integer_fraction >= 0.95 and median >= 5):
+        inferred_state = "likely_unlogged_or_linear_scale"
+        likely_log_base = "none"
+        confidence = "medium"
+        reason = (
+            "Values include large linear-scale magnitudes or mostly integer-like "
+            "counts, which is not typical for already log-transformed expression."
+        )
+    else:
+        inferred_state = "ambiguous"
+        likely_log_base = "unknown"
+        confidence = "low"
+        reason = (
+            "The numeric range does not strongly distinguish log-transformed "
+            "data from normalized unlogged data."
+        )
+
+    return {
+        "inferred_state": inferred_state,
+        "likely_log_base": likely_log_base,
+        "confidence": confidence,
+        "reason": reason,
+        "statistics": stats,
+    }
+
+
+def resolve_pca_transform_from_intent_and_profile(
+    preprocessing: Dict[str, Any],
+    scale_profile: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Resolve the PCA transform while guarding against accidental double-log."""
+    requested = str((preprocessing or {}).get("apply_transform") or "raw").strip().lower()
+    input_state = str((preprocessing or {}).get("input_state") or "as_provided").strip().lower()
+    inferred_state = str((scale_profile or {}).get("inferred_state") or "unknown").strip().lower()
+    requested_is_log = requested in {"log10p1", "log10_plus_1", "log10", "log2p1", "log2_plus_1", "log2", "lnp1", "log1p", "natural_log_plus_1"}
+
+    warnings: List[str] = []
+    consistency = "not_checked"
+    resolved = requested or "raw"
+
+    if input_state == "already_transformed":
+        resolved = "raw"
+        if inferred_state == "likely_unlogged_or_linear_scale":
+            consistency = "wording_says_log_transformed_but_profile_looks_unlogged"
+            warnings.append(
+                "Task wording describes an already log-transformed matrix, but the numeric profile looks unlogged/linear."
+            )
+        elif inferred_state == "likely_log_transformed":
+            consistency = "consistent_already_log_transformed"
+        else:
+            consistency = "wording_says_log_transformed_profile_ambiguous"
+    elif requested_is_log and inferred_state == "likely_log_transformed":
+        resolved = "raw"
+        consistency = "requested_log_but_profile_already_log"
+        warnings.append(
+            "A log transform was requested, but the data profile already looks log-transformed; skipped the transform to avoid double-log."
+        )
+    elif requested_is_log and inferred_state == "likely_unlogged_or_linear_scale":
+        resolved = requested
+        consistency = "consistent_requires_log_transform"
+    elif requested_is_log:
+        resolved = requested
+        consistency = "requested_log_profile_ambiguous"
+        warnings.append(
+            "A log transform was requested, but the data scale profile is ambiguous; applying the requested transform and recording the ambiguity."
+        )
+    else:
+        resolved = requested or "raw"
+        consistency = "raw_or_as_provided"
+
+    return {
+        "requested_transform": requested or "raw",
+        "resolved_transform": resolved,
+        "input_state": input_state,
+        "data_profile_state": inferred_state,
+        "data_profile_confidence": (scale_profile or {}).get("confidence", "unknown"),
+        "consistency": consistency,
+        "warnings": warnings,
+        "reason": (
+            "Transform was resolved from the full task wording plus the observed expression-value scale profile."
+        ),
+    }
+
+
 def sample_order_from_metadata_table(metadata: pd.DataFrame) -> List[str]:
     """Return sample IDs from the first recognizable metadata ID column."""
     if metadata is None or metadata.empty:

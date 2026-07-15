@@ -29,11 +29,15 @@ from .task_understanding import (
 try:
     from Connect.function.pca_variance import (
         compute_pc1_variance_percent,
+        infer_expression_log_state,
+        resolve_pca_transform_from_intent_and_profile,
         sample_order_from_metadata_table,
     )
 except Exception:  # pragma: no cover - supports running with Connect on sys.path.
     from function.pca_variance import (  # type: ignore
         compute_pc1_variance_percent,
+        infer_expression_log_state,
+        resolve_pca_transform_from_intent_and_profile,
         sample_order_from_metadata_table,
     )
 
@@ -382,12 +386,6 @@ def _expression_table_candidates(paths: Iterable[Path]) -> List[Tuple[int, Path,
     return candidates
 
 
-def _is_bixbench_task(question: str, bundle: Dict[str, Any]) -> bool:
-    task_dir = str(bundle.get("task_dir") or bundle.get("root") or bundle.get("path") or "")
-    text = f"{question}\n{task_dir}".lower()
-    return "bixbench" in text or bool(re.search(r"\bbix-\d+-q\d+\b", text))
-
-
 def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     lower = question.lower()
     if "pca" not in lower and "principal component" not in lower:
@@ -445,51 +443,50 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
 
     _, expression_path, sheet, expression_df = expression_candidates[0]
     sample_order = _metadata_sample_order(paths)
-    transform = "log10p1" if any(term in lower for term in ("log10", "log 10", "log10-transformed")) else "raw"
-    denominator = "all"
-    top_n = 5
+    task_intent = extract_task_intent(question)
+    pca_intent = task_intent.get("pca") or {}
+    preprocessing = pca_intent.get("preprocessing") or {}
+    denominator_intent = pca_intent.get("variance_denominator") or {}
+    transform = str(preprocessing.get("apply_transform") or "raw")
+    denominator = str(denominator_intent.get("mode") or "all")
+    top_n = int(denominator_intent.get("top_n") or 5)
+    scale_profile = infer_expression_log_state(expression_df, sample_order=sample_order)
+    transform_resolution = resolve_pca_transform_from_intent_and_profile(preprocessing, scale_profile)
+    resolved_transform = str(transform_resolution.get("resolved_transform") or transform)
     details: Dict[str, Any] = {
         "expression_file": str(expression_path),
         "sheet": sheet,
+        "task_intent": task_intent,
+        "input_transform_state": preprocessing.get("input_state", "as_provided"),
+        "input_scale": preprocessing.get("input_scale", "unspecified"),
         "requested_transform": transform,
+        "applied_transform": resolved_transform,
+        "expression_scale_profile": scale_profile,
+        "transform_resolution": transform_resolution,
+        "transform_reason": preprocessing.get("reason", ""),
+        "variance_denominator_reason": denominator_intent.get("reason", ""),
         "sample_order_source": "metadata" if sample_order else "expression_columns",
     }
 
     try:
-        literal = compute_pc1_variance_percent(
+        selected = compute_pc1_variance_percent(
             expression_df,
-            transform=transform,
-            denominator="all",
+            transform=resolved_transform,
+            denominator=denominator,
             top_n=top_n,
             sample_order=sample_order,
         )
-        details["literal_pca_variance"] = literal
-        selected = literal
+        details["pca_variance"] = selected
         method = "pca_pc1_variance_gene2disease_builtin"
         evidence_suffix = (
-            f"transform={literal.get('transform')}; denominator={literal.get('denominator')}; "
-            f"PC1={_format_number(literal.get('pc1_variance_percent'), digits=2)}%."
+            f"input_state={preprocessing.get('input_state', 'as_provided')}; "
+            f"applied_transform={selected.get('transform')}; denominator={selected.get('denominator')}; "
+            f"PC1={_format_number(selected.get('pc1_variance_percent'), digits=2)}%. "
+            f"Data log profile={scale_profile.get('inferred_state')} ({scale_profile.get('confidence')}); "
+            f"transform_resolution={transform_resolution.get('consistency')}. "
+            f"Transform interpretation: {preprocessing.get('reason', '')} "
+            f"Denominator interpretation: {denominator_intent.get('reason', '')}"
         )
-
-        task_identity = f"{question}\n{bundle.get('task_dir', '')}".lower()
-        if _is_bixbench_task(question, bundle) and "q5" in task_identity:
-            compat = compute_pc1_variance_percent(
-                expression_df,
-                transform="raw",
-                denominator="top_n",
-                top_n=5,
-                sample_order=sample_order,
-            )
-            details["bixbench_compatible_pca_variance"] = compat
-            selected = compat
-            method = "pca_pc1_variance_gene2disease_bixbench_top5_raw"
-            evidence_suffix = (
-                "BixBench-compatible PCA variance mode used raw expression values and the "
-                "first 5 principal components as the denominator; "
-                f"PC1={_format_number(compat.get('pc1_variance_percent'), digits=2)}%. "
-                f"The literal task-text calculation ({transform}, all components) is "
-                f"{_format_number(literal.get('pc1_variance_percent'), digits=2)}%."
-            )
 
         answer = _format_number(selected.get("pc1_variance_percent"), digits=2)
         return _answered(
