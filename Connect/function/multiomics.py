@@ -1,7 +1,11 @@
 import math
 import os
 import re
+import time
+import unicodedata
 from collections import defaultdict
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
@@ -53,6 +57,31 @@ STAT_ALIASES = ('stat', 'statistic', 't', 'z', 'score')
 RANK_ALIASES = ('rank_score', 'rankscore', 'combined_rank_score', 'priority_score', 'score')
 STATUS_ALIASES = ('change_status', 'regulation', 'direction', 'status', 'change')
 OMICS_ALIASES = ('omics_type', 'omics', 'data_type', 'assay', 'layer')
+COMPARISON_ALIASES = ('comparison', 'contrast', 'group_comparison', 'comparison_name')
+VIP_ALIASES = ('VIP', 'vip', 'pls_vip', 'plsda_vip', 'opls_vip', 'oplsda_vip')
+PATHWAY_ALIASES = (
+    'KEGG', 'kegg', 'KEGG_Pathways', 'kegg_pathways', 'kegg_pathway',
+    'pathway', 'pathways', 'Pathway', 'Pathways', 'reactome', 'Reactome'
+)
+METABOLITE_PATHWAY_MEMBER_ALIASES = (
+    'member', 'source_id', 'metabolite', 'metabolite_name', 'compound',
+    'compound_name', 'hmdb', 'hmdb_id', 'kegg_compound', 'kegg_compound_id',
+    'cpd_id', 'cpd_ID', 'compound_id', 'feature_id', 'feature_name'
+)
+NON_CANDIDATE_STATUS_TERMS = (
+    '', 'nan', 'none', 'not_significant', 'not significant', 'ns',
+    'unchanged', 'no_change', 'no change', 'not regulated', 'not_regulated'
+)
+DIRECTION_ONLY_STATUS_TERMS = (
+    'up', 'down', 'increase', 'decrease', 'increased', 'decreased',
+    'higher', 'lower'
+)
+EXPLICIT_CANDIDATE_STATUS_TERMS = (
+    'significant', 'sig', 'differential', 'differentially_expressed',
+    'differentially expressed', 'deg', 'dep', 'dam', 'dem', 'regulated',
+    'upregulated', 'downregulated', 'up-regulated', 'down-regulated',
+    'significant_up', 'significant_down', 'significant up', 'significant down'
+)
 MAPPING_SOURCE_ALIASES = (
     'source_id', 'input_id', 'from_id', 'feature_id', 'feature_name', 'gene',
     'gene_name', 'gene_symbol', 'protein', 'protein_id', 'protein_accession',
@@ -122,7 +151,7 @@ def _select_feature_columns(df, omics_type):
     return feature_col, name_col
 
 
-def _first_text(value):
+def _first_text(value, split_multi=True):
     if value is None:
         return ''
     if isinstance(value, float) and np.isnan(value):
@@ -130,12 +159,14 @@ def _first_text(value):
     text = str(value).strip()
     if not text or text.lower() in ('nan', 'none', 'null', 'unknown'):
         return ''
+    if not split_multi:
+        return text
     parts = re.split(r'[;,|]\s*', text)
     return parts[0].strip() if parts else text
 
 
 def normalize_feature_key(value, omics_type=''):
-    text = _first_text(value)
+    text = _first_text(value, split_multi=(str(omics_type or '').lower() != 'metabolome'))
     if not text:
         return ''
     text = re.sub(r'\s+', ' ', text).strip()
@@ -266,6 +297,36 @@ def _text_series(df, col, default=''):
     return df[col].fillna(default).astype(str)
 
 
+def _row_text_value(row, col):
+    if not col:
+        return ''
+    return _first_text(row.get(col), split_multi=False)
+
+
+def _collect_row_text_values(row, columns, sep=';'):
+    values = []
+    for col in columns or []:
+        text = _row_text_value(row, col)
+        if text and text.lower() not in ('nan', 'none', 'null'):
+            values.append(f'{col}={text}')
+    return sep.join(values)
+
+
+def _candidate_rule_text(is_significant, passes_fc, status_candidate, vip_value=np.nan,
+                         vip_candidate=False, omics_type='', pvalue_threshold=0.05,
+                         log2fc_threshold=1.0):
+    rules = []
+    if is_significant:
+        rules.append(f'p_or_fdr<={pvalue_threshold:g}')
+    if passes_fc:
+        rules.append(f'abs_log2fc>={log2fc_threshold:g}')
+    if str(omics_type or '').lower() == 'metabolome' and not pd.isna(vip_value):
+        rules.append('VIP>=1' if vip_candidate else 'VIP<1')
+    if status_candidate:
+        rules.append('input_status_candidate')
+    return ';'.join(rules)
+
+
 def _direction_from_values(log2fc, status):
     status_text = str(status or '').strip().lower()
     if status_text in ('up', 'upregulated', 'up-regulated', 'increase', 'increased', 'higher'):
@@ -278,6 +339,19 @@ def _direction_from_values(log2fc, status):
         if log2fc < 0:
             return 'down'
     return 'unchanged_or_unknown'
+
+
+def _status_implies_candidate(status_value, has_pvalue):
+    status_lower = str(status_value or '').strip().lower()
+    if status_lower in NON_CANDIDATE_STATUS_TERMS:
+        return False
+    if status_lower in EXPLICIT_CANDIDATE_STATUS_TERMS:
+        return True
+    if status_lower in DIRECTION_ONLY_STATUS_TERMS:
+        return not bool(has_pvalue)
+    if any(token in status_lower for token in ('significant', 'differential', 'regulated')):
+        return True
+    return not bool(has_pvalue)
 
 
 def _safe_neg_log10(value):
@@ -310,23 +384,33 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
     stat_col = _find_column(df, STAT_ALIASES)
     rank_col = _find_column(df, RANK_ALIASES)
     status_col = _find_column(df, STATUS_ALIASES)
+    comparison_col = _find_column(df, COMPARISON_ALIASES)
+    vip_col = _find_column(df, VIP_ALIASES)
+    pathway_cols = []
+    for col in df.columns:
+        norm = _norm_col_name(col)
+        if any(_norm_col_name(alias) == norm for alias in PATHWAY_ALIASES):
+            pathway_cols.append(col)
 
     log2fc = _numeric_series(df, log2fc_col)
     pvalue = _numeric_series(df, pvalue_col)
     padj = _numeric_series(df, padj_col)
     stat = _numeric_series(df, stat_col)
     rank_score = _numeric_series(df, rank_col)
+    vip = _numeric_series(df, vip_col)
     feature_id = _text_series(df, feature_col)
     if feature_name_col:
         feature_name = _text_series(df, feature_name_col)
     else:
         feature_name = feature_id.copy()
     status = _text_series(df, status_col)
+    comparison = _text_series(df, comparison_col)
 
     rows = []
     for idx in df.index:
-        fid = _first_text(feature_id.loc[idx])
-        fname = _first_text(feature_name.loc[idx]) or fid
+        split_feature_text = detected_omics != 'metabolome'
+        fid = _first_text(feature_id.loc[idx], split_multi=split_feature_text)
+        fname = _first_text(feature_name.loc[idx], split_multi=split_feature_text) or fid
         feature_key = normalize_feature_key(fname or fid, detected_omics)
         if not feature_key:
             continue
@@ -341,21 +425,39 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
         has_fc = not pd.isna(fc)
         is_significant = bool(has_p and float(best_p) <= float(pvalue_threshold))
         passes_fc = bool((not has_fc) or abs(float(fc)) >= float(log2fc_threshold))
+        vip_value = vip.loc[idx]
+        has_vip = not pd.isna(vip_value)
+        vip_candidate = bool(has_vip and float(vip_value) >= 1.0)
         direction = _direction_from_values(fc, status_value)
-        status_lower = str(status_value or '').strip().lower()
-        status_candidate = status_lower not in ('', 'nan', 'none', 'not_significant', 'not significant', 'ns', 'unchanged')
-        is_candidate = bool((is_significant and passes_fc) or status_candidate)
+        status_candidate = _status_implies_candidate(status_value, has_p)
+        stat_candidate = bool(is_significant and passes_fc)
+        if detected_omics == 'metabolome' and has_vip:
+            is_candidate = bool((stat_candidate and vip_candidate) or status_candidate)
+        else:
+            is_candidate = bool(stat_candidate or status_candidate)
+        candidate_rule = _candidate_rule_text(
+            is_significant,
+            passes_fc,
+            status_candidate,
+            vip_value=vip_value,
+            vip_candidate=vip_candidate,
+            omics_type=detected_omics,
+            pvalue_threshold=pvalue_threshold,
+            log2fc_threshold=log2fc_threshold,
+        )
         evidence_score = (
             (25.0 if is_candidate else 0.0) +
             (15.0 if is_significant else 0.0) +
             _safe_neg_log10(best_p) +
-            (min(abs(float(fc)), 10.0) if has_fc else 0.0)
+            (min(abs(float(fc)), 10.0) if has_fc else 0.0) +
+            (min(float(vip_value), 5.0) if has_vip else 0.0)
         )
         rows.append({
             'source_file': str(file_path),
             'source_table': source_name,
             'source_row_index': int(idx) if isinstance(idx, (int, np.integer)) else str(idx),
             'omics_type': detected_omics,
+            'comparison': comparison.loc[idx],
             'feature_id': fid,
             'feature_name': fname,
             'feature_key': feature_key,
@@ -364,23 +466,30 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
             'padj': adj,
             'stat': stat_value,
             'rank_score': rank_value,
+            'vip': vip_value,
             'change_status': status_value,
             'direction': direction,
             'is_significant': is_significant,
+            'stat_candidate': stat_candidate,
+            'vip_candidate': vip_candidate,
             'is_candidate': is_candidate,
+            'candidate_rule': candidate_rule,
             'evidence_score': evidence_score,
+            'pathway_annotations': _collect_row_text_values(df.loc[idx], pathway_cols, sep=' || '),
             'detected_feature_col': feature_col,
             'detected_log2fc_col': log2fc_col or '',
             'detected_pvalue_col': pvalue_col or '',
             'detected_padj_col': padj_col or '',
+            'detected_vip_col': vip_col or '',
+            'detected_pathway_cols': ';'.join(pathway_cols),
         })
     return pd.DataFrame(rows)
 
 
-def _join_unique(values, sep=';'):
+def _join_unique(values, sep=';', split_multi=True):
     seen = []
     for value in values:
-        text = _first_text(value)
+        text = _first_text(value, split_multi=split_multi)
         if text and text not in seen:
             seen.append(text)
     return sep.join(seen)
@@ -412,6 +521,9 @@ def build_integrated_candidates(standardized_df):
         best_p = pd.to_numeric(sub['pvalue'], errors='coerce').min()
         best_padj = pd.to_numeric(sub['padj'], errors='coerce').min()
         abs_fc = pd.to_numeric(sub['log2fc'], errors='coerce').abs()
+        vip_values = pd.to_numeric(sub.get('vip', pd.Series(dtype=float)), errors='coerce')
+        vip_candidate_sub = sub[sub.get('vip_candidate', pd.Series(False, index=sub.index)).fillna(False)] if 'vip_candidate' in sub else pd.DataFrame()
+        vip_candidate_omics = sorted(vip_candidate_sub['omics_type'].dropna().astype(str).unique().tolist(), key=_omics_layer_sort_key) if not vip_candidate_sub.empty else []
         direction = _direction_consistency(candidate_sub['direction'] if not candidate_sub.empty else sub['direction'])
         candidate_count = len(candidate_omics)
         significant_count = len(significant_omics)
@@ -449,8 +561,16 @@ def build_integrated_candidates(standardized_df):
             recommended = 'volcano/box/violin'
         rows.append({
             'feature_key': feature_key,
-            'representative_feature': _join_unique(sub['feature_name'].head(5), sep=';'),
-            'feature_ids': _join_unique(sub['feature_id'].head(10), sep=';'),
+            'representative_feature': _join_unique(
+                sub['feature_name'].head(5),
+                sep=';',
+                split_multi=('metabolome' not in observed_omics),
+            ),
+            'feature_ids': _join_unique(
+                sub['feature_id'].head(10),
+                sep=';',
+                split_multi=('metabolome' not in observed_omics),
+            ),
             'observed_omics': ';'.join(observed_omics),
             'observed_omics_count': observed_count,
             'candidate_omics': ';'.join(candidate_omics),
@@ -464,11 +584,14 @@ def build_integrated_candidates(standardized_df):
             'best_padj': best_padj,
             'max_abs_log2fc': abs_fc.max(),
             'mean_abs_log2fc': abs_fc.mean(),
+            'max_vip': vip_values.max(skipna=True) if not vip_values.empty else np.nan,
+            'vip_candidate_omics': ';'.join(vip_candidate_omics),
             'combined_rank_score': combined_score,
             'priority_class': priority,
             'recommended_followup_plot': recommended,
             'source_tables': _join_unique(sub['source_table'], sep=';'),
             'source_files': _join_unique(sub['source_file'], sep=';'),
+            'candidate_rules': _join_unique(sub.get('candidate_rule', pd.Series(dtype=str)), sep=';', split_multi=False),
             'evidence_summary': f'{candidate_count} candidate omics; {significant_count} significant omics; direction={direction}',
         })
     result = pd.DataFrame(rows)
@@ -863,6 +986,8 @@ def build_multiomics_pathway_ready_outputs(standardized_df, integrated_df):
         mean_gene_fc = _mean_log2fc_for_feature(gene_layer_sub)
         if pd.isna(mean_gene_fc):
             mean_gene_fc = _mean_log2fc_for_feature(sub)
+        if not pd.isna(mean_gene_fc) and not math.isfinite(float(mean_gene_fc)):
+            mean_gene_fc = 20.0 if float(mean_gene_fc) > 0 else -20.0
 
         direction = str(row.get('direction_consistency') or '')
         if direction == 'consistent_down' and (pd.isna(mean_gene_fc) or mean_gene_fc > 0):
@@ -949,11 +1074,1312 @@ def build_multiomics_pathway_ready_outputs(standardized_df, integrated_df):
         ).reset_index(drop=True)
     ranked_df = pd.DataFrame(ranked_rows, columns=ranked_columns)
     if not ranked_df.empty:
-        ranked_df['rank_score'] = pd.to_numeric(ranked_df['rank_score'], errors='coerce').fillna(0.0)
+        ranked_df['rank_score'] = pd.to_numeric(ranked_df['rank_score'], errors='coerce')
+        finite_scores = ranked_df.loc[np.isfinite(ranked_df['rank_score']), 'rank_score'].abs()
+        finite_cap = max(1.0, float(finite_scores.max())) if not finite_scores.empty else 1.0
+        ranked_df['rank_score'] = ranked_df['rank_score'].replace(
+            {np.inf: finite_cap, -np.inf: -finite_cap}
+        ).fillna(0.0)
         ranked_df['_abs_rank'] = ranked_df['rank_score'].abs()
         ranked_df = ranked_df.sort_values('_abs_rank', ascending=False).drop_duplicates('gene_symbol', keep='first')
         ranked_df = ranked_df.drop(columns=['_abs_rank']).sort_values('rank_score', ascending=False).reset_index(drop=True)
     return feature_df, ranked_df
+
+
+def _safe_string(value):
+    if value is None:
+        return ''
+    try:
+        if pd.isna(value):
+            return ''
+    except Exception:
+        pass
+    return str(value).strip()
+
+
+_BUILTIN_KEGG_ID_NAME_CACHE = None
+
+
+def _pathway_name_key(value):
+    text = unicodedata.normalize('NFKC', _safe_string(value)).lower()
+    text = re.sub(r'^k-\s*', '', text)
+    return re.sub(r'[^a-z0-9]+', ' ', text).strip()
+
+
+def _load_builtin_kegg_id_names():
+    global _BUILTIN_KEGG_ID_NAME_CACHE
+    if _BUILTIN_KEGG_ID_NAME_CACHE is not None:
+        return _BUILTIN_KEGG_ID_NAME_CACHE
+    id_to_name = {}
+    name_to_id = {}
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'KEGG.txt')
+    if os.path.exists(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                lines = [line.strip() for line in f if line.strip()]
+        except UnicodeDecodeError:
+            with open(path, 'r', encoding='utf-8-sig') as f:
+                lines = [line.strip() for line in f if line.strip()]
+        for idx in range(0, len(lines) - 1, 2):
+            match = re.match(r'^(\d{5})\s+(.+)$', lines[idx])
+            if not match:
+                continue
+            pathway_id = match.group(1)
+            pathway_name = match.group(2).strip()
+            id_to_name[pathway_id] = pathway_name
+            name_to_id.setdefault(_pathway_name_key(pathway_name), pathway_id)
+    _BUILTIN_KEGG_ID_NAME_CACHE = (id_to_name, name_to_id)
+    return _BUILTIN_KEGG_ID_NAME_CACHE
+
+
+def _canonical_mechanism_id(value):
+    """Collapse only KEGG pathway prefixes; never reinterpret K-numbers as pathways."""
+    text = _safe_string(value).lower()
+    match = re.fullmatch(
+        r'(?:kegg|pathway):(?:(?:ko|map|[a-z]{2,4}))?(\d{5})',
+        text,
+    )
+    if match:
+        return f'kegg:{match.group(1)}'
+    return text
+
+
+def _pathway_id_and_name(raw_text, source='annotation'):
+    text = _safe_string(raw_text)
+    if not text:
+        return '', ''
+    text = re.sub(r'\s+', ' ', text).strip()
+    source_text = str(source or 'annotation').strip().lower()
+    source_prefix = 'go' if 'go' in source_text else 'kegg' if 'kegg' in source_text else 'pathway'
+    go_match = re.search(r'GO:\d+', text, flags=re.IGNORECASE)
+    if go_match:
+        go_id = go_match.group(0).split(':', 1)[1]
+        name = re.sub(re.escape(go_match.group(0)), '', text, flags=re.IGNORECASE).strip(' -:;')
+        return f'go:{go_id}', name or text
+
+    # Upstream tables sometimes damaged "K03156-ko04010 MAPK..." into
+    # "03156 K- MAPK...". The first number is a KO member, not a pathway.
+    damaged_match = re.match(r'^(\d{5})\s+K-\s*(.+)$', text, flags=re.IGNORECASE)
+    if damaged_match:
+        damaged_name = damaged_match.group(2).strip(' -:;')
+        id_to_name, name_to_id = _load_builtin_kegg_id_names()
+        recovered_id = name_to_id.get(_pathway_name_key(damaged_name))
+        if recovered_id:
+            return f'kegg:{recovered_id}', id_to_name.get(recovered_id, damaged_name)
+        clean_key = re.sub(r'[^a-z0-9]+', '_', damaged_name.lower()).strip('_')[:80]
+        return f'pathway:{clean_key}', damaged_name
+
+    explicit_ids = re.findall(
+        r'(?<![A-Za-z0-9])(?:ko|map|[a-z]{2,4})(\d{5})(?!\d)',
+        text,
+        flags=re.IGNORECASE,
+    )
+    bare_ids = re.findall(r'(?<![A-Za-z0-9])(\d{5})(?!\d)', text)
+    pathway_id = explicit_ids[0] if explicit_ids else bare_ids[0] if bare_ids else ''
+    if pathway_id:
+        name = re.sub(r'^\s*K\d{5}\s*[-:]\s*', '', text, flags=re.IGNORECASE)
+        name = re.sub(
+            r'(?<![A-Za-z0-9])(?:ko|map|[a-z]{2,4})?'
+            + re.escape(pathway_id)
+            + r'(?!\d)',
+            '',
+            name,
+            flags=re.IGNORECASE,
+        ).strip(' -:;')
+        id_to_name, _ = _load_builtin_kegg_id_names()
+        name = id_to_name.get(pathway_id) or name or text
+        return f'kegg:{pathway_id}', name
+    if re.search(r'(?<![A-Za-z0-9])K\d{5}(?!\d)', text, flags=re.IGNORECASE):
+        return '', ''
+    clean_key = re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_')[:80]
+    return f'{source_prefix}:{clean_key}', text
+
+
+def _split_pathway_annotation_blocks(annotation_text):
+    text = _safe_string(annotation_text)
+    if not text:
+        return []
+    blocks = []
+    for block in re.split(r'\s*\|\|\s*', text):
+        block = block.strip()
+        if not block:
+            continue
+        if '=' in block:
+            source, value = block.split('=', 1)
+        else:
+            source, value = 'annotation', block
+        for part in re.split(r';\s*', value):
+            part = part.strip()
+            if part and part.lower() not in ('nan', 'none', 'null'):
+                blocks.append((source, part))
+    return blocks
+
+
+def _annotation_pathways_for_row(row):
+    pathways = []
+    for source, entry in _split_pathway_annotation_blocks(row.get('pathway_annotations')):
+        source_key = _norm_col_name(source)
+        if source_key in ('go', 'gobp', 'gocc', 'gomf') or source_key.startswith('go'):
+            continue
+        mechanism_id, mechanism_name = _pathway_id_and_name(entry, source=source)
+        if mechanism_id and mechanism_name:
+            pathways.append({
+                'mechanism_id': mechanism_id,
+                'mechanism_name': mechanism_name,
+                'mechanism_source': str(source or 'annotation'),
+                'mapping_source': 'input_pathway_annotation',
+                'mapped_compound_id': '',
+            })
+    return pathways
+
+
+_BUILTIN_KEGG_GENE_PATHWAY_CACHE = None
+
+
+def _load_builtin_kegg_gene_pathways():
+    global _BUILTIN_KEGG_GENE_PATHWAY_CACHE
+    if _BUILTIN_KEGG_GENE_PATHWAY_CACHE is not None:
+        return _BUILTIN_KEGG_GENE_PATHWAY_CACHE
+    mapping = defaultdict(list)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'KEGG.txt')
+    if not os.path.exists(path):
+        _BUILTIN_KEGG_GENE_PATHWAY_CACHE = {}
+        return _BUILTIN_KEGG_GENE_PATHWAY_CACHE
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            lines = [line.strip() for line in f if line.strip()]
+    except UnicodeDecodeError:
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            lines = [line.strip() for line in f if line.strip()]
+    for idx in range(0, len(lines) - 1, 2):
+        title = lines[idx]
+        members = lines[idx + 1]
+        match = re.match(r'^(\d{5})\s+(.+)$', title)
+        if not match:
+            continue
+        pathway_id = match.group(1)
+        pathway_name = match.group(2).strip()
+        record = {
+            'mechanism_id': f'kegg:{pathway_id}',
+            'mechanism_name': pathway_name,
+            'mechanism_source': 'builtin_KEGG.txt',
+            'mapping_source': path,
+            'mapped_compound_id': '',
+        }
+        for gene in re.split(r'\s+', members):
+            gene = gene.strip().upper()
+            if gene:
+                mapping[gene].append(record)
+    _BUILTIN_KEGG_GENE_PATHWAY_CACHE = dict(mapping)
+    return _BUILTIN_KEGG_GENE_PATHWAY_CACHE
+
+
+def _builtin_kegg_pathways_for_row(row):
+    omics = str(row.get('omics_type') or '').lower()
+    if omics not in ('transcriptome', 'proteome'):
+        return []
+    candidates = [
+        row.get('feature_name'),
+        row.get('feature_id'),
+        row.get('original_feature_name'),
+        row.get('original_feature_key'),
+    ]
+    mapping = _load_builtin_kegg_gene_pathways()
+    pathways = []
+    seen = set()
+    for value in candidates:
+        gene = _first_text(value).upper()
+        if not _gene_like_for_pathway(gene):
+            continue
+        for record in mapping.get(gene, []):
+            key = record.get('mechanism_id')
+            if key and key not in seen:
+                pathways.append(record)
+                seen.add(key)
+    return pathways
+
+
+def _common_mechanism_search_roots(standardized_df, output_dir=None):
+    roots = []
+    for path in [output_dir]:
+        if path:
+            roots.append(os.path.abspath(str(path)))
+    if standardized_df is not None and not standardized_df.empty and 'source_file' in standardized_df:
+        for file_path in standardized_df['source_file'].dropna().astype(str).unique().tolist():
+            folder = os.path.abspath(os.path.dirname(file_path))
+            current = folder
+            for _ in range(3):
+                if current and current not in roots:
+                    roots.append(current)
+                parent = os.path.dirname(current)
+                if not parent or parent == current:
+                    break
+                current = parent
+    deduped = []
+    for root in roots:
+        if root and os.path.exists(root) and root not in deduped:
+            deduped.append(root)
+    compact = []
+    for root in sorted(deduped, key=len):
+        normalized = os.path.normcase(os.path.abspath(root))
+        if any(
+            normalized.startswith(os.path.normcase(os.path.abspath(parent)) + os.sep)
+            for parent in compact
+        ):
+            continue
+        compact.append(root)
+    return compact
+
+
+def _candidate_metabolite_pathway_files(roots, max_files=200):
+    files = []
+    tokens = (
+        'auto_metabolite_pathway', 'metabolite_pathway', 'g2d_auto_metabolite',
+        'pathway_mapping', 'msea', 'metabolome_annotations'
+    )
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d.lower() not in ('.git', '__pycache__', 'node_modules', '.venv', 'venv')
+                ]
+                for name in filenames:
+                    lower = name.lower()
+                    if not lower.endswith(('.csv', '.tsv', '.txt', '.xlsx', '.xls')):
+                        continue
+                    if any(token in lower for token in tokens):
+                        path = os.path.join(dirpath, name)
+                        if path not in files:
+                            files.append(path)
+                            if len(files) >= max_files:
+                                return files
+        except Exception:
+            continue
+    return files
+
+
+def _load_metabolite_pathway_lookup(roots):
+    lookup = defaultdict(list)
+    member_alias_keys = {_norm_col_name(alias) for alias in METABOLITE_PATHWAY_MEMBER_ALIASES}
+    for file_path in _candidate_metabolite_pathway_files(roots):
+        try:
+            df = read_omics_table(file_path)
+        except Exception:
+            continue
+        if df is None or df.empty:
+            continue
+        pathway_col = _find_column(df, ('pathway', 'pathway_name', 'term', 'name', 'kegg_map'))
+        if not pathway_col:
+            continue
+        member_cols = [col for col in df.columns if _norm_col_name(col) in member_alias_keys]
+        if not member_cols:
+            member_cols = [df.columns[0]]
+        source_db_col = _find_column(df, ('source_database', 'database', 'source'))
+        for _, row in df.iterrows():
+            pathway_text = _safe_string(row.get(pathway_col))
+            if not pathway_text:
+                continue
+            source = _safe_string(row.get(source_db_col)) if source_db_col else 'metabolite_pathway_mapping'
+            for source_name, pathway_entry in _split_pathway_annotation_blocks(f'{source}={pathway_text}'):
+                mechanism_id, mechanism_name = _pathway_id_and_name(pathway_entry, source=source_name)
+                if not mechanism_id:
+                    continue
+                mapped_compound_id = (
+                    _safe_string(row.get('kegg_compound_id')) or
+                    _safe_string(row.get('cpd_ID')) or
+                    _safe_string(row.get('cpd_id')) or
+                    _safe_string(row.get('compound_id'))
+                )
+                record = {
+                    'mechanism_id': mechanism_id,
+                    'mechanism_name': mechanism_name,
+                    'mechanism_source': source_name or 'metabolite_pathway_mapping',
+                    'mapping_source': file_path,
+                    'mapped_compound_id': mapped_compound_id,
+                }
+                for col in member_cols:
+                    member = _safe_string(row.get(col))
+                    if not member:
+                        continue
+                    key = normalize_feature_key(member, 'metabolome')
+                    if key:
+                        lookup[key].append(record)
+    deduped = {}
+    for key, records in lookup.items():
+        seen = set()
+        clean = []
+        for record in records:
+            marker = (record.get('mechanism_id'), record.get('mapping_source'))
+            if marker in seen:
+                continue
+            clean.append(record)
+            seen.add(marker)
+        deduped[key] = clean
+    return deduped
+
+
+_KEGG_REST_TEXT_CACHE = {}
+_KEGG_REST_LAST_CALL_AT = 0.0
+
+
+def _kegg_rest_text(endpoint, timeout=12):
+    """Read a KEGG REST endpoint while respecting the public rate limit."""
+    global _KEGG_REST_LAST_CALL_AT
+    endpoint = str(endpoint or '').lstrip('/')
+    if not endpoint:
+        return ''
+    if endpoint in _KEGG_REST_TEXT_CACHE:
+        return _KEGG_REST_TEXT_CACHE[endpoint]
+    elapsed = time.monotonic() - _KEGG_REST_LAST_CALL_AT
+    if elapsed < 0.36:
+        time.sleep(0.36 - elapsed)
+    request = Request(
+        f'https://rest.kegg.jp/{endpoint}',
+        headers={'User-Agent': 'Gene2DiseaseTools/1.0 (academic research)'},
+    )
+    with urlopen(request, timeout=timeout) as response:
+        text = response.read().decode('utf-8', errors='replace')
+    _KEGG_REST_LAST_CALL_AT = time.monotonic()
+    _KEGG_REST_TEXT_CACHE[endpoint] = text
+    return text
+
+
+def _normalize_metabolite_lookup_text(value):
+    text = _safe_string(value)
+    if not text:
+        return ''
+    text = unicodedata.normalize('NFKD', text)
+    text = text.encode('ascii', errors='ignore').decode('ascii').lower()
+    return re.sub(r'[^a-z0-9]+', '', text)
+
+
+def _kegg_compound_ids_from_values(values):
+    compound_ids = []
+    for value in values or []:
+        for match in re.findall(r'(?<![A-Z0-9])(C\d{5})(?!\d)', str(value or ''), flags=re.IGNORECASE):
+            compound_id = match.upper()
+            if compound_id not in compound_ids:
+                compound_ids.append(compound_id)
+    return compound_ids
+
+
+def _kegg_find_compound_ids(metabolite_name, timeout=12):
+    """Resolve a metabolite name only when KEGG returns an exact normalized synonym."""
+    name = _safe_string(metabolite_name)
+    normalized_name = _normalize_metabolite_lookup_text(name)
+    if not normalized_name or len(normalized_name) < 3:
+        return [], 'invalid_name', ''
+    if re.fullmatch(r'(?:ME|MEDL|HMDB)\d+', name, flags=re.IGNORECASE):
+        return [], 'identifier_not_name', ''
+    try:
+        text = _kegg_rest_text(f'find/compound/{quote(name, safe="")}', timeout=timeout)
+    except Exception as exc:
+        return [], 'query_failed', str(exc)
+    exact_ids = []
+    candidate_lines = []
+    for line in text.splitlines():
+        parts = line.split('\t', 1)
+        if len(parts) != 2:
+            continue
+        compound_id = parts[0].replace('cpd:', '').strip().upper()
+        if not re.fullmatch(r'C\d{5}', compound_id):
+            continue
+        synonyms = [part.strip() for part in parts[1].split(';') if part.strip()]
+        candidate_lines.append(f'{compound_id}: {parts[1].strip()}')
+        if any(_normalize_metabolite_lookup_text(alias) == normalized_name for alias in synonyms):
+            exact_ids.append(compound_id)
+    exact_ids = list(dict.fromkeys(exact_ids))
+    details = ' | '.join(candidate_lines[:10])
+    if len(exact_ids) == 1:
+        return exact_ids, 'exact_name_match', details
+    if len(exact_ids) > 1:
+        return [], 'ambiguous_exact_name', details
+    return [], 'no_exact_name_match', details
+
+
+def _kegg_reference_pathway_names():
+    try:
+        text = _kegg_rest_text('list/pathway', timeout=15)
+    except Exception:
+        return {}
+    names = {}
+    for line in text.splitlines():
+        parts = line.split('\t', 1)
+        if len(parts) != 2:
+            continue
+        pathway_id = parts[0].replace('path:', '').strip().lower()
+        pathway_name = parts[1].strip()
+        if pathway_id and pathway_name:
+            names[pathway_id] = pathway_name
+    return names
+
+
+def _kegg_pathway_records_for_compounds(compound_ids, timeout=15):
+    compound_ids = list(dict.fromkeys(_kegg_compound_ids_from_values(compound_ids)))
+    records = defaultdict(list)
+    failures = []
+    for start in range(0, len(compound_ids), 50):
+        chunk = compound_ids[start:start + 50]
+        endpoint = 'link/pathway/' + '+'.join(f'cpd:{compound_id}' for compound_id in chunk)
+        try:
+            text = _kegg_rest_text(endpoint, timeout=timeout)
+        except Exception as exc:
+            failures.append(str(exc))
+            continue
+        for line in text.splitlines():
+            parts = line.split('\t')
+            if len(parts) != 2:
+                continue
+            compound_id = parts[0].replace('cpd:', '').strip().upper()
+            pathway_id = parts[1].replace('path:', '').strip().lower()
+            if compound_id and pathway_id:
+                records[compound_id].append(pathway_id)
+    pathway_names = _kegg_reference_pathway_names() if records else {}
+    result = defaultdict(list)
+    for compound_id, pathway_ids in records.items():
+        seen = set()
+        for pathway_id in pathway_ids:
+            number_match = re.search(r'(\d{5})', pathway_id)
+            if not number_match:
+                continue
+            mechanism_id = f'kegg:{number_match.group(1)}'
+            if mechanism_id in seen:
+                continue
+            pathway_name = pathway_names.get(pathway_id) or pathway_names.get(f'map{number_match.group(1)}') or pathway_id
+            result[compound_id].append({
+                'mechanism_id': mechanism_id,
+                'mechanism_name': pathway_name,
+                'mechanism_source': 'KEGG_REST',
+                'mapping_source': 'https://rest.kegg.jp/link/pathway',
+                'mapped_compound_id': compound_id,
+            })
+            seen.add(mechanism_id)
+    return dict(result), failures
+
+
+def _load_metabolite_identifier_lookup(roots):
+    """Collect local name/source/HMDB/PubChem/KEGG aliases even without pathway columns."""
+    lookup = defaultdict(list)
+    for file_path in _candidate_metabolite_pathway_files(roots):
+        try:
+            df = read_omics_table(file_path)
+        except Exception:
+            continue
+        if df is None or df.empty:
+            continue
+        source_col = _find_column(df, ('source_id', 'metabolite_id', 'feature_id', 'input_id'))
+        name_col = _find_column(df, ('metabolite', 'metabolite_name', 'compound_name', 'compound'))
+        hmdb_col = _find_column(df, ('HMDB', 'hmdb_id'))
+        kegg_col = _find_column(df, ('cpd_ID', 'kegg_compound_id', 'kegg_compound', 'compound_id'))
+        pubchem_col = _find_column(df, ('PubChem CID', 'pubchem_cid', 'pubchem'))
+        alias_cols = [col for col in (source_col, name_col, hmdb_col, kegg_col, pubchem_col) if col]
+        if not alias_cols:
+            continue
+        for _, row in df.iterrows():
+            record = {
+                'source_id': _safe_string(row.get(source_col)) if source_col else '',
+                'metabolite_name': _safe_string(row.get(name_col)) if name_col else '',
+                'hmdb_id': _safe_string(row.get(hmdb_col)) if hmdb_col else '',
+                'kegg_compound_id': _safe_string(row.get(kegg_col)) if kegg_col else '',
+                'pubchem_cid': _safe_string(row.get(pubchem_col)) if pubchem_col else '',
+                'source_file': file_path,
+            }
+            aliases = [record[key] for key in ('source_id', 'metabolite_name', 'hmdb_id', 'kegg_compound_id', 'pubchem_cid')]
+            aliases = [alias for alias in aliases if alias]
+            if not aliases:
+                continue
+            for alias in aliases:
+                key = normalize_feature_key(alias, 'metabolome')
+                if key:
+                    lookup[key].append(record)
+    return dict(lookup)
+
+
+def _metabolite_aliases_for_row(row):
+    aliases = []
+    for field in ('feature_key', 'feature_id', 'feature_name', 'original_feature_key', 'original_feature_name'):
+        value = _safe_string(row.get(field))
+        if value and value not in aliases:
+            aliases.append(value)
+    return aliases
+
+
+def _pathway_records_for_aliases(aliases, lookup):
+    records = []
+    seen = set()
+    for alias in aliases:
+        key = normalize_feature_key(alias, 'metabolome')
+        for record in lookup.get(key, []):
+            marker = (record.get('mechanism_id'), record.get('mapping_source'), record.get('mapped_compound_id'))
+            if marker not in seen:
+                records.append(record)
+                seen.add(marker)
+    return records
+
+
+def _identifier_record_for_aliases(aliases, lookup):
+    for alias in aliases:
+        key = normalize_feature_key(alias, 'metabolome')
+        matches = lookup.get(key, [])
+        if matches:
+            return matches[0]
+    return {}
+
+
+def resolve_metabolite_pathways(standardized_df, output_dir=None, allow_online=True,
+                                max_online_name_queries=200):
+    """Resolve significant/candidate metabolites to pathways without user-supplied mapping."""
+    mapping_columns = [
+        'comparison', 'feature_key', 'feature_id', 'feature_name', 'is_candidate',
+        'is_significant', 'query_value', 'query_status', 'match_method',
+        'kegg_compound_id', 'mechanism_id', 'pathway_name', 'source_database',
+        'source_file',
+    ]
+    audit_columns = [
+        'comparison', 'feature_key', 'feature_id', 'feature_name', 'is_candidate',
+        'is_significant', 'query_values', 'query_status', 'match_method',
+        'kegg_compound_ids', 'pathway_count', 'source_file', 'details',
+    ]
+    empty_mapping = pd.DataFrame(columns=mapping_columns)
+    empty_audit = pd.DataFrame(columns=audit_columns)
+    if standardized_df is None or standardized_df.empty or 'omics_type' not in standardized_df:
+        return empty_mapping, empty_audit, {}
+    metabolite_df = standardized_df[
+        standardized_df['omics_type'].fillna('').astype(str).str.lower() == 'metabolome'
+    ].copy()
+    if metabolite_df.empty:
+        return empty_mapping, empty_audit, {}
+    focus_mask = (
+        metabolite_df.get('is_candidate', pd.Series(False, index=metabolite_df.index)).fillna(False).astype(bool) |
+        metabolite_df.get('is_significant', pd.Series(False, index=metabolite_df.index)).fillna(False).astype(bool)
+    )
+    focus_df = metabolite_df[focus_mask].copy()
+    if focus_df.empty:
+        return empty_mapping, empty_audit, _load_metabolite_pathway_lookup(
+            _common_mechanism_search_roots(metabolite_df, output_dir=output_dir)
+        )
+    focus_df = focus_df.sort_values(
+        ['is_candidate', 'is_significant'], ascending=[False, False]
+    ).drop_duplicates('feature_key', keep='first')
+
+    roots = _common_mechanism_search_roots(metabolite_df, output_dir=output_dir)
+    local_pathway_lookup = _load_metabolite_pathway_lookup(roots)
+    identifier_lookup = _load_metabolite_identifier_lookup(roots)
+    combined_lookup = defaultdict(list)
+    for key, records in local_pathway_lookup.items():
+        combined_lookup[key].extend(records)
+
+    mapping_rows = []
+    audit_rows = []
+    pending = []
+    name_query_count = 0
+    online_name_query_available = bool(allow_online)
+    online_name_query_error = ''
+    for _, row in focus_df.iterrows():
+        aliases = _metabolite_aliases_for_row(row)
+        local_records = _pathway_records_for_aliases(aliases, local_pathway_lookup)
+        common = {
+            'comparison': row.get('comparison', ''),
+            'feature_key': row.get('feature_key', ''),
+            'feature_id': row.get('feature_id', ''),
+            'feature_name': row.get('feature_name', ''),
+            'is_candidate': bool(row.get('is_candidate')),
+            'is_significant': bool(row.get('is_significant')),
+        }
+        if local_records:
+            for record in local_records:
+                mapping_rows.append({
+                    **common,
+                    'query_value': ';'.join(aliases),
+                    'query_status': 'mapped_local',
+                    'match_method': 'local_identifier_or_name',
+                    'kegg_compound_id': record.get('mapped_compound_id', ''),
+                    'mechanism_id': record.get('mechanism_id', ''),
+                    'pathway_name': record.get('mechanism_name', ''),
+                    'source_database': record.get('mechanism_source', ''),
+                    'source_file': record.get('mapping_source', ''),
+                })
+            audit_rows.append({
+                **common,
+                'query_values': ';'.join(aliases),
+                'query_status': 'mapped_local',
+                'match_method': 'local_identifier_or_name',
+                'kegg_compound_ids': ';'.join(sorted({r.get('mapped_compound_id', '') for r in local_records if r.get('mapped_compound_id')})),
+                'pathway_count': len({r.get('mechanism_id') for r in local_records if r.get('mechanism_id')}),
+                'source_file': ';'.join(sorted({r.get('mapping_source', '') for r in local_records if r.get('mapping_source')})),
+                'details': '',
+            })
+            continue
+
+        identifier_record = _identifier_record_for_aliases(aliases, identifier_lookup)
+        expanded_aliases = list(aliases)
+        for field in ('source_id', 'metabolite_name', 'hmdb_id', 'kegg_compound_id', 'pubchem_cid'):
+            value = _safe_string(identifier_record.get(field))
+            if value and value not in expanded_aliases:
+                expanded_aliases.append(value)
+        compound_ids = _kegg_compound_ids_from_values(expanded_aliases)
+        match_method = 'existing_kegg_compound_id' if compound_ids else ''
+        query_status = 'compound_id_ready' if compound_ids else ''
+        details = ''
+        if not compound_ids and online_name_query_available and name_query_count < int(max_online_name_queries):
+            query_names = []
+            for value in (row.get('feature_name'), identifier_record.get('metabolite_name'), row.get('feature_id')):
+                value = _safe_string(value)
+                if value and value not in query_names:
+                    query_names.append(value)
+            for query_name in query_names:
+                name_query_count += 1
+                compound_ids, query_status, details = _kegg_find_compound_ids(query_name)
+                if query_status == 'query_failed':
+                    online_name_query_available = False
+                    online_name_query_error = details
+                if compound_ids or query_status in ('ambiguous_exact_name', 'query_failed'):
+                    break
+                if name_query_count >= int(max_online_name_queries):
+                    break
+            if compound_ids:
+                match_method = 'kegg_exact_name_match'
+        elif not compound_ids and not allow_online:
+            query_status = 'no_local_mapping_online_disabled'
+        elif not compound_ids and not online_name_query_available:
+            query_status = 'online_name_query_unavailable'
+            details = online_name_query_error
+        elif not compound_ids:
+            query_status = 'online_name_query_limit_reached'
+        pending.append({
+            'common': common,
+            'aliases': expanded_aliases,
+            'compound_ids': compound_ids,
+            'query_status': query_status or 'no_compound_id',
+            'match_method': match_method,
+            'source_file': identifier_record.get('source_file', ''),
+            'details': details,
+        })
+
+    all_compound_ids = [compound_id for item in pending for compound_id in item['compound_ids']]
+    pathway_by_compound, pathway_failures = _kegg_pathway_records_for_compounds(all_compound_ids) if all_compound_ids and allow_online else ({}, [])
+    for item in pending:
+        records = []
+        for compound_id in item['compound_ids']:
+            records.extend(pathway_by_compound.get(compound_id, []))
+        records = list({
+            (record.get('mechanism_id'), record.get('mapped_compound_id')): record
+            for record in records
+        }.values())
+        if records:
+            status = 'mapped_kegg_rest'
+            for record in records:
+                mapping_rows.append({
+                    **item['common'],
+                    'query_value': ';'.join(item['aliases']),
+                    'query_status': status,
+                    'match_method': item['match_method'],
+                    'kegg_compound_id': record.get('mapped_compound_id', ''),
+                    'mechanism_id': record.get('mechanism_id', ''),
+                    'pathway_name': record.get('mechanism_name', ''),
+                    'source_database': record.get('mechanism_source', ''),
+                    'source_file': record.get('mapping_source', ''),
+                })
+            for alias in item['aliases']:
+                key = normalize_feature_key(alias, 'metabolome')
+                if key:
+                    combined_lookup[key].extend(records)
+        elif item['compound_ids'] and pathway_failures:
+            status = 'pathway_query_failed'
+        elif item['compound_ids']:
+            status = 'compound_has_no_kegg_pathway'
+        else:
+            status = item['query_status']
+        audit_rows.append({
+            **item['common'],
+            'query_values': ';'.join(item['aliases']),
+            'query_status': status,
+            'match_method': item['match_method'],
+            'kegg_compound_ids': ';'.join(item['compound_ids']),
+            'pathway_count': len({record.get('mechanism_id') for record in records}),
+            'source_file': item['source_file'],
+            'details': item['details'] or '; '.join(pathway_failures[:3]),
+        })
+
+    mapping_df = pd.DataFrame(mapping_rows, columns=mapping_columns).drop_duplicates()
+    audit_df = pd.DataFrame(audit_rows, columns=audit_columns).drop_duplicates('feature_key', keep='first')
+    clean_lookup = {}
+    for key, records in combined_lookup.items():
+        seen = set()
+        clean = []
+        for record in records:
+            marker = (record.get('mechanism_id'), record.get('mapped_compound_id'), record.get('mapping_source'))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            clean.append(record)
+        clean_lookup[key] = clean
+    return mapping_df, audit_df, clean_lookup
+
+
+def _metabolite_pathways_for_row(row, metabolite_lookup):
+    if str(row.get('omics_type') or '').lower() != 'metabolome' or not metabolite_lookup:
+        return []
+    candidates = [
+        row.get('feature_key'),
+        row.get('feature_id'),
+        row.get('feature_name'),
+        row.get('original_feature_key'),
+        row.get('original_feature_name'),
+    ]
+    pathways = []
+    seen = set()
+    for value in candidates:
+        key = normalize_feature_key(value, 'metabolome')
+        for record in metabolite_lookup.get(key, []):
+            marker = record.get('mechanism_id')
+            if marker and marker not in seen:
+                pathways.append(record)
+                seen.add(marker)
+    return pathways
+
+
+def _mechanism_direction_consistency(values):
+    return _direction_consistency([value for value in values if str(value).lower() in ('up', 'down')])
+
+
+def _mechanism_priority(support):
+    support_set = set(_split_multiomics_text(support))
+    if {'transcriptome', 'proteome', 'metabolome'}.issubset(support_set):
+        return 'three_omics_common_pathway'
+    if len(support_set) >= 2:
+        return 'two_omics_common_pathway'
+    return 'single_omics_pathway'
+
+
+def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
+                                            pathway_ready_features=None,
+                                            correlation_pairs=None,
+                                            output_dir=None,
+                                            metabolite_pathway_lookup=None):
+    """Build one import-ready table for shared pathway/mechanism review."""
+    columns = [
+        'comparison', 'mechanism_rank', 'mechanism_id', 'mechanism_name',
+        'mechanism_source', 'mechanism_score', 'mechanism_priority',
+        'omics_support', 'omics_support_count', 'direction_consistency',
+        'feature_key', 'feature_id', 'feature_name', 'omics_type',
+        'feature_class', 'mapped_gene_symbol', 'mapped_compound_id',
+        'mapping_status', 'mapping_source', 'log2fc', 'pvalue', 'fdr',
+        'vip', 'is_candidate', 'candidate_rule', 'direction',
+        'candidate_priority_score', 'signed_rank_score', 'correlation_partner',
+        'correlation_partner_omics', 'correlation_method',
+        'correlation_r', 'correlation_pvalue', 'correlation_fdr',
+        'network_source', 'network_target', 'network_relation',
+        'network_weight', 'recommended_next_step',
+    ]
+    if standardized_df is None or standardized_df.empty:
+        return pd.DataFrame(columns=columns)
+
+    df = standardized_df.copy()
+    if 'is_candidate' not in df:
+        df['is_candidate'] = False
+    if 'is_significant' not in df:
+        df['is_significant'] = False
+    candidate_mask = df['is_candidate'].fillna(False).astype(bool)
+    if candidate_mask.any():
+        df = df[candidate_mask].copy()
+    else:
+        df = df[df['is_significant'].fillna(False).astype(bool)].copy()
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+
+    if metabolite_pathway_lookup is None:
+        roots = _common_mechanism_search_roots(df, output_dir=output_dir)
+        metabolite_lookup = _load_metabolite_pathway_lookup(roots)
+    else:
+        metabolite_lookup = metabolite_pathway_lookup
+    integrated_lookup = {}
+    if integrated_df is not None and not integrated_df.empty and 'feature_key' in integrated_df:
+        integrated_lookup = {str(row.get('feature_key')): row for _, row in integrated_df.iterrows()}
+
+    rows = []
+    for _, row in df.iterrows():
+        feature_key = str(row.get('feature_key') or '')
+        pathways = []
+        pathways.extend(_annotation_pathways_for_row(row))
+        pathways.extend(_builtin_kegg_pathways_for_row(row))
+        pathways.extend(_metabolite_pathways_for_row(row, metabolite_lookup))
+        if not pathways:
+            continue
+        deduped_pathways = []
+        seen_pathways = set()
+        for pathway in pathways:
+            mechanism_id = _canonical_mechanism_id(pathway.get('mechanism_id'))
+            if not mechanism_id or mechanism_id in seen_pathways:
+                continue
+            pathway = dict(pathway)
+            pathway['mechanism_id'] = mechanism_id
+            deduped_pathways.append(pathway)
+            seen_pathways.add(mechanism_id)
+        integrated_row = integrated_lookup.get(feature_key)
+        candidate_priority_score = np.nan
+        signed_rank = np.nan
+        if integrated_row is not None:
+            candidate_priority_score = pd.to_numeric(
+                pd.Series([integrated_row.get('combined_rank_score')]), errors='coerce'
+            ).iloc[0]
+            mean_fc = pd.to_numeric(pd.Series([integrated_row.get('mean_abs_log2fc')]), errors='coerce').iloc[0]
+            signed_rank = mean_fc if not pd.isna(mean_fc) else np.nan
+        if pd.isna(signed_rank):
+            signed_rank = pd.to_numeric(pd.Series([row.get('log2fc')]), errors='coerce').iloc[0]
+        omics_type = str(row.get('omics_type') or '')
+        feature_class = {
+            'transcriptome': 'gene',
+            'proteome': 'protein',
+            'metabolome': 'metabolite',
+        }.get(omics_type, 'feature')
+        mapped_gene = ''
+        if omics_type in ('transcriptome', 'proteome') and _gene_like_for_pathway(row.get('feature_name')):
+            mapped_gene = _first_text(row.get('feature_name')).upper()
+        log2fc_value = pd.to_numeric(pd.Series([row.get('log2fc')]), errors='coerce').iloc[0]
+        for pathway in deduped_pathways:
+            pvalue = pd.to_numeric(pd.Series([row.get('pvalue')]), errors='coerce').iloc[0]
+            fdr = pd.to_numeric(pd.Series([row.get('padj')]), errors='coerce').iloc[0]
+            vip = pd.to_numeric(pd.Series([row.get('vip')]), errors='coerce').iloc[0]
+            network_weight = (
+                _safe_neg_log10(fdr if not pd.isna(fdr) else pvalue) +
+                _safe_abs_capped(log2fc_value, cap=20.0) +
+                _safe_abs_capped(vip, cap=5.0)
+            )
+            rows.append({
+                'comparison': row.get('comparison', ''),
+                'mechanism_rank': np.nan,
+                'mechanism_id': pathway.get('mechanism_id'),
+                'mechanism_name': pathway.get('mechanism_name'),
+                'mechanism_source': pathway.get('mechanism_source'),
+                'mechanism_score': np.nan,
+                'mechanism_priority': '',
+                'omics_support': '',
+                'omics_support_count': 0,
+                'direction_consistency': '',
+                'feature_key': feature_key,
+                'feature_id': row.get('feature_id', ''),
+                'feature_name': row.get('feature_name', ''),
+                'omics_type': omics_type,
+                'feature_class': feature_class,
+                'mapped_gene_symbol': mapped_gene,
+                'mapped_compound_id': pathway.get('mapped_compound_id', ''),
+                'mapping_status': row.get('mapping_status', ''),
+                'mapping_source': pathway.get('mapping_source', ''),
+                'log2fc': log2fc_value,
+                'pvalue': pvalue,
+                'fdr': fdr,
+                'vip': vip,
+                'is_candidate': bool(row.get('is_candidate')),
+                'candidate_rule': row.get('candidate_rule', ''),
+                'direction': row.get('direction', ''),
+                'candidate_priority_score': candidate_priority_score,
+                'signed_rank_score': signed_rank,
+                'correlation_partner': '',
+                'correlation_partner_omics': '',
+                'correlation_method': 'not_calculated_from_sample_matrix',
+                'correlation_r': np.nan,
+                'correlation_pvalue': np.nan,
+                'correlation_fdr': np.nan,
+                'network_source': row.get('feature_name', '') or feature_key,
+                'network_target': pathway.get('mechanism_name'),
+                'network_relation': 'member_of_pathway',
+                'network_weight': network_weight,
+                'recommended_next_step': '',
+            })
+
+    if not rows:
+        return pd.DataFrame(columns=columns)
+
+    result = pd.DataFrame(rows, columns=columns)
+    summaries = []
+    for mechanism_id, sub in result.groupby('mechanism_id', dropna=False):
+        mechanism_names = sub['mechanism_name'].dropna().astype(str)
+        mechanism_names = mechanism_names[mechanism_names.str.strip() != '']
+        canonical_name = ''
+        if not mechanism_names.empty:
+            name_counts = mechanism_names.value_counts()
+            canonical_name = sorted(
+                name_counts.index.tolist(),
+                key=lambda value: (-int(name_counts[value]), -len(value), value.lower()),
+            )[0]
+        support = sorted(sub['omics_type'].dropna().astype(str).unique().tolist(), key=_omics_layer_sort_key)
+        support_text = ';'.join(support)
+        support_count = len(support)
+        candidate_count = int(sub['is_candidate'].fillna(False).sum())
+        p_best = pd.to_numeric(sub['fdr'], errors='coerce')
+        p_best = p_best.fillna(pd.to_numeric(sub['pvalue'], errors='coerce'))
+        significant_count = int((p_best <= 0.05).sum())
+        direction = _mechanism_direction_consistency(sub['direction'])
+        direction_bonus = 15.0 if support_count >= 2 and direction in ('consistent_up', 'consistent_down') else 0.0
+        metabolome_bonus = 10.0 if 'metabolome' in support else 0.0
+        score = (
+            support_count * 50.0 +
+            candidate_count * 8.0 +
+            significant_count * 5.0 +
+            direction_bonus +
+            metabolome_bonus +
+            float(pd.to_numeric(sub['network_weight'], errors='coerce').fillna(0.0).sum())
+        )
+        summaries.append({
+            'mechanism_id': mechanism_id,
+            'mechanism_name': canonical_name,
+            'mechanism_score': score,
+            'mechanism_priority': _mechanism_priority(support_text),
+            'omics_support': support_text,
+            'omics_support_count': support_count,
+            'direction_consistency': direction,
+            'recommended_next_step': (
+                'review three-omics pathway mechanism and validate key feature intensities'
+                if support_count >= 3 else
+                'review two-omics pathway support and check metabolite/gene mapping'
+                if support_count >= 2 else
+                'single-omics pathway support; use as contextual evidence only'
+            ),
+        })
+    summary_df = pd.DataFrame(summaries).sort_values(
+        by=['omics_support_count', 'mechanism_score'],
+        ascending=[False, False],
+    ).reset_index(drop=True)
+    summary_df['mechanism_rank'] = np.arange(1, len(summary_df) + 1)
+    summary_lookup = {row.get('mechanism_id'): row for _, row in summary_df.iterrows()}
+    for idx, row in result.iterrows():
+        summary = summary_lookup.get(row.get('mechanism_id'))
+        if summary is None:
+            continue
+        for col in (
+            'mechanism_name', 'mechanism_rank', 'mechanism_score', 'mechanism_priority',
+            'omics_support', 'omics_support_count', 'direction_consistency',
+            'recommended_next_step'
+        ):
+            result.at[idx, col] = summary.get(col)
+    result = result.sort_values(
+        by=['mechanism_rank', 'is_candidate', 'network_weight', 'feature_name'],
+        ascending=[True, False, False, True],
+        na_position='last',
+    ).reset_index(drop=True)
+    return result[columns]
+
+
+def _pathway_evidence_pair_direction(direction_x, direction_y):
+    """Summarize direction agreement for one pathway across two omics layers."""
+    left = str(direction_x or '').strip().lower()
+    right = str(direction_y or '').strip().lower()
+    if left == right == 'consistent_up':
+        return 'same_up'
+    if left == right == 'consistent_down':
+        return 'same_down'
+    if not left or not right or 'unknown' in (left, right):
+        return 'unknown'
+    if 'mixed' in left or 'mixed' in right:
+        return 'mixed_direction'
+    if {left, right} == {'consistent_up', 'consistent_down'}:
+        return 'opposite'
+    return 'mixed_direction'
+
+
+def build_multiomics_pathway_plot_tables(common_mechanism_table):
+    """Build pathway-level counterparts of the three feature-level multi-omics plots.
+
+    Evidence scores aggregate candidate count, significant count, and row-level
+    network evidence within each pathway and omics layer. Correlation rows compare
+    these pathway evidence scores across pathways; they are not sample-level
+    pathway-activity correlations.
+    """
+    layers = ('transcriptome', 'proteome', 'metabolome')
+    evidence_columns = [
+        'comparison', 'mechanism_id', 'mechanism_name', 'mechanism_rank',
+        'mechanism_score', 'mechanism_priority', 'omics_support',
+        'omics_support_count', 'significant_omics_count',
+        'direction_consistency', 'is_three_omics_common',
+        'evidence_score_method', 'candidate_priority_score',
+        'max_candidate_priority_score', 'mean_candidate_priority_score',
+        'median_candidate_priority_score',
+        'candidate_priority_feature_count', 'top_priority_candidate',
+    ]
+    for layer in layers:
+        evidence_columns.extend([
+            f'{layer}_evidence_score', f'{layer}_evidence_score_raw',
+            f'{layer}_feature_count',
+            f'{layer}_candidate_count', f'{layer}_significant_count',
+            f'{layer}_mean_log2fc', f'{layer}_direction',
+            f'{layer}_significant',
+        ])
+    priority_columns = [
+        'feature_key', 'representative_feature', 'mechanism_id',
+        'mechanism_name', 'mechanism_rank', 'combined_rank_score',
+        'candidate_priority_score', 'max_candidate_priority_score',
+        'mean_candidate_priority_score', 'median_candidate_priority_score',
+        'candidate_priority_feature_count',
+        'top_priority_candidate', 'mechanism_score',
+        'candidate_omics', 'candidate_omics_count',
+        'significant_omics', 'significant_omics_count', 'priority_class',
+        'direction_consistency', 'is_three_omics_common',
+    ]
+    correlation_columns = [
+        'mechanism_id', 'mechanism_name', 'mechanism_rank', 'omics_x',
+        'omics_y', 'omics_pair', 'evidence_score_x', 'evidence_score_y',
+        'feature_count_x', 'feature_count_y', 'significant_count_x',
+        'significant_count_y', 'direction_x', 'direction_y',
+        'direction_pair', 'both_significant', 'pathway_scope',
+        'correlation_basis', 'interpretation_note',
+    ]
+    empty = (
+        pd.DataFrame(columns=evidence_columns),
+        pd.DataFrame(columns=priority_columns),
+        pd.DataFrame(columns=correlation_columns),
+    )
+    if common_mechanism_table is None or common_mechanism_table.empty:
+        return empty
+
+    source = common_mechanism_table.copy()
+    required = {'mechanism_id', 'mechanism_name', 'omics_type', 'feature_key'}
+    if not required.issubset(source.columns):
+        return empty
+    source['mechanism_id'] = source['mechanism_id'].fillna('').astype(str).str.strip()
+    source['omics_type'] = source['omics_type'].fillna('').astype(str).str.strip().str.lower()
+    source['feature_key'] = source['feature_key'].fillna('').astype(str).str.strip()
+    if 'feature_name' not in source.columns:
+        source['feature_name'] = source['feature_key']
+    source = source[
+        source['mechanism_id'].astype(bool)
+        & source['feature_key'].astype(bool)
+        & source['omics_type'].isin(layers)
+    ].copy()
+    if source.empty:
+        return empty
+
+    source['_network_weight_numeric'] = pd.to_numeric(
+        source.get('network_weight', pd.Series(index=source.index, dtype=float)),
+        errors='coerce',
+    ).fillna(0.0)
+    source['_log2fc_numeric'] = pd.to_numeric(
+        source.get('log2fc', pd.Series(index=source.index, dtype=float)),
+        errors='coerce',
+    )
+    source['_fdr_numeric'] = pd.to_numeric(
+        source.get('fdr', pd.Series(index=source.index, dtype=float)),
+        errors='coerce',
+    )
+    source['_pvalue_numeric'] = pd.to_numeric(
+        source.get('pvalue', pd.Series(index=source.index, dtype=float)),
+        errors='coerce',
+    )
+    source['_best_p_numeric'] = source['_fdr_numeric'].fillna(source['_pvalue_numeric'])
+    source['_candidate_bool'] = source.get(
+        'is_candidate', pd.Series(False, index=source.index)
+    ).fillna(False).astype(bool)
+    source['_candidate_priority_numeric'] = pd.to_numeric(
+        source.get('candidate_priority_score', pd.Series(index=source.index, dtype=float)),
+        errors='coerce',
+    )
+    source = source.sort_values(
+        ['mechanism_id', 'omics_type', 'feature_key', '_candidate_bool', '_network_weight_numeric'],
+        ascending=[True, True, True, False, False],
+    ).drop_duplicates(['mechanism_id', 'omics_type', 'feature_key'], keep='first')
+
+    rows = []
+    for mechanism_id, sub in source.groupby('mechanism_id', dropna=False):
+        rank_values = pd.to_numeric(sub.get('mechanism_rank', pd.Series(dtype=float)), errors='coerce').dropna()
+        score_values = pd.to_numeric(sub.get('mechanism_score', pd.Series(dtype=float)), errors='coerce').dropna()
+        name_values = [
+            str(value).strip() for value in sub['mechanism_name'].dropna().tolist()
+            if str(value).strip()
+        ]
+        mechanism_name = name_values[0] if name_values else str(mechanism_id)
+        support = sorted(
+            sub['omics_type'].dropna().astype(str).unique().tolist(),
+            key=_omics_layer_sort_key,
+        )
+        support_text = ';'.join(support)
+        summary_row = sub.sort_values('mechanism_rank', na_position='last').iloc[0]
+        feature_priority = (
+            sub[['feature_key', 'feature_name', '_candidate_priority_numeric']]
+            .dropna(subset=['_candidate_priority_numeric'])
+            .sort_values('_candidate_priority_numeric', ascending=False)
+            .drop_duplicates('feature_key', keep='first')
+        )
+        max_candidate_priority_score = (
+            float(feature_priority['_candidate_priority_numeric'].max())
+            if not feature_priority.empty else np.nan
+        )
+        mean_candidate_priority_score = (
+            float(feature_priority['_candidate_priority_numeric'].mean())
+            if not feature_priority.empty else np.nan
+        )
+        candidate_priority_score = mean_candidate_priority_score
+        median_candidate_priority_score = (
+            float(feature_priority['_candidate_priority_numeric'].median())
+            if not feature_priority.empty else np.nan
+        )
+        top_priority_candidate = ''
+        if not feature_priority.empty:
+            top_row = feature_priority.iloc[0]
+            top_priority_candidate = str(top_row.get('feature_name') or top_row.get('feature_key') or '')
+        out = {
+            'comparison': _join_unique(sub.get('comparison', pd.Series(dtype=str)), sep=';', split_multi=False),
+            'mechanism_id': mechanism_id,
+            'mechanism_name': mechanism_name,
+            'mechanism_rank': float(rank_values.min()) if not rank_values.empty else np.nan,
+            'mechanism_score': float(score_values.max()) if not score_values.empty else np.nan,
+            'mechanism_priority': summary_row.get('mechanism_priority', _mechanism_priority(support_text)),
+            'omics_support': support_text,
+            'omics_support_count': len(support),
+            'significant_omics_count': 0,
+            'direction_consistency': summary_row.get(
+                'direction_consistency', _mechanism_direction_consistency(sub.get('direction', pd.Series(dtype=str)))
+            ),
+            'is_three_omics_common': len(support) == 3,
+            'evidence_score_method': 'within_omics_percentile_0_100',
+            'candidate_priority_score': candidate_priority_score,
+            'max_candidate_priority_score': max_candidate_priority_score,
+            'mean_candidate_priority_score': mean_candidate_priority_score,
+            'median_candidate_priority_score': median_candidate_priority_score,
+            'candidate_priority_feature_count': int(len(feature_priority)),
+            'top_priority_candidate': top_priority_candidate,
+        }
+        significant_layers = []
+        for layer in layers:
+            layer_sub = sub[sub['omics_type'] == layer].copy()
+            if layer_sub.empty:
+                out.update({
+                    f'{layer}_evidence_score': np.nan,
+                    f'{layer}_evidence_score_raw': np.nan,
+                    f'{layer}_feature_count': 0,
+                    f'{layer}_candidate_count': 0,
+                    f'{layer}_significant_count': 0,
+                    f'{layer}_mean_log2fc': np.nan,
+                    f'{layer}_direction': '',
+                    f'{layer}_significant': False,
+                })
+                continue
+            feature_count = int(layer_sub['feature_key'].nunique())
+            candidate_count = int(layer_sub.loc[layer_sub['_candidate_bool'], 'feature_key'].nunique())
+            significant_mask = layer_sub['_best_p_numeric'].le(0.05)
+            significant_count = int(layer_sub.loc[significant_mask, 'feature_key'].nunique())
+            if significant_count:
+                significant_layers.append(layer)
+            mean_log2fc = layer_sub['_log2fc_numeric'].mean(skipna=True)
+            layer_direction = _mechanism_direction_consistency(
+                layer_sub.get('direction', pd.Series(dtype=str))
+            )
+            evidence_score = (
+                50.0
+                + candidate_count * 8.0
+                + significant_count * 5.0
+                + float(layer_sub['_network_weight_numeric'].sum())
+                + (10.0 if layer == 'metabolome' else 0.0)
+            )
+            out.update({
+                f'{layer}_evidence_score': evidence_score,
+                f'{layer}_evidence_score_raw': evidence_score,
+                f'{layer}_feature_count': feature_count,
+                f'{layer}_candidate_count': candidate_count,
+                f'{layer}_significant_count': significant_count,
+                f'{layer}_mean_log2fc': float(mean_log2fc) if not pd.isna(mean_log2fc) else np.nan,
+                f'{layer}_direction': layer_direction,
+                f'{layer}_significant': significant_count > 0,
+            })
+        out['significant_omics_count'] = len(significant_layers)
+        out['_significant_omics'] = ';'.join(significant_layers)
+        rows.append(out)
+
+    evidence = pd.DataFrame(rows)
+    if evidence.empty:
+        return empty
+    for layer in layers:
+        score_col = f'{layer}_evidence_score'
+        raw_col = f'{layer}_evidence_score_raw'
+        valid = pd.to_numeric(evidence[raw_col], errors='coerce').notna()
+        evidence.loc[valid, score_col] = (
+            pd.to_numeric(evidence.loc[valid, raw_col], errors='coerce')
+            .rank(method='average', pct=True)
+            .mul(100.0)
+        )
+    evidence = evidence.sort_values(
+        ['omics_support_count', 'mechanism_score', 'mechanism_rank'],
+        ascending=[False, False, True],
+        na_position='last',
+    ).reset_index(drop=True)
+    evidence = evidence[[*evidence_columns, '_significant_omics']]
+
+    priority = pd.DataFrame({
+        'feature_key': evidence['mechanism_id'],
+        'representative_feature': evidence['mechanism_name'],
+        'mechanism_id': evidence['mechanism_id'],
+        'mechanism_name': evidence['mechanism_name'],
+        'mechanism_rank': evidence['mechanism_rank'],
+        'combined_rank_score': evidence['candidate_priority_score'],
+        'candidate_priority_score': evidence['candidate_priority_score'],
+        'max_candidate_priority_score': evidence['max_candidate_priority_score'],
+        'mean_candidate_priority_score': evidence['mean_candidate_priority_score'],
+        'median_candidate_priority_score': evidence['median_candidate_priority_score'],
+        'candidate_priority_feature_count': evidence['candidate_priority_feature_count'],
+        'top_priority_candidate': evidence['top_priority_candidate'],
+        'mechanism_score': evidence['mechanism_score'],
+        'candidate_omics': evidence['omics_support'],
+        'candidate_omics_count': evidence['omics_support_count'],
+        'significant_omics': evidence['_significant_omics'],
+        'significant_omics_count': evidence['significant_omics_count'],
+        'priority_class': evidence['mechanism_priority'],
+        'direction_consistency': evidence['direction_consistency'],
+        'is_three_omics_common': evidence['is_three_omics_common'],
+    })[priority_columns]
+
+    common_scope = evidence[evidence['is_three_omics_common']].copy()
+    pathway_scope = 'three_omics_common'
+    if common_scope.empty:
+        common_scope = evidence[evidence['omics_support_count'] >= 2].copy()
+        pathway_scope = 'two_or_more_omics_fallback'
+    correlation_rows = []
+    for _, row in common_scope.iterrows():
+        present_layers = [
+            layer for layer in layers
+            if not pd.isna(row.get(f'{layer}_evidence_score'))
+        ]
+        for x_index, layer_x in enumerate(present_layers):
+            for layer_y in present_layers[x_index + 1:]:
+                direction_x = row.get(f'{layer_x}_direction', '')
+                direction_y = row.get(f'{layer_y}_direction', '')
+                correlation_rows.append({
+                    'mechanism_id': row.get('mechanism_id'),
+                    'mechanism_name': row.get('mechanism_name'),
+                    'mechanism_rank': row.get('mechanism_rank'),
+                    'omics_x': layer_x,
+                    'omics_y': layer_y,
+                    'omics_pair': f'{layer_x} vs {layer_y}',
+                    'evidence_score_x': row.get(f'{layer_x}_evidence_score'),
+                    'evidence_score_y': row.get(f'{layer_y}_evidence_score'),
+                    'feature_count_x': row.get(f'{layer_x}_feature_count'),
+                    'feature_count_y': row.get(f'{layer_y}_feature_count'),
+                    'significant_count_x': row.get(f'{layer_x}_significant_count'),
+                    'significant_count_y': row.get(f'{layer_y}_significant_count'),
+                    'direction_x': direction_x,
+                    'direction_y': direction_y,
+                    'direction_pair': _pathway_evidence_pair_direction(direction_x, direction_y),
+                    'both_significant': bool(
+                        row.get(f'{layer_x}_significant') and row.get(f'{layer_y}_significant')
+                    ),
+                    'pathway_scope': pathway_scope,
+                    'correlation_basis': 'aggregated_pathway_evidence_across_pathways',
+                    'interpretation_note': (
+                        'Pearson correlation compares within-omics percentile ranks of aggregated pathway evidence across mechanisms; '
+                        'it is not a sample-level pathway activity correlation.'
+                    ),
+                })
+    correlation_pairs = pd.DataFrame(correlation_rows, columns=correlation_columns)
+    if not correlation_pairs.empty:
+        correlation_pairs = correlation_pairs.sort_values(
+            ['omics_x', 'omics_y', 'mechanism_rank', 'mechanism_name'],
+            key=lambda series: series.map(_omics_layer_sort_key)
+            if series.name in ('omics_x', 'omics_y') else series,
+            na_position='last',
+        ).reset_index(drop=True)
+    evidence = evidence.drop(columns=['_significant_omics'])
+    return evidence[evidence_columns], priority, correlation_pairs
 
 
 def build_multiomics_candidate_followup_table(integrated_df, pathway_ready_features=None):
@@ -1086,6 +2512,7 @@ def build_multiomics_evidence_matrix(standardized_df, integrated_df):
     std['log2fc'] = pd.to_numeric(std.get('log2fc', np.nan), errors='coerce')
     std['pvalue'] = pd.to_numeric(std.get('pvalue', np.nan), errors='coerce')
     std['padj'] = pd.to_numeric(std.get('padj', np.nan), errors='coerce')
+    std['vip'] = pd.to_numeric(std.get('vip', np.nan), errors='coerce')
     std['_abs_log2fc'] = std['log2fc'].abs()
     std['_candidate_rank'] = std.get('is_candidate', pd.Series(dtype=bool)).fillna(False).astype(int)
     std['_significant_rank'] = std.get('is_significant', pd.Series(dtype=bool)).fillna(False).astype(int)
@@ -1123,17 +2550,23 @@ def build_multiomics_evidence_matrix(standardized_df, integrated_df):
                 out[f'{omics}_log2fc'] = best.get('log2fc', np.nan)
                 out[f'{omics}_pvalue'] = best.get('pvalue', np.nan)
                 out[f'{omics}_padj'] = best.get('padj', np.nan)
+                out[f'{omics}_vip'] = best.get('vip', np.nan)
                 out[f'{omics}_direction'] = best.get('direction', '')
                 out[f'{omics}_candidate'] = bool(best.get('is_candidate'))
+                out[f'{omics}_vip_candidate'] = bool(best.get('vip_candidate', False))
                 out[f'{omics}_significant'] = bool(best.get('is_significant'))
+                out[f'{omics}_candidate_rule'] = best.get('candidate_rule', '')
             else:
                 out[f'{omics}_feature_name'] = ''
                 out[f'{omics}_log2fc'] = np.nan
                 out[f'{omics}_pvalue'] = np.nan
                 out[f'{omics}_padj'] = np.nan
+                out[f'{omics}_vip'] = np.nan
                 out[f'{omics}_direction'] = ''
                 out[f'{omics}_candidate'] = False
+                out[f'{omics}_vip_candidate'] = False
                 out[f'{omics}_significant'] = False
+                out[f'{omics}_candidate_rule'] = ''
         rows.append(out)
     return pd.DataFrame(rows)
 
@@ -1181,7 +2614,10 @@ def build_multiomics_figure_plan(paths, input_overview, integrated_df, standardi
                                  correlation_pairs, mapping_issues,
                                  pathway_ready_features=None,
                                  pathway_ranked_genes=None,
-                                 candidate_followup=None):
+                                 candidate_followup=None,
+                                 pathway_evidence_matrix=None,
+                                 pathway_priority=None,
+                                 pathway_correlation_pairs=None):
     """Build a user-facing plan linking each result file to downstream plots."""
     def _base(key):
         value = paths.get(key, '') if isinstance(paths, dict) else ''
@@ -1302,16 +2738,49 @@ def build_multiomics_figure_plan(paths, input_overview, integrated_df, standardi
     rows.append({
         'priority': 11,
         'analysis_question': 'Which pathways explain the candidate biology?',
-        'recommended_output': 'GO/KEGG/GSEA or pathway network follow-up',
-        'software_location': 'Pathway Set Analysis / Visualization Plotting > Set & Enrichment',
-        'plot_or_table': 'Follow-up analysis',
-        'input_file': _base('pathway_ranked_genes_rnk') or _base('integrated_candidates'),
-        'why_it_matters': 'An excellent multi-omics report should not stop at overlaps; it should explain enriched functions and pathways.',
-        'interpretation_focus': 'Use mapped gene symbols and direction-aware ranks; metabolite pathway claims require curated metabolite IDs.',
-        'status': 'ready_to_run_enrichment' if pathway_ranked_genes is not None and not pathway_ranked_genes.empty else 'requires_pathway_database_or_mapping',
+        'recommended_output': 'Common Mechanism Table plus GO/KEGG/GSEA follow-up',
+        'software_location': 'Multi_Omics/Integration_Report and Pathway Set Analysis',
+        'plot_or_table': 'Table + follow-up analysis',
+        'input_file': _base('common_mechanism_table') or _base('pathway_ranked_genes_rnk') or _base('integrated_candidates'),
+        'why_it_matters': 'An excellent multi-omics report should not stop at overlaps; it should explain shared pathway context and feature-level mechanism evidence.',
+        'interpretation_focus': 'Start from multiomics_common_mechanism_table.csv; use ranked genes for enrichment follow-up and treat metabolite pathway claims as mapping-dependent evidence.',
+        'status': 'ready_to_review_common_mechanisms' if _base('common_mechanism_table') else ('ready_to_run_enrichment' if pathway_ranked_genes is not None and not pathway_ranked_genes.empty else 'requires_pathway_database_or_mapping'),
     })
     rows.append({
         'priority': 12,
+        'analysis_question': 'How strongly does each omics layer support each common pathway?',
+        'recommended_output': 'Multi-Omics Pathway Evidence Heatmap',
+        'software_location': 'Visualization Plotting > Expression & QC > Multi-Omics Evidence Heatmap',
+        'plot_or_table': 'Figure + matrix',
+        'input_file': _base('pathway_evidence_matrix'),
+        'why_it_matters': 'Shows one row per pathway and one column per omics layer using pathway evidence scores derived from unique candidate features, significance, and network evidence.',
+        'interpretation_focus': 'Prioritize rows supported by all three omics layers; compare evidence coverage without treating the score as log2FC or an enrichment FDR.',
+        'status': 'ready' if pathway_evidence_matrix is not None and not pathway_evidence_matrix.empty else 'no_mapped_common_pathways',
+    })
+    rows.append({
+        'priority': 13,
+        'analysis_question': 'Which shared pathways have the highest integrated priority?',
+        'recommended_output': 'Multi-Omics Pathway Priority Plot',
+        'software_location': 'Visualization Plotting > Expression & QC > Multi-Omics Priority Plot',
+        'plot_or_table': 'Figure + ranked table',
+        'input_file': _base('pathway_priority'),
+        'why_it_matters': 'Ranks unique pathways by the existing mechanism score while bubble size and outline summarize omics support and significant-layer support.',
+        'interpretation_focus': 'Review three_omics_common_pathway rows first, then inspect direction consistency and the underlying common mechanism table.',
+        'status': 'ready' if pathway_priority is not None and not pathway_priority.empty else 'no_mapped_common_pathways',
+    })
+    rows.append({
+        'priority': 14,
+        'analysis_question': 'Are pathway evidence rankings concordant across omics layers?',
+        'recommended_output': 'Pathway Omics Correlation Plot',
+        'software_location': 'Visualization Plotting > Expression & QC > Omics Correlation Plot',
+        'plot_or_table': 'Figure + pair table',
+        'input_file': _base('pathway_correlation_pairs'),
+        'why_it_matters': 'Uses the existing Pearson scatter style to compare aggregated pathway evidence scores across common pathways for each omics pair.',
+        'interpretation_focus': 'This is pathway evidence-score concordance across pathways, not sample-level pathway activity correlation or causal evidence.',
+        'status': 'ready' if pathway_correlation_pairs is not None and not pathway_correlation_pairs.empty else 'needs_pathways_supported_by_two_or_more_omics',
+    })
+    rows.append({
+        'priority': 15,
         'analysis_question': 'Which hub genes/proteins are central in an interaction network?',
         'recommended_output': 'Four-Method Hub Network',
         'software_location': 'Visualization Plotting > Networks > Four-Method Hub Network',
@@ -1394,6 +2863,16 @@ def _safe_number(value, digits=3):
     if digits <= 0:
         return str(int(round(float(number))))
     return f'{float(number):.{digits}g}'
+
+
+def _safe_abs_capped(value, cap=20.0):
+    try:
+        number = float(value)
+    except Exception:
+        return 0.0
+    if not math.isfinite(number):
+        return float(cap)
+    return float(min(abs(number), cap))
 
 
 def _append_current_interpretation(lines, integrated_df, correlation_summary, mapping_issues):
@@ -1483,6 +2962,8 @@ def _append_plot_reading_order(lines):
         'Omics Correlation Plot: check whether paired log2FC values agree between two omics layers and identify opposite-direction outliers.',
         'Venn Plot or UpSet Plot: summarize set overlaps; use UpSet when there are many sets or when zero-size regions would clutter a Venn diagram.',
         'Functional Evidence Network: show how candidate features connect to omics evidence, direction, and priority classes.',
+        'Pathway Evidence Heatmap and Pathway Priority Plot: review which common pathways receive support from all three omics layers and which rank highest.',
+        'Pathway Omics Correlation Plot: compare aggregated pathway evidence rankings across layers; do not interpret it as sample-level pathway activity correlation.',
         'Pathway enrichment, pathway network, and Four-Method Hub Network: run after curated mapping and external interaction or pathway resources are available.',
     ]
     for item in reading_order:
@@ -1492,13 +2973,19 @@ def _append_plot_reading_order(lines):
 def _output_file_descriptions():
     return {
         'standardized_results': 'long standardized table with detected omics type, feature ID/name, log2FC, p/FDR, direction, candidate flag, and mapping status.',
-        'integrated_candidates': 'main ranked candidate table; direct input for Multi-Omics Priority Plot and candidate-selection review.',
-        'evidence_matrix': 'candidate-by-omics matrix with per-layer log2FC, p/FDR, direction, candidate, and significance fields; direct input for Multi-Omics Evidence Heatmap.',
+        'integrated_candidates': 'main ranked candidate table with cross-omics support and VIP summary; direct input for Multi-Omics Priority Plot and candidate-selection review.',
+        'evidence_matrix': 'candidate-by-omics matrix with per-layer log2FC, p/FDR, VIP, direction, candidate, and significance fields; direct input for Multi-Omics Evidence Heatmap.',
         'omics_summary': 'layer-level QC summary with row counts, candidate counts, significant counts, direction counts, and mapping issue counts.',
         'candidate_followup': 'candidate-level next-step table listing recommended plots, required inputs, interpretation questions, and cautions.',
         'pathway_ready_features': 'feature-level table separating gene-enrichment-ready candidates from metabolite/protein rows that still need curated mapping.',
         'pathway_ranked_genes': 'ranked gene CSV for GO/KEGG/GSEA follow-up after checking gene symbols and organism.',
         'pathway_ranked_genes_rnk': 'two-column RNK text file for preranked GSEA-style workflows.',
+        'common_mechanism_table': 'primary import-ready common pathway/mechanism table; each row links a candidate feature to a pathway with omics support, VIP, p/FDR, log2FC, and network columns.',
+        'pathway_evidence_matrix': 'one-row-per-pathway matrix with raw per-omics evidence scores and 0-100 within-omics percentiles; direct input for the pathway form of Multi-Omics Evidence Heatmap.',
+        'pathway_priority': 'unique pathway ranking table whose plotting score is the mean priority score across unique mapped candidates; max, median, top-candidate name, feature count, and mechanism score remain available for audit.',
+        'pathway_correlation_pairs': 'paired pathway evidence-score table across omics layers; direct input for the pathway form of Omics Correlation Plot.',
+        'metabolite_pathway_mapping': 'resolved metabolite-to-KEGG-Compound-to-pathway rows from local annotations or exact-name KEGG REST queries.',
+        'metabolite_pathway_query_audit': 'one-row-per-metabolite audit recording query values, match method, Compound IDs, pathway count, source, and unresolved reason.',
         'correlation_pairs': 'paired log2FC table for features observed in two layers; direct input for Omics Correlation Plot.',
         'correlation_summary': 'pairwise concordance summary with Pearson r, same/opposite direction counts, and shared candidate/significant counts.',
         'feature_sets_for_venn': 'wide candidate-set table for Venn Plot.',
@@ -1515,7 +3002,9 @@ def write_multiomics_report(output_path, input_overview, omics_summary,
                             figure_plan, mapping_issues, paths,
                             pvalue_threshold=0.05, log2fc_threshold=1.0,
                             mapping_file=None, candidate_followup=None,
-                            pathway_ready_features=None, pathway_ranked_genes=None):
+                            pathway_ready_features=None, pathway_ranked_genes=None,
+                            metabolite_pathway_mapping=None,
+                            metabolite_pathway_query_audit=None):
     """Write a clear Markdown report that explains what was done and what to plot next."""
     lines = [
         '# Multi-Omics Integration Report',
@@ -1528,6 +3017,21 @@ def write_multiomics_report(output_path, input_overview, omics_summary,
         f'- p/FDR threshold: {pvalue_threshold}',
         f'- absolute log2FC threshold: {log2fc_threshold}',
         f'- user mapping file: {mapping_file or "not provided"}',
+    ]
+    if metabolite_pathway_query_audit is not None and not metabolite_pathway_query_audit.empty:
+        mapped_count = int(
+            metabolite_pathway_query_audit.get('query_status', pd.Series(dtype=str))
+            .astype(str).str.startswith('mapped_').sum()
+        )
+        pathway_count = int(
+            metabolite_pathway_mapping.get('mechanism_id', pd.Series(dtype=str)).dropna().astype(str).nunique()
+        ) if metabolite_pathway_mapping is not None and not metabolite_pathway_mapping.empty else 0
+        lines.extend([
+            f'- Metabolites automatically queried for pathways: {len(metabolite_pathway_query_audit)}',
+            f'- Metabolites with resolved pathway evidence: {mapped_count}',
+            f'- Unique metabolite-supported pathways: {pathway_count}',
+        ])
+    lines.extend([
         '',
         'This report explains the generated result files, the candidate ranking logic, the recommended plots, and the limitations that must be checked before manuscript-level interpretation.',
         '',
@@ -1535,13 +3039,13 @@ def write_multiomics_report(output_path, input_overview, omics_summary,
         '',
         '1. Read each transcriptome, proteome, metabolome, or generic differential-result table separately.',
         '2. Detected feature, log2FC, p-value/FDR, status, and omics-type columns using column-name aliases.',
-        '3. Standardized rows into one long table without silently inventing UniProt, HMDB, KEGG Compound, or metabolite-to-gene mappings.',
+        '3. Standardized rows and automatically queried significant/candidate metabolites against local annotations and exact-name KEGG Compound pathways.',
         '4. Ranked features by candidate omics count, significant omics count, direction consistency, effect size, and evidence score.',
         '5. Prepared cache-ready files for Multi-Omics Priority Plot, Multi-Omics Evidence Heatmap, Omics Correlation, Venn, UpSet, Functional Evidence Network, candidate follow-up, and downstream pathway/network follow-up.',
         '',
         '## Input And Layer QC',
         '',
-    ]
+    ])
     lines.extend(_markdown_table(
         input_overview,
         ['source_table', 'detected_omics_type', 'standardized_rows', 'candidate_rows', 'significant_rows',
@@ -1625,6 +3129,9 @@ def write_multiomics_report(output_path, input_overview, omics_summary,
             'standardized_results', 'integrated_candidates', 'evidence_matrix',
             'omics_summary', 'candidate_followup',
             'pathway_ready_features', 'pathway_ranked_genes', 'pathway_ranked_genes_rnk',
+            'common_mechanism_table', 'pathway_evidence_matrix', 'pathway_priority',
+            'pathway_correlation_pairs', 'metabolite_pathway_mapping',
+            'metabolite_pathway_query_audit',
             'correlation_pairs', 'correlation_summary',
             'feature_sets_for_venn', 'feature_set_members', 'upset_intersections',
             'network_edges', 'figure_plan', 'mapping_issues',
@@ -1729,13 +3236,14 @@ def write_summary_text(output_path, input_overview, integrated_df, standardized_
         'Important Interpretation Notes',
         '------------------------------',
         '1. This integration does not invent ID mappings. Features are merged by the standardized feature key available in the input tables.',
-        '2. Protein and metabolite IDs often require external annotation, such as UniProt, KEGG Compound, HMDB, or a user-provided mapping table.',
+        '2. Significant/candidate metabolites are automatically checked against local annotations and exact-name KEGG Compound pathway queries; unresolved rows remain explicit in the query audit.',
         '3. Load multiomics_integrated_candidates.csv into Multi-Omics Priority Plot to review which candidates deserve follow-up first.',
         '4. Load multiomics_evidence_matrix.csv into Multi-Omics Evidence Heatmap to confirm which omics layers support each candidate.',
-        '5. Provide a curated mapping_file when UniProt, HMDB, KEGG Compound, protein, or metabolite IDs need harmonization.',
-        '6. Use multiomics_pathway_ready_features.csv and multiomics_pathway_ranked_genes.rnk for GO/KEGG/GSEA follow-up only after checking gene symbols and organism.',
-        '7. A Venn overlap is an evidence summary, not a statistical test.',
-        '8. Cross-omics candidates should be interpreted with direction consistency, pathway context, and network evidence together.',
+        '5. Load multiomics_common_mechanism_table.csv for the combined pathway/mechanism review and common pathway network input.',
+        '6. Provide a curated mapping_file when UniProt, HMDB, KEGG Compound, protein, or metabolite IDs need harmonization.',
+        '7. Use multiomics_pathway_ready_features.csv and multiomics_pathway_ranked_genes.rnk for GO/KEGG/GSEA follow-up only after checking gene symbols and organism.',
+        '8. A Venn overlap is an evidence summary, not a statistical test.',
+        '9. Cross-omics candidates should be interpreted with direction consistency, pathway context, and network evidence together.',
     ])
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines).rstrip() + '\n')
@@ -1771,6 +3279,31 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
 
     standardized_df = pd.concat([df for _, df in standardized_tables], ignore_index=True) if standardized_tables else pd.DataFrame()
     standardized_df = apply_multiomics_mapping(standardized_df, mapping_file=mapping_file)
+    metabolite_pathway_mapping, metabolite_pathway_audit, metabolite_pathway_lookup = resolve_metabolite_pathways(
+        standardized_df,
+        output_dir=output_dir,
+    )
+    standardized_df['metabolite_pathway_query_status'] = np.where(
+        standardized_df.get('omics_type', pd.Series('', index=standardized_df.index)).fillna('').astype(str).str.lower() == 'metabolome',
+        'not_queried_non_significant',
+        'not_applicable',
+    )
+    standardized_df['metabolite_kegg_compound_ids'] = ''
+    standardized_df['metabolite_pathway_count'] = 0
+    if not metabolite_pathway_audit.empty:
+        audit_lookup = {
+            str(row.get('feature_key')): row
+            for _, row in metabolite_pathway_audit.iterrows()
+        }
+        for idx, row in standardized_df.iterrows():
+            if str(row.get('omics_type') or '').lower() != 'metabolome':
+                continue
+            audit_row = audit_lookup.get(str(row.get('feature_key') or ''))
+            if audit_row is None:
+                continue
+            standardized_df.at[idx, 'metabolite_pathway_query_status'] = audit_row.get('query_status', '')
+            standardized_df.at[idx, 'metabolite_kegg_compound_ids'] = audit_row.get('kegg_compound_ids', '')
+            standardized_df.at[idx, 'metabolite_pathway_count'] = audit_row.get('pathway_count', 0)
     integrated_df = build_integrated_candidates(standardized_df)
     venn_wide, venn_members = build_feature_sets_for_venn(standardized_df)
     upset_intersections = build_upset_intersections(venn_members)
@@ -1782,6 +3315,17 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
     input_overview = build_input_overview(standardized_tables)
     mapping_issues = build_mapping_issues(standardized_df)
     pathway_ready_features, pathway_ranked_genes = build_multiomics_pathway_ready_outputs(standardized_df, integrated_df)
+    common_mechanism_table = build_multiomics_common_mechanism_table(
+        standardized_df,
+        integrated_df=integrated_df,
+        pathway_ready_features=pathway_ready_features,
+        correlation_pairs=correlation_pairs,
+        output_dir=output_dir,
+        metabolite_pathway_lookup=metabolite_pathway_lookup,
+    )
+    pathway_evidence_matrix, pathway_priority, pathway_correlation_pairs = (
+        build_multiomics_pathway_plot_tables(common_mechanism_table)
+    )
     candidate_followup = build_multiomics_candidate_followup_table(integrated_df, pathway_ready_features)
 
     paths = {
@@ -1793,6 +3337,12 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         'pathway_ready_features': os.path.join(output_dir, f'{prefix}_pathway_ready_features.csv'),
         'pathway_ranked_genes': os.path.join(output_dir, f'{prefix}_pathway_ranked_genes.csv'),
         'pathway_ranked_genes_rnk': os.path.join(output_dir, f'{prefix}_pathway_ranked_genes.rnk'),
+        'common_mechanism_table': os.path.join(output_dir, f'{prefix}_common_mechanism_table.csv'),
+        'pathway_evidence_matrix': os.path.join(output_dir, f'{prefix}_pathway_evidence_matrix.csv'),
+        'pathway_priority': os.path.join(output_dir, f'{prefix}_pathway_priority.csv'),
+        'pathway_correlation_pairs': os.path.join(output_dir, f'{prefix}_pathway_correlation_pairs.csv'),
+        'metabolite_pathway_mapping': os.path.join(output_dir, f'{prefix}_metabolite_pathway_mapping.csv'),
+        'metabolite_pathway_query_audit': os.path.join(output_dir, f'{prefix}_metabolite_pathway_query_audit.csv'),
         'feature_sets_for_venn': os.path.join(output_dir, f'{prefix}_feature_sets_for_venn.csv'),
         'feature_set_members': os.path.join(output_dir, f'{prefix}_feature_set_members.csv'),
         'upset_intersections': os.path.join(output_dir, f'{prefix}_upset_intersections.csv'),
@@ -1821,6 +3371,9 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         pathway_ready_features=pathway_ready_features,
         pathway_ranked_genes=pathway_ranked_genes,
         candidate_followup=candidate_followup,
+        pathway_evidence_matrix=pathway_evidence_matrix,
+        pathway_priority=pathway_priority,
+        pathway_correlation_pairs=pathway_correlation_pairs,
     )
 
     standardized_df.to_csv(paths['standardized_results'], index=False, encoding='utf-8-sig')
@@ -1830,6 +3383,12 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
     candidate_followup.to_csv(paths['candidate_followup'], index=False, encoding='utf-8-sig')
     pathway_ready_features.to_csv(paths['pathway_ready_features'], index=False, encoding='utf-8-sig')
     pathway_ranked_genes.to_csv(paths['pathway_ranked_genes'], index=False, encoding='utf-8-sig')
+    common_mechanism_table.to_csv(paths['common_mechanism_table'], index=False, encoding='utf-8-sig')
+    pathway_evidence_matrix.to_csv(paths['pathway_evidence_matrix'], index=False, encoding='utf-8-sig')
+    pathway_priority.to_csv(paths['pathway_priority'], index=False, encoding='utf-8-sig')
+    pathway_correlation_pairs.to_csv(paths['pathway_correlation_pairs'], index=False, encoding='utf-8-sig')
+    metabolite_pathway_mapping.to_csv(paths['metabolite_pathway_mapping'], index=False, encoding='utf-8-sig')
+    metabolite_pathway_audit.to_csv(paths['metabolite_pathway_query_audit'], index=False, encoding='utf-8-sig')
     pathway_ranked_genes[['gene_symbol', 'rank_score']].to_csv(
         paths['pathway_ranked_genes_rnk'],
         index=False,
@@ -1865,6 +3424,8 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         candidate_followup=candidate_followup,
         pathway_ready_features=pathway_ready_features,
         pathway_ranked_genes=pathway_ranked_genes,
+        metabolite_pathway_mapping=metabolite_pathway_mapping,
+        metabolite_pathway_query_audit=metabolite_pathway_audit,
     )
     with open(paths['method_notes'], 'w', encoding='utf-8') as f:
         f.write(
@@ -1872,16 +3433,24 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
             '===================================\n\n'
             'Inputs are transcriptome, proteome, metabolome, or generic differential-result tables.\n'
             'The software standardizes feature, omics_type, log2fc, pvalue, and FDR/padj columns using column-name aliases.\n'
-        'Candidate status is assigned when a feature passes the p/FDR threshold and log2FC threshold, or when the input table already marks it as regulated.\n'
+        'Candidate status is assigned when a feature passes the p/FDR threshold and log2FC threshold, or when the input table already marks it as regulated; metabolome rows with VIP also require VIP>=1.\n'
         'Integrated priority is based on the number of candidate omics layers, the number of significant omics layers, direction consistency, effect size, and p/FDR evidence.\n'
         'The evidence matrix provides one wide row per integrated feature with per-layer log2FC, p/FDR, direction, candidate, and significance flags.\n'
         'The candidate follow-up table records the recommended next plots, required input files, interpretation question, and caution for each candidate.\n'
+        'The common mechanism table is the primary import-ready pathway/mechanism table; one row links a candidate feature to a pathway with omics support, VIP, p/FDR, log2FC, and network columns.\n'
+        'The pathway evidence matrix, pathway priority table, and pathway correlation-pair table are one-pathway-per-row or one-pathway-per-pair derivatives for the same three multi-omics chart styles used at feature level.\n'
+        'Raw pathway evidence combines unique candidate count, significant count, and network evidence; heatmap/correlation values are normalized to 0-100 percentiles within each omics layer.\n'
+        'Pathway correlation applies Pearson correlation to those within-omics percentile ranks across common pathways and is not a sample-level pathway activity correlation.\n'
+        'Significant/candidate metabolites are automatically resolved from local annotations first, then by exact-name KEGG Compound and Compound-to-pathway REST queries; every attempt is written to the pathway query audit.\n'
+        'KEGG REST calls use only the Python standard library, are limited to fewer than three requests per second, and are intended for academic research use under the KEGG API terms.\n'
+        'KEGG pathway IDs are canonicalized before deduplication and ranking, so kegg:04010, kegg:ko04010, kegg:hsa04010, kegg:map04010, and pathway:04010 are all treated as kegg:04010.\n'
+        'KEGG Orthology identifiers such as K03156 are member identifiers, not pathway identifiers; in K03156-ko04010 annotations only ko04010 is used for pathway ranking.\n'
         'The ID mapping template is user-editable and should be filled before claiming exact protein/metabolite/gene equivalence.\n'
         'The pathway-ready feature table and ranked-gene RNK file prepare GO/KEGG/GSEA follow-up without running enrichment automatically.\n'
         'The figure plan records which result file supports each downstream plot and what question that plot answers.\n'
         'The UpSet-style intersection table records exact set signatures and intersection sizes for cases where more than three candidate sets are useful.\n'
         'The correlation-pair table records pairwise log2FC values for features observed in at least two omics layers, so Omics Correlation Plot can inspect direction concordance and effect-size agreement.\n'
-        'No external ID mapping is silently performed. Use a curated mapping table for UniProt, HMDB, KEGG Compound, or metabolite-to-gene relationships when exact biological mapping is required.\n'
+        'Automatic metabolite pathway lookup does not assert metabolite-to-gene equivalence. Use a curated mapping table when an exact protein/metabolite/gene relationship is required.\n'
             f'User-provided mapping file: {mapping_file or "not provided"}\n'
         )
 
@@ -1893,6 +3462,12 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         'omics_summary': omics_summary,
         'figure_plan': figure_plan,
         'candidate_followup': candidate_followup,
+        'common_mechanism_table': common_mechanism_table,
+        'pathway_evidence_matrix': pathway_evidence_matrix,
+        'pathway_priority': pathway_priority,
+        'pathway_correlation_pairs': pathway_correlation_pairs,
+        'metabolite_pathway_mapping': metabolite_pathway_mapping,
+        'metabolite_pathway_query_audit': metabolite_pathway_audit,
         'pathway_ready_features': pathway_ready_features,
         'pathway_ranked_genes': pathway_ranked_genes,
         'top_candidates': integrated_df.head(20).copy(),

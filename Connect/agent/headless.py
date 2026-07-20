@@ -1,4 +1,4 @@
-"""Headless execution bridge for Gene2DiseaseTools Agent tools.
+﻿"""Headless execution bridge for Gene2DiseaseTools Agent tools.
 
 The current GUI already owns the mature Agent executor.  This bridge lets
 external callers reuse that executor without showing the desktop window.  It is
@@ -44,7 +44,17 @@ SENTINEL_PATHS = {
     "LAST_NETWORK_RESULT",
     "LAST_PATHWAY_MAPPING",
     "LAST_PATHWAY_GMT",
+    "LAST_GO_MAPPING",
+    "LAST_GO_GMT",
     "LAST_PLOT_FILES",
+    "LAST_MULTIOMICS_CANDIDATES",
+    "LAST_MULTIOMICS_EVIDENCE_MATRIX",
+    "LAST_MULTIOMICS_COMMON_MECHANISM_TABLE",
+    "LAST_COMMON_MECHANISM_TABLE",
+    "LAST_MULTIOMICS_CORRELATION_PAIRS",
+    "LAST_MULTIOMICS_NETWORK_EDGES",
+    "LAST_MULTIOMICS_VENN",
+    "LAST_MULTIOMICS_UPSET",
 }
 
 

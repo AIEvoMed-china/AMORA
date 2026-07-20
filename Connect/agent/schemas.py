@@ -228,6 +228,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "pvalue_threshold": {"type": "number", "default": 0.05},
                 "log2fc_threshold": {"type": "number", "default": 1.0},
                 "run_downstream": {"type": "boolean", "default": True},
+                "include_go": {"type": "boolean", "default": True, "description": "When downstream enrichment runs, also run GO GSEA enrichment. The executor prefers the bundled local GO GMT and falls back to the built-in GO query if needed."},
                 "allow_inferred_groups": {"type": "boolean"},
                 "force_continue": {"type": "boolean"},
                 "assume_if_ambiguous": {"type": "boolean"},
@@ -262,6 +263,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                         "wilcoxon",
                         "kruskal",
                         "deseq2",
+                        "limma",
                     ],
                 },
                 "omnibus_method": {"type": "string"},
@@ -290,7 +292,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "species": {"type": "string", "default": "Human"},
                 "disease_filter": {"type": "string"},
                 "include_pathways": {"type": "boolean", "default": True},
-                "include_go": {"type": "boolean", "default": False},
+                "include_go": {"type": "boolean", "default": True, "description": "Also call the software built-in GO annotation query and export gene_go_mapping.csv/gmt."},
             },
             "additionalProperties": True,
         },
@@ -305,6 +307,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "species": {"type": "string", "default": "Human"},
                 "disease_filter": {"type": "string"},
                 "include_pathways": {"type": "boolean", "default": True},
+                "include_go": {"type": "boolean", "default": True, "description": "Also call the software built-in GO annotation query."},
             },
             "required": ["gene"],
             "additionalProperties": True,
@@ -321,6 +324,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "properties": {
                 "file_path": FILE_PATH_SCHEMA,
                 "gmt_file": {"type": "string"},
+                "gene_set_source": {"type": "string", "description": "Use GO/Gene Ontology to build a software-generated GO GMT when no gmt_file is supplied; otherwise defaults to built-in KEGG."},
+                "include_go": {"type": "boolean", "default": False, "description": "When true and no gmt_file is supplied, use the bundled local GO GMT for enrichment, falling back to the built-in GO query if needed."},
+                "output_subdir": {"type": "string", "description": "Optional subfolder under the task output directory. Use this when running multiple enrichments in one task so KEGG and GO files do not overwrite each other."},
                 "method": {"type": "string", "enum": ["gsea", "gsva"]},
                 "gene_col": {"type": "string"},
                 "log2fc_col": {"type": "string"},
@@ -336,6 +342,32 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "default": "fdr_le",
                 },
                 "top_n": {"type": "integer", "default": 20},
+                "target_pathways": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                    "description": (
+                        "Optional pathway names to plot, for example cell cycle. "
+                        "Matching is case-insensitive and defaults to related-name/substring matching."
+                    ),
+                },
+                "pathway_match": {
+                    "type": "string",
+                    "enum": ["contains", "exact"],
+                    "default": "contains",
+                },
+                "plot_types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["bubble", "ridge"]},
+                    "default": ["bubble"],
+                    "description": "Supported enrichment figures to generate from the selected pathway results.",
+                },
+                "include_nonsignificant_targets": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Keep explicitly requested pathways in targeted figures even when FDR exceeds the display threshold.",
+                },
                 "title": {"type": "string"},
             },
             "required": ["file_path"],
@@ -356,7 +388,8 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "type": "string",
                     "description": (
                         "volcano, heatmap, pca, omics_correlation, multiomics_evidence_heatmap, "
-                        "multiomics_priority_plot, venn, upset, bubble, ridge, pvalue_ridge, "
+                        "multiomics_priority_plot, pathway_evidence_heatmap, pathway_priority_plot, "
+                        "pathway_omics_correlation, venn, upset, bubble, ridge, pvalue_ridge, "
                         "network, functional_evidence_network, four_method_hub_network, "
                         "functional_gene_network, pathway, up_down_pathway, chord_diagram, "
                         "network_pathway, box, violin, chord_chart, pie, line, bar"
@@ -371,6 +404,33 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "pvalue_threshold": {"type": "number"},
                 "fdr_threshold": {"type": "number"},
                 "log2fc_threshold": {"type": "number"},
+                "pathway_filter": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                    "description": (
+                        "Optional pathway name(s), such as cell cycle and apoptosis. Supported by Bubble, Pathway, "
+                        "Ridge, Up-Down Pathway, Chord Diagram, Network Pathway, and Chord Chart. "
+                        "Separate multiple names with commas/semicolons or provide an array."
+                    ),
+                },
+                "target_pathways": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                    "description": "Alias of pathway_filter for selecting one or multiple pathways.",
+                },
+                "pathway_match": {
+                    "type": "string",
+                    "enum": ["contains", "exact"],
+                    "default": "contains",
+                },
+                "include_nonsignificant_targets": {
+                    "type": "boolean",
+                    "default": True,
+                },
                 "show_label_connectors": {
                     "type": "boolean",
                     "description": "Show leader lines from gene/node names to their network nodes for functional evidence and four-method hub networks.",

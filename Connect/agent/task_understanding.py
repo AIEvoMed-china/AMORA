@@ -755,6 +755,31 @@ def _contains_any(text: str, terms: Iterable[str]) -> bool:
     return any(term.lower() in lower for term in terms)
 
 
+def user_request_wants_task_collection_handling(user_request: str = "") -> bool:
+    """Return True only when the user explicitly wants task-folder handling."""
+
+    lower = (user_request or "").lower()
+    if not lower.strip():
+        return False
+    explicit_terms = (
+        "bixbench", "benchmark task", "task collection", "task folder", "task folders",
+        "child task", "child tasks", "all tasks", "every task", "each task",
+        "question.txt", "question.md", "answer_key", "answer key", "answer-key",
+        "solve_task_collection", "inspect_task_collection",
+        "\u4efb\u52a1\u96c6\u5408", "\u4efb\u52a1\u96c6", "\u5b50\u4efb\u52a1",
+        "\u6bcf\u4e2a\u4efb\u52a1", "\u6240\u6709\u4efb\u52a1", "\u5168\u90e8\u4efb\u52a1",
+        "\u6bcf\u4e2a\u5b50\u6587\u4ef6\u5939", "\u6240\u6709\u5b50\u6587\u4ef6\u5939",
+        "\u6807\u51c6\u7b54\u6848", "\u5b98\u65b9\u7b54\u6848", "\u7b54\u6848\u8868",
+    )
+    if any(term in lower for term in explicit_terms):
+        return True
+    if "\u95ee\u9898" in lower and "\u6570\u636e\u6e05\u5355" in lower:
+        return True
+    if "data" in lower and "\u6587\u4ef6\u6e05\u5355" in lower and "\u4efb\u52a1" in lower:
+        return True
+    return False
+
+
 def _semantic_gene_candidates(text: str) -> List[str]:
     upper = str(text or "").upper()
     upper = re.sub(r"[A-Z]:[\\/][^\s`]+", " ", upper)
@@ -1104,7 +1129,13 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
     }
 
 
-def _collect_input_context(input_files: Optional[Iterable[Any]] = None, task_dir: Any = "") -> Dict[str, Any]:
+def _collect_input_context(
+    input_files: Optional[Iterable[Any]] = None,
+    task_dir: Any = "",
+    *,
+    user_request: str = "",
+    scan_task_context: Optional[bool] = None,
+) -> Dict[str, Any]:
     files = []
     bundles = []
     collections = []
@@ -1112,24 +1143,34 @@ def _collect_input_context(input_files: Optional[Iterable[Any]] = None, task_dir
     paths = normalize_path_list(input_files or [])
     if task_dir:
         paths.insert(0, str(task_dir))
+    if scan_task_context is None:
+        scan_task_context = user_request_wants_task_collection_handling(user_request)
 
     for path in _dedupe(paths):
         info = classify_input_file(path)
         files.append(info)
         if info["kind"] == "directory":
-            try:
-                collection = inspect_task_collection(path, include_text_preview=True)
-                if collection.get("task_count"):
-                    collections.append(collection)
-                    for task in collection.get("tasks") or []:
-                        bundles.append(task)
-                        unsupported.extend(task.get("unsupported_files") or [])
-                else:
-                    bundle = inspect_task_bundle(path, include_text_preview=True)
-                    bundles.append(bundle)
-                    unsupported.extend(bundle.get("unsupported_files") or [])
-            except Exception as exc:  # keep requirement understanding non-blocking
-                unsupported.append({"path": path, "kind": "directory_scan_failed", "error": str(exc)})
+            if scan_task_context:
+                try:
+                    collection = inspect_task_collection(path, include_text_preview=True)
+                    if collection.get("task_count"):
+                        collections.append(collection)
+                        for task in collection.get("tasks") or []:
+                            bundles.append(task)
+                            unsupported.extend(task.get("unsupported_files") or [])
+                    else:
+                        bundle = inspect_task_bundle(path, include_text_preview=True)
+                        bundles.append(bundle)
+                        unsupported.extend(bundle.get("unsupported_files") or [])
+                except Exception as exc:  # keep requirement understanding non-blocking
+                    unsupported.append({"path": path, "kind": "directory_scan_failed", "error": str(exc)})
+            else:
+                try:
+                    dir_files, _truncated = _iter_relevant_task_files(_as_path(path), max_files=DEFAULT_MAX_BUNDLE_FILES)
+                    files.extend(dir_files)
+                    unsupported.extend(item for item in dir_files if item.get("kind") == "unsupported")
+                except Exception as exc:
+                    unsupported.append({"path": path, "kind": "directory_inventory_failed", "error": str(exc)})
         elif info["kind"] == "unsupported":
             unsupported.append(info)
 
@@ -1160,24 +1201,31 @@ def understand_user_request(
 ) -> Dict[str, Any]:
     """Understand user intent and tool boundaries before any data processing."""
 
-    input_context = _collect_input_context(input_files=input_files, task_dir=task_dir)
+    wants_task_context = user_request_wants_task_collection_handling(user_request) or bool(task_dir)
+    input_context = _collect_input_context(
+        input_files=input_files,
+        task_dir=task_dir,
+        user_request=user_request,
+        scan_task_context=wants_task_context,
+    )
     if not task_text:
         collections = input_context.get("task_collections") or []
-        for collection in collections:
-            excerpts = []
-            for task in (collection.get("tasks") or [])[:25]:
-                preview = task.get("question_preview") or ""
-                if preview:
-                    excerpts.append(f"{task.get('task_id', 'task')}:\n{preview}")
-            if excerpts:
-                task_text = "\n\n".join(excerpts)
-                break
-    if not task_text:
+        if wants_task_context:
+            for collection in collections:
+                excerpts = []
+                for task in (collection.get("tasks") or [])[:25]:
+                    preview = task.get("question_preview") or ""
+                    if preview:
+                        excerpts.append(f"{task.get('task_id', 'task')}:\n{preview}")
+                if excerpts:
+                    task_text = "\n\n".join(excerpts)
+                    break
+    if not task_text and wants_task_context:
         for bundle in input_context.get("task_bundles") or []:
             if bundle.get("question_preview"):
                 task_text = bundle.get("question_preview", "")
                 break
-    if not task_text:
+    if not task_text and wants_task_context:
         text_file_paths = [
             item.get("path", "")
             for item in (input_context.get("task_text_files") or [])[:10]
@@ -1210,11 +1258,11 @@ def understand_user_request(
         needs_user_confirmation = True
 
     recommended_sequence = ["understand_user_request"]
-    if any((collection.get("task_count") or 0) > 1 for collection in task_collections):
+    if wants_task_context and any((collection.get("task_count") or 0) > 1 for collection in task_collections):
         recommended_sequence.extend(["inspect_task_collection"])
-    elif input_context.get("task_bundles"):
+    elif wants_task_context and input_context.get("task_bundles"):
         recommended_sequence.extend(["inspect_task_bundle", "read_text_file", "assess_task_feasibility"])
-    elif input_context.get("task_text_files"):
+    elif wants_task_context and input_context.get("task_text_files"):
         recommended_sequence.extend(["read_text_file", "assess_task_feasibility"])
     if table_files:
         recommended_sequence.extend(request["recommended_tools"] or ["inspect_table_columns"])

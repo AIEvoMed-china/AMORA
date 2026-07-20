@@ -58,7 +58,10 @@ def editable_text_export_context(fig=None, output_path=None):
                         text.set_path_effects([])
                     except Exception:
                         pass
-                    if getattr(text, '_vis_pdf_text_proxy', False):
+                    if (
+                        getattr(text, '_vis_pdf_text_proxy', False)
+                        and not getattr(text, '_vis_pdf_stable_overlay_proxy', False)
+                    ):
                         try:
                             proxy_states.append((text, text.get_alpha(), text.get_visible()))
                             text.set_alpha(1.0)
@@ -98,6 +101,264 @@ def save_figure_with_editable_text(fig, output_path, **savefig_kwargs):
     """Save a figure while keeping vector text as editable text objects."""
     with editable_text_export_context(fig, output_path):
         fig.savefig(output_path, **savefig_kwargs)
+
+
+def _composer_artist_visibility_state(artists):
+    """Return unique artists and their current visibility for later restore."""
+    states = []
+    seen = set()
+    for artist in artists:
+        if artist is None or id(artist) in seen:
+            continue
+        seen.add(id(artist))
+        try:
+            states.append((artist, artist.get_visible()))
+        except Exception:
+            pass
+    return states
+
+
+def _set_composer_artist_visibility(states, visible):
+    for artist, _old_visible in states:
+        try:
+            artist.set_visible(bool(visible))
+        except Exception:
+            pass
+
+
+def _restore_composer_artist_visibility(states):
+    for artist, visible in states:
+        try:
+            artist.set_visible(visible)
+        except Exception:
+            pass
+
+
+def _composer_pdf_panel_axis(fig, panel_index):
+    for ax in getattr(fig, '_vis_composer_axes', []):
+        if getattr(ax, '_vis_composer_index', None) == panel_index:
+            return ax
+    return None
+
+
+def _composer_pdf_panel_artists(fig, panel_index):
+    """Collect preview artists that must be replaced by the original PDF page."""
+    children = getattr(fig, '_vis_composer_panel_children', {}).get(panel_index, {})
+    artists = []
+    artists.extend(ax for ax, _rect in children.get('axes', []))
+    artists.extend(text for text, _pos in children.get('texts', []))
+    artists.extend(legend for legend, _bbox in children.get('legends', []))
+    panel_ax = _composer_pdf_panel_axis(fig, panel_index)
+    if panel_ax is not None:
+        artists.append(panel_ax)
+    return artists
+
+
+def save_composer_vector_pdf(fig, output_path, pdf_sources=None, **savefig_kwargs):
+    """Export a Figure Composer page without rasterizing grouped PDF panels.
+
+    Matplotlib cannot place a PDF page on another PDF canvas as a native vector
+    object, so the interactive preview uses a rendered proxy.  During export we
+    hide that proxy, write the remaining Matplotlib artists as vectors, and use
+    PyMuPDF ``show_pdf_page`` to copy each source page into its panel rectangle.
+    Panel labels and titles are then added as a transparent vector overlay.
+
+    ``pdf_sources`` is a sequence of mappings with ``index``, ``path`` and an
+    optional zero-based ``page_number``.  Native Matplotlib panels and raster
+    image panels are left untouched.
+    """
+    output_path = str(output_path or '')
+    if os.path.splitext(output_path)[1].lower() != '.pdf':
+        save_figure_with_editable_text(fig, output_path, **savefig_kwargs)
+        return
+
+    raw_sources = pdf_sources
+    if raw_sources is None:
+        raw_sources = getattr(fig, '_vis_composer_vector_pdf_sources', ())
+    valid_sources = []
+    for source in raw_sources or ():
+        try:
+            panel_index = int(source.get('index'))
+            source_path = os.path.abspath(str(source.get('path') or ''))
+            page_number = int(source.get('page_number', 0) or 0)
+        except Exception:
+            continue
+        if panel_index < 0 or not os.path.isfile(source_path):
+            continue
+        if os.path.splitext(source_path)[1].lower() != '.pdf':
+            continue
+        panel_ax = _composer_pdf_panel_axis(fig, panel_index)
+        if panel_ax is None:
+            continue
+        valid_sources.append({
+            'index': panel_index,
+            'path': source_path,
+            'page_number': page_number,
+            'panel_ax': panel_ax,
+        })
+
+    if not valid_sources:
+        save_figure_with_editable_text(fig, output_path, **savefig_kwargs)
+        return
+
+    try:
+        import pymupdf as fitz
+    except Exception as exc:
+        try:
+            import fitz
+        except Exception:
+            raise RuntimeError(
+                'Vector-preserving Figure Composer PDF export requires PyMuPDF.'
+            ) from exc
+
+    import io
+
+    # A full, fixed canvas keeps Matplotlib figure fractions identical to PDF
+    # page coordinates.  Tight cropping would shift every injected source page.
+    layer_kwargs = dict(savefig_kwargs)
+    layer_kwargs.pop('bbox_inches', None)
+    layer_kwargs.pop('bbox_extra_artists', None)
+    layer_kwargs.pop('pad_inches', None)
+    layer_kwargs.pop('dpi', None)
+    layer_kwargs['format'] = 'pdf'
+    layer_kwargs['bbox_inches'] = None
+
+    replaced_artists = []
+    annotation_axes = []
+    for source in valid_sources:
+        replaced_artists.extend(_composer_pdf_panel_artists(fig, source['index']))
+        annotation_axes.append(source['panel_ax'])
+    for ax in getattr(fig, 'axes', []):
+        if getattr(ax, '_vis_composer_helper_axis', False):
+            replaced_artists.append(ax)
+            annotation_axes.append(ax)
+
+    replaced_states = _composer_artist_visibility_state(replaced_artists)
+    base_buffer = io.BytesIO()
+    annotation_buffer = io.BytesIO()
+    try:
+        _set_composer_artist_visibility(replaced_states, False)
+        with editable_text_export_context(fig, output_path):
+            fig.savefig(base_buffer, **layer_kwargs)
+    finally:
+        _restore_composer_artist_visibility(replaced_states)
+
+    # Build a transparent top layer containing only PDF-panel labels/titles and
+    # optional composer guides/borders.  This keeps annotations above the
+    # copied source pages without flattening either layer.
+    all_axes_states = _composer_artist_visibility_state(getattr(fig, 'axes', []))
+    figure_text_states = _composer_artist_visibility_state(getattr(fig, 'texts', []))
+    figure_legend_states = _composer_artist_visibility_state(getattr(fig, 'legends', []))
+    annotation_content = []
+    for source in valid_sources:
+        panel_ax = source['panel_ax']
+        annotation_content.append(getattr(panel_ax, 'patch', None))
+        annotation_content.extend(getattr(panel_ax, 'images', []))
+        annotation_content.extend(getattr(panel_ax, 'lines', []))
+        annotation_content.extend(getattr(panel_ax, 'collections', []))
+        annotation_content.extend(getattr(panel_ax, 'patches', []))
+    annotation_content_states = _composer_artist_visibility_state(annotation_content)
+    try:
+        _set_composer_artist_visibility(all_axes_states, False)
+        _set_composer_artist_visibility(figure_text_states, False)
+        _set_composer_artist_visibility(figure_legend_states, False)
+        for ax in annotation_axes:
+            try:
+                ax.set_visible(True)
+            except Exception:
+                pass
+        _set_composer_artist_visibility(annotation_content_states, False)
+        annotation_kwargs = dict(layer_kwargs)
+        annotation_kwargs.update({
+            'transparent': True,
+            'facecolor': 'none',
+            'edgecolor': 'none',
+        })
+        with editable_text_export_context(fig, output_path):
+            fig.savefig(annotation_buffer, **annotation_kwargs)
+    finally:
+        _restore_composer_artist_visibility(all_axes_states)
+        _restore_composer_artist_visibility(figure_text_states)
+        _restore_composer_artist_visibility(figure_legend_states)
+        _restore_composer_artist_visibility(annotation_content_states)
+
+    base_doc = None
+    annotation_doc = None
+    source_docs = []
+    try:
+        base_doc = fitz.open(stream=base_buffer.getvalue(), filetype='pdf')
+        if base_doc.page_count < 1:
+            raise RuntimeError('Figure Composer produced an empty PDF canvas.')
+        output_page = base_doc.load_page(0)
+        page_width = float(output_page.rect.width)
+        page_height = float(output_page.rect.height)
+
+        for source in valid_sources:
+            source_doc = fitz.open(source['path'])
+            source_docs.append(source_doc)
+            if source_doc.page_count < 1:
+                continue
+            page_number = max(0, min(source['page_number'], source_doc.page_count - 1))
+            source_page = source_doc.load_page(page_number)
+            source_width = float(source_page.rect.width)
+            source_height = float(source_page.rect.height)
+            if source_width <= 0 or source_height <= 0:
+                continue
+
+            panel_rect = tuple(float(value) for value in source['panel_ax'].get_position().bounds)
+            content_rect = _fit_composer_content_rect(
+                fig,
+                panel_rect,
+                source_width / source_height,
+            )
+            left, bottom, width, height = content_rect
+            dest_rect = fitz.Rect(
+                left * page_width,
+                (1.0 - bottom - height) * page_height,
+                (left + width) * page_width,
+                (1.0 - bottom) * page_height,
+            )
+            output_page.show_pdf_page(
+                dest_rect,
+                source_doc,
+                page_number,
+                keep_proportion=True,
+                overlay=True,
+            )
+
+        annotation_doc = fitz.open(stream=annotation_buffer.getvalue(), filetype='pdf')
+        if annotation_doc.page_count:
+            output_page.show_pdf_page(
+                output_page.rect,
+                annotation_doc,
+                0,
+                keep_proportion=False,
+                overlay=True,
+            )
+
+        # Source PDFs and Matplotlib streams are already compressed.  A full
+        # garbage=4 rewrite plus deflation can dominate export time for large
+        # multi-panel figures while providing little size benefit.
+        output_bytes = base_doc.tobytes(garbage=1, deflate=False)
+    finally:
+        for source_doc in source_docs:
+            try:
+                source_doc.close()
+            except Exception:
+                pass
+        if annotation_doc is not None:
+            try:
+                annotation_doc.close()
+            except Exception:
+                pass
+        if base_doc is not None:
+            try:
+                base_doc.close()
+            except Exception:
+                pass
+
+    with open(output_path, 'wb') as output_file:
+        output_file.write(output_bytes)
 
 
 def _apply_label_halo(label_artists, linewidth=2.2, foreground='white'):
@@ -4666,8 +4927,129 @@ def _pad_bubble_axes_for_marker_extent(ax, x_values, y_values, bubble_sizes,
     return x_fraction, y_fraction
 
 
+def _parse_pathway_filter_queries(pathway_filter):
+    """Return cleaned pathway-name queries from a string or iterable."""
+    if pathway_filter is None:
+        return []
+    if isinstance(pathway_filter, str):
+        values = re.split(r'[,;；，|\r\n]+', pathway_filter)
+    else:
+        try:
+            values = list(pathway_filter)
+        except TypeError:
+            values = [pathway_filter]
+
+    queries = []
+    seen = set()
+    for value in values:
+        text = str(value or '').strip()
+        normalized = re.sub(r'[\W_]+', ' ', text, flags=re.UNICODE).strip().casefold()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        queries.append(text)
+    return queries
+
+
+def _normalize_pathway_match_text(value):
+    """Normalize pathway IDs/names so ``cell cycle`` matches KEGG-style labels."""
+    return re.sub(r'[\W_]+', ' ', str(value or ''), flags=re.UNICODE).strip().casefold()
+
+
+def pathway_name_matches(value, pathway_filter=None, match_mode='contains'):
+    """Return whether one pathway name matches any requested pathway query."""
+    queries = _parse_pathway_filter_queries(pathway_filter)
+    if not queries:
+        return True
+    normalized_mode = str(match_mode or 'contains').strip().lower()
+    if normalized_mode not in ('contains', 'exact'):
+        raise ValueError("pathway match_mode must be 'contains' or 'exact'.")
+    normalized_value = _normalize_pathway_match_text(value)
+    normalized_queries = [_normalize_pathway_match_text(query) for query in queries]
+    if normalized_mode == 'exact':
+        return any(normalized_value == query for query in normalized_queries)
+    return any(query in normalized_value for query in normalized_queries)
+
+
+def filter_gene_pathway_map(gene_pathways_map, pathway_filter=None, match_mode='contains'):
+    """Filter a ``gene -> pathways`` mapping while preserving genes and order."""
+    if not gene_pathways_map:
+        return {}
+    queries = _parse_pathway_filter_queries(pathway_filter)
+    if not queries:
+        return {
+            gene: list(pathways or [])
+            for gene, pathways in gene_pathways_map.items()
+        }
+    filtered = {}
+    for gene, pathways in gene_pathways_map.items():
+        matches = [
+            pathway for pathway in (pathways or [])
+            if pathway_name_matches(pathway, queries, match_mode)
+        ]
+        if matches:
+            filtered[gene] = matches
+    return filtered
+
+
+def filter_pathway_genes(pathway_genes, pathway_filter=None, match_mode='contains'):
+    """Filter a ``pathway -> genes`` mapping while preserving pathway order."""
+    if not pathway_genes:
+        return {}
+    queries = _parse_pathway_filter_queries(pathway_filter)
+    if not queries:
+        return dict(pathway_genes)
+    return {
+        pathway: genes
+        for pathway, genes in pathway_genes.items()
+        if pathway_name_matches(pathway, queries, match_mode)
+    }
+
+
+def filter_pathway_rows(data, pathway_filter=None, term_col='Term', match_mode='contains'):
+    """Filter pathway rows by case-insensitive exact or related-name matching.
+
+    Punctuation, spaces, underscores, and hyphens are treated as equivalent.
+    Thus ``cell cycle`` matches both ``KEGG_CELL_CYCLE`` and
+    ``Mitotic cell cycle`` when ``match_mode`` is ``contains``.
+    """
+    if data is None:
+        return None
+    queries = _parse_pathway_filter_queries(pathway_filter)
+    if not queries:
+        return data.copy()
+    if term_col not in data.columns:
+        return data.iloc[0:0].copy()
+
+    normalized_mode = str(match_mode or 'contains').strip().lower()
+    if normalized_mode not in ('contains', 'exact'):
+        raise ValueError("pathway match_mode must be 'contains' or 'exact'.")
+
+    mask = data[term_col].map(
+        lambda term: pathway_name_matches(term, queries, normalized_mode)
+    )
+
+    filtered = data.loc[mask].copy()
+    query_matches = {
+        query: [
+            str(term) for term in data[term_col].tolist()
+            if pathway_name_matches(term, [query], normalized_mode)
+        ]
+        for query in queries
+    }
+    filtered.attrs['pathway_filter_queries'] = queries
+    filtered.attrs['pathway_match_mode'] = normalized_mode
+    filtered.attrs['matched_pathways'] = filtered[term_col].astype(str).tolist()
+    filtered.attrs['pathway_query_matches'] = query_matches
+    filtered.attrs['unmatched_pathway_queries'] = [
+        query for query, matches in query_matches.items() if not matches
+    ]
+    return filtered
+
+
 def plot_bubble(gsea_results, output_path=None, top_n=20, pvalue_threshold=0.05, nes_threshold=0, up_color='#F4B8C1', down_color='#A8D0E6', custom_title=None, show_grid=True, show_pvalue_color=False, pv_min_color='#FF6B6B', pv_max_color='#6B9FFF', fdr_threshold=0.05,
-                min_bubble_size=100, max_bubble_size=500, bubble_edge_width=0.5, pathway_label_fontsize=7, title_fontsize=14, label_fontsize=12, tick_fontsize=10, legend_fontsize=10, legend_bubble_size=None, fdr_colorbar_fontsize=9):
+                min_bubble_size=100, max_bubble_size=500, bubble_edge_width=0.5, pathway_label_fontsize=7, title_fontsize=14, label_fontsize=12, tick_fontsize=10, legend_fontsize=10, legend_bubble_size=None, fdr_colorbar_fontsize=9,
+                pathway_filter=None, pathway_match='contains', include_nonsignificant_targets=True):
     """
     Plot Bubble Plot (for GSEA Pathway Enrichment Results)
     
@@ -4679,6 +5061,10 @@ def plot_bubble(gsea_results, output_path=None, top_n=20, pvalue_threshold=0.05,
     nes_threshold: float - NES threshold, default 0
     up_color: str - Up-regulated pathway color, default red
     down_color: str - Down-regulated pathway color, default blue
+    pathway_filter: str/list - Optional pathway names, for example ``cell cycle``
+    pathway_match: str - ``contains`` (default) or ``exact``
+    include_nonsignificant_targets: bool - Keep explicitly requested pathways
+        even when their FDR is above ``pvalue_threshold``
     
     Returns:
     matplotlib.figure.Figure - Bubble plot object
@@ -4687,7 +5073,7 @@ def plot_bubble(gsea_results, output_path=None, top_n=20, pvalue_threshold=0.05,
         return None
     
     # Check if required columns exist (support multiple column name formats)
-    required_columns = ['NES']
+    required_columns = ['Term', 'NES']
     for col in required_columns:
         if col not in gsea_results.columns:
             return None
@@ -4702,19 +5088,36 @@ def plot_bubble(gsea_results, output_path=None, top_n=20, pvalue_threshold=0.05,
     if fdr_col is None:
         return None
     
-    # Filter significant pathways
-    significant_pathways = gsea_results[
-        (gsea_results[fdr_col] < pvalue_threshold) & 
-        (abs(gsea_results['NES']) > nes_threshold)
-    ].copy()
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
+    pathway_results = filter_pathway_rows(
+        gsea_results,
+        pathway_filter=pathway_queries,
+        term_col='Term',
+        match_mode=pathway_match,
+    )
+    if pathway_results is None or pathway_results.empty:
+        return None
+
+    # A named pathway is an explicit selection rather than a significance
+    # claim. Keep it visible by default while retaining its original FDR so
+    # the figure does not imply significance that the result table lacks.
+    if pathway_queries and include_nonsignificant_targets:
+        threshold_mask = pd.Series(True, index=pathway_results.index, dtype=bool)
+    else:
+        threshold_mask = abs(pathway_results['NES']) > nes_threshold
+        threshold_mask &= pathway_results[fdr_col] < pvalue_threshold
+    significant_pathways = pathway_results[threshold_mask].copy()
     
     if significant_pathways.empty:
         return None
     
-    # Select top N pathways (sorted by absolute NES value)
+    # An explicit pathway selection is authoritative: once matching rows are
+    # found, do not silently discard some of the requested terms via Top N.
     significant_pathways = significant_pathways.reindex(
         significant_pathways['NES'].abs().sort_values(ascending=False).index
-    ).head(top_n)
+    )
+    if not pathway_queries:
+        significant_pathways = significant_pathways.head(top_n)
     
     # When show_pvalue_color is enabled, sort by FDR descending so that
     # in the plot the smallest FDR ends up at the TOP (y=0 is bottom, last index is top)
@@ -4799,7 +5202,12 @@ def plot_bubble(gsea_results, output_path=None, top_n=20, pvalue_threshold=0.05,
     # Set labels and title
     ax.set_xlabel('Normalized Enrichment Score (NES)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_ylabel('Pathway', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_title(custom_title if custom_title else f'Top {len(significant_pathways)} GSEA Enriched Pathways', fontfamily='Arial', 
+    default_title = (
+        f'Pathway Bubble Plot: {", ".join(pathway_queries)}'
+        if pathway_queries else
+        f'Top {len(significant_pathways)} GSEA Enriched Pathways'
+    )
+    ax.set_title(custom_title if custom_title else default_title, fontfamily='Arial',
                 fontsize=title_fontsize, fontweight='bold')
     
     # Add size legend. Marker sizes match the plotted bubble sizes exactly.
@@ -4864,6 +5272,10 @@ def plot_bubble(gsea_results, output_path=None, top_n=20, pvalue_threshold=0.05,
     fig._bubble_size_legend_labelspacing = legend_labelspacing
     fig._bubble_size_legend_handleheight = legend_handleheight
     fig._bubble_axis_padding_fraction = getattr(ax, '_bubble_axis_padding_fraction', None)
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = str(pathway_match or 'contains').strip().lower()
+    fig._matched_pathways = significant_pathways['Term'].astype(str).tolist()
+    fig._target_pathways_include_nonsignificant = bool(pathway_queries and include_nonsignificant_targets)
 
     # Adjust layout to leave space for legend
     # Use looser layout to ensure all information is fully displayed
@@ -4888,7 +5300,9 @@ def plot_multi_bubble(datasets, group_names=None, group_colors=None,
                       min_bubble_size=50, max_bubble_size=300, bubble_edge_width=0.5,
                       pathway_label_fontsize=7, title_fontsize=14, label_fontsize=12,
                       tick_fontsize=10, legend_fontsize=10, legend_bubble_size=40,
-                      fdr_colorbar_fontsize=9, overlap_color='#C0C0C0'):
+                      fdr_colorbar_fontsize=9, overlap_color='#C0C0C0',
+                      pathway_filter=None, pathway_match='contains',
+                      include_nonsignificant_targets=True):
     """
     绘制多组 GSEA 结果的同轴叠加气泡图
 
@@ -4941,6 +5355,7 @@ def plot_multi_bubble(datasets, group_names=None, group_colors=None,
         return None
 
     n_groups = len(datasets)
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
 
     # Default group names
     if group_names is None:
@@ -4962,15 +5377,25 @@ def plot_multi_bubble(datasets, group_names=None, group_colors=None,
             filtered_datasets.append(None)
             continue
 
-        # Check NES column
-        if 'NES' not in df.columns:
+        # Check NES/Term columns
+        if 'NES' not in df.columns or 'Term' not in df.columns:
+            filtered_datasets.append(None)
+            continue
+
+        pathway_df = filter_pathway_rows(
+            df,
+            pathway_filter=pathway_queries,
+            term_col='Term',
+            match_mode=pathway_match,
+        )
+        if pathway_df.empty:
             filtered_datasets.append(None)
             continue
 
         # Get FDR column (support multiple column name formats)
         fdr_col = None
         for col_name in ['FDR q-val', 'FDR', 'fdr', 'FDR q-value']:
-            if col_name in df.columns:
+            if col_name in pathway_df.columns:
                 fdr_col = col_name
                 break
 
@@ -4979,10 +5404,12 @@ def plot_multi_bubble(datasets, group_names=None, group_colors=None,
             continue
 
         # Filter significant pathways
-        sig = df[
-            (df[fdr_col] < pvalue_threshold) &
-            (abs(df['NES']) > nes_threshold)
-        ].copy()
+        if pathway_queries and include_nonsignificant_targets:
+            threshold_mask = pd.Series(True, index=pathway_df.index, dtype=bool)
+        else:
+            threshold_mask = abs(pathway_df['NES']) > nes_threshold
+            threshold_mask &= pathway_df[fdr_col] < pvalue_threshold
+        sig = pathway_df[threshold_mask].copy()
 
         if sig.empty:
             filtered_datasets.append(None)
@@ -5007,7 +5434,7 @@ def plot_multi_bubble(datasets, group_names=None, group_colors=None,
     # Select top_n pathways by average |NES|
     pathway_avg_nes = {p: sum(vals) / len(vals) for p, vals in all_pathways_nes.items()}
     sorted_pathways = sorted(pathway_avg_nes.keys(), key=lambda p: pathway_avg_nes[p], reverse=True)
-    selected_pathways = sorted_pathways[:top_n]
+    selected_pathways = sorted_pathways if pathway_queries else sorted_pathways[:top_n]
 
     # Reverse for plotting (highest at top)
     selected_pathways = list(reversed(selected_pathways))
@@ -5123,8 +5550,13 @@ def plot_multi_bubble(datasets, group_names=None, group_colors=None,
 
     ax.set_xlabel('Normalized Enrichment Score (NES)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_ylabel('Pathway', fontsize=label_fontsize, fontfamily='Arial')
+    default_title = (
+        f'Multi-Group Pathway Bubble Plot: {", ".join(pathway_queries)}'
+        if pathway_queries else
+        f'Multi-Group GSEA Bubble Chart (Top {n_pathways})'
+    )
     ax.set_title(
-        custom_title if custom_title else f'Multi-Group GSEA Bubble Chart (Top {n_pathways})',
+        custom_title if custom_title else default_title,
         fontfamily='Arial', fontsize=title_fontsize, fontweight='bold'
     )
 
@@ -5185,6 +5617,10 @@ def plot_multi_bubble(datasets, group_names=None, group_colors=None,
     fig._bubble_size_legend_labelspacing = legend_labelspacing
     fig._bubble_size_legend_handleheight = legend_handleheight
     fig._bubble_axis_padding_fraction = getattr(ax, '_bubble_axis_padding_fraction', None)
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = str(pathway_match or 'contains').strip().lower()
+    fig._matched_pathways = list(reversed(selected_pathways))
+    fig._target_pathways_include_nonsignificant = bool(pathway_queries and include_nonsignificant_targets)
 
     plt.tight_layout(rect=[0.02, 0.02, 0.85, 0.98])
 
@@ -5363,7 +5799,8 @@ def _kegg_pathway_functional_category(pathway):
 
 def plot_pathway(gene_pathways_map, output_path=None, top_n=20, min_genes=2, pathway_type='auto', custom_title=None, show_grid=True,
                  bp_color='#F4B8C1', cc_color='#55aaff', mf_color='#8F85C2', pvalue_data=None, go_split=False, pv_min_color='#FF6B6B', pv_max_color='#6B9FFF', fdr_threshold=0.05,
-                 bar_height=0.8, bar_edge_width=0.5, value_label_fontsize=9, pathway_label_fontsize=10, title_fontsize=14, label_fontsize=12, tick_fontsize=10, legend_fontsize=9, legend_width=None, fdr_colorbar_fontsize=9):
+                 bar_height=0.8, bar_edge_width=0.5, value_label_fontsize=9, pathway_label_fontsize=10, title_fontsize=14, label_fontsize=12, tick_fontsize=10, legend_fontsize=9, legend_width=None, fdr_colorbar_fontsize=9,
+                 pathway_filter=None, pathway_match='contains'):
     """
     Plot Pathway Analysis Chart (Bar Chart)
     KEGG pathways: Show readable pathway names and color bars by top-level functional class
@@ -5382,6 +5819,12 @@ def plot_pathway(gene_pathways_map, output_path=None, top_n=20, min_genes=2, pat
     Returns:
     matplotlib.figure.Figure - Pathway chart object
     """
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
+    gene_pathways_map = filter_gene_pathway_map(
+        gene_pathways_map,
+        pathway_filter=pathway_queries,
+        match_mode=pathway_match,
+    )
     if not gene_pathways_map:
         return None
     
@@ -5399,14 +5842,17 @@ def plot_pathway(gene_pathways_map, output_path=None, top_n=20, min_genes=2, pat
         for pathway, genes in pathway_gene_count.items()
     ])
     
-    # Filter pathways with low gene count
-    pathway_df = pathway_df[pathway_df['gene_count'] >= min_genes]
+    # Explicitly selected pathways remain visible even when their gene count
+    # is below the global minimum used for unfiltered overview plots.
+    if not pathway_queries:
+        pathway_df = pathway_df[pathway_df['gene_count'] >= min_genes]
     
     if pathway_df.empty:
         return None
     
     # Select top N pathways in visual top-to-bottom order.
-    pathway_df = pathway_df.nlargest(top_n, 'gene_count').sort_values('gene_count', ascending=False).reset_index(drop=True)
+    pathway_limit = len(pathway_df) if pathway_queries else top_n
+    pathway_df = pathway_df.nlargest(pathway_limit, 'gene_count').sort_values('gene_count', ascending=False).reset_index(drop=True)
     
     # When pvalue_data exists, sort by p-value ascending so the smallest
     # p-value is first in the data and appears at the top after y-axis inversion.
@@ -5669,6 +6115,9 @@ def plot_pathway(gene_pathways_map, output_path=None, top_n=20, min_genes=2, pat
     fig._pathway_kegg_functional_categories = kegg_categories
     fig._pathway_go_categories = go_categories
     fig._pathway_count_order = 'largest_top'
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = str(pathway_match or 'contains').strip().lower()
+    fig._matched_pathways = pathway_df['pathway_id'].astype(str).tolist()
 
     # KEGG pathways use a compact function-class legend; pathway names are shown on the y-axis.
     if is_kegg and not _pvalue_color_applied:
@@ -5969,7 +6418,8 @@ def plot_ridge(pvalue_results, output_path=None, top_n=10, pvalue_threshold=0.05
 
 
 def plot_ridge_cluster_style(gsea_results, output_path=None, top_n=20, up_color='#F4B8C1', down_color='#A8D0E6', custom_title=None, show_grid=True, show_pvalue_color=False, pv_min_color='#FF6B6B', pv_max_color='#6B9FFF', fdr_threshold=0.05,
-                             ridge_height=4.0, ridge_line_width=1.0, fill_alpha=0.6, pathway_label_fontsize=7, title_fontsize=13, label_fontsize=12, tick_fontsize=10, legend_fontsize=9, fdr_colorbar_fontsize=9):
+                             ridge_height=4.0, ridge_line_width=1.0, fill_alpha=0.6, pathway_label_fontsize=7, title_fontsize=13, label_fontsize=12, tick_fontsize=10, legend_fontsize=9, fdr_colorbar_fontsize=9,
+                             pathway_filter=None, pathway_match='contains'):
     """
     Plot Ridgeline Plot - for GSEA results
     
@@ -5979,6 +6429,8 @@ def plot_ridge_cluster_style(gsea_results, output_path=None, top_n=20, up_color=
     top_n: int - Number of top pathways to display
     up_color: str - Up-regulated pathway color, default red
     down_color: str - Down-regulated pathway color, default blue
+    pathway_filter: str/list - Optional pathway names, for example ``cell cycle``
+    pathway_match: str - ``contains`` (default) or ``exact``
     
     Returns:
     matplotlib.figure.Figure - Ridgeline plot object
@@ -5993,13 +6445,27 @@ def plot_ridge_cluster_style(gsea_results, output_path=None, top_n=20, up_color=
             print(f"Ridgeline plot missing required column: {col}")
             return None
     
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
+    gsea_results_copy = filter_pathway_rows(
+        gsea_results,
+        pathway_filter=pathway_queries,
+        term_col='Term',
+        match_mode=pathway_match,
+    )
+    if gsea_results_copy.empty:
+        return None
+    unmatched_pathway_queries = list(
+        gsea_results_copy.attrs.get('unmatched_pathway_queries', [])
+    )
+
     # Balance both NES directions when they exist; otherwise keep the available side.
-    gsea_results_copy = gsea_results.copy()
     gsea_results_copy['abs_NES'] = abs(gsea_results_copy['NES'])
 
     up_candidates = gsea_results_copy[gsea_results_copy['NES'] > 0]
     down_candidates = gsea_results_copy[gsea_results_copy['NES'] < 0]
-    if not up_candidates.empty and not down_candidates.empty:
+    if pathway_queries:
+        top_pathways = gsea_results_copy.sort_values('NES', ascending=True)
+    elif not up_candidates.empty and not down_candidates.empty:
         up_pathways = up_candidates.nlargest(top_n // 2, 'abs_NES', keep='first')
         down_pathways = down_candidates.nlargest(top_n - len(up_pathways), 'abs_NES', keep='first')
         top_pathways = pd.concat([down_pathways, up_pathways]).sort_values('NES', ascending=True)
@@ -6110,7 +6576,12 @@ def plot_ridge_cluster_style(gsea_results, output_path=None, top_n=20, up_color=
     # Set labels and title
     ax.set_xlabel('Normalized Enrichment Score (NES)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_ylabel('Pathways', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_title(custom_title if custom_title else f'Ridgeline Plot - Top {len(top_pathways)} Pathways', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
+    default_title = (
+        f'Pathway Ridge Plot: {", ".join(pathway_queries)}'
+        if pathway_queries else
+        f'Ridgeline Plot - Top {len(top_pathways)} Pathways'
+    )
+    ax.set_title(custom_title if custom_title else default_title, fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     
     # Add grid and set it below the data
     if show_grid:
@@ -6168,6 +6639,10 @@ def plot_ridge_cluster_style(gsea_results, output_path=None, top_n=20, up_color=
     
     # 使用subplots_adjust确保左侧有足够空间显示通路名称
     fig.subplots_adjust(left=0.40, right=0.92, top=0.95, bottom=0.05)
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = str(pathway_match or 'contains').strip().lower()
+    fig._matched_pathways = top_pathways['Term'].astype(str).tolist()
+    fig._unmatched_pathway_queries = unmatched_pathway_queries
     
     # Save or return
     if output_path:
@@ -6183,7 +6658,9 @@ def plot_multi_ridge_cluster_style(datasets, group_names=None, group_colors=None
                                     ridge_height=0.7, ridge_line_width=1.5, fill_alpha=0.6,
                                     pathway_label_fontsize=9, title_fontsize=14,
                                     label_fontsize=12, tick_fontsize=10, legend_fontsize=10,
-                                    fdr_colorbar_fontsize=9, overlap_color='#C0C0C0'):
+                                    fdr_colorbar_fontsize=9, overlap_color='#C0C0C0',
+                                    pathway_filter=None, pathway_match='contains',
+                                    include_nonsignificant_targets=True):
     """
     绘制多组 GSEA 结果的同轴叠加通路 Ridge Plot
 
@@ -6216,6 +6693,7 @@ def plot_multi_ridge_cluster_style(datasets, group_names=None, group_colors=None
         return None
 
     n_groups = len(datasets)
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
 
     # Default group names
     if group_names is None:
@@ -6240,18 +6718,28 @@ def plot_multi_ridge_cluster_style(datasets, group_names=None, group_colors=None
             filtered_datasets.append(None)
             continue
 
+        pathway_df = filter_pathway_rows(
+            df,
+            pathway_filter=pathway_queries,
+            term_col='Term',
+            match_mode=pathway_match,
+        )
+        if pathway_df.empty:
+            filtered_datasets.append(None)
+            continue
+
         # Get FDR column
         fdr_col = None
         for col_name in ['FDR q-val', 'FDR', 'fdr', 'FDR q-value']:
-            if col_name in df.columns:
+            if col_name in pathway_df.columns:
                 fdr_col = col_name
                 break
 
         # Filter significant pathways
-        sig = df.copy()
-        if fdr_col is not None:
+        sig = pathway_df.copy()
+        if fdr_col is not None and not (pathway_queries and include_nonsignificant_targets):
             sig = sig[(sig[fdr_col] < pvalue_threshold)]
-        if nes_threshold > 0:
+        if nes_threshold > 0 and not (pathway_queries and include_nonsignificant_targets):
             sig = sig[abs(sig['NES']) > nes_threshold]
 
         if sig.empty:
@@ -6274,7 +6762,7 @@ def plot_multi_ridge_cluster_style(datasets, group_names=None, group_colors=None
     # Select top_n pathways by average |NES|
     pathway_avg_nes = {p: sum(vals) / len(vals) for p, vals in all_pathways_nes.items()}
     sorted_pathways = sorted(pathway_avg_nes.keys(), key=lambda p: pathway_avg_nes[p], reverse=True)
-    selected_pathways = sorted_pathways[:top_n]
+    selected_pathways = sorted_pathways if pathway_queries else sorted_pathways[:top_n]
 
     # Reverse for plotting (highest avg|NES| at top)
     selected_pathways = list(reversed(selected_pathways))
@@ -6378,8 +6866,13 @@ def plot_multi_ridge_cluster_style(datasets, group_names=None, group_colors=None
 
     ax.set_xlabel('Normalized Enrichment Score (NES)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_ylabel('Pathway', fontsize=label_fontsize, fontfamily='Arial')
+    default_title = (
+        f'Multi-Group Pathway Ridge Plot: {", ".join(pathway_queries)}'
+        if pathway_queries else
+        f'Multi-Group Ridge Plot - Top {n_pathways} Pathways'
+    )
     ax.set_title(
-        custom_title if custom_title else f'Multi-Group Ridge Plot - Top {n_pathways} Pathways',
+        custom_title if custom_title else default_title,
         fontfamily='Arial', fontsize=title_fontsize, fontweight='bold'
     )
 
@@ -6406,6 +6899,10 @@ def plot_multi_ridge_cluster_style(datasets, group_names=None, group_colors=None
 
     # Adjust layout
     fig.subplots_adjust(left=0.35, right=0.88, top=0.95, bottom=0.06)
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = str(pathway_match or 'contains').strip().lower()
+    fig._matched_pathways = list(selected_pathways)
+    fig._target_pathways_include_nonsignificant = bool(pathway_queries and include_nonsignificant_targets)
 
     # Save or return
     if output_path:
@@ -6736,7 +7233,8 @@ def _add_up_down_count_labels(ax, y_pos, up_values, down_values,
 
 def plot_pathway_up_down(gene_pathways_map=None, pvalue_results=None, output_path=None, top_n=20, up_color='#F4B8C1', down_color='#A8D0E6', custom_title=None, show_grid=True, pvalue_data=None, pv_min_color='#FF6B6B', pv_max_color='#6B9FFF', fdr_threshold=0.05,
                          gsea_results=None,
-                         bar_height=0.8, center_line_width=1.0, bar_edge_width=0.5, pathway_label_fontsize=10, title_fontsize=14, label_fontsize=12, tick_fontsize=10, legend_fontsize=9, fdr_colorbar_fontsize=9):
+                         bar_height=0.8, center_line_width=1.0, bar_edge_width=0.5, pathway_label_fontsize=10, title_fontsize=14, label_fontsize=12, tick_fontsize=10, legend_fontsize=9, fdr_colorbar_fontsize=9,
+                         pathway_filter=None, pathway_match='contains'):
     """
     Plot Symmetric Up-Down Pathway Chart, up-regulated on the right side of the central axis, down-regulated on the left
     
@@ -6757,8 +7255,15 @@ def plot_pathway_up_down(gene_pathways_map=None, pvalue_results=None, output_pat
     default_title = 'Symmetric Up-Down Pathway Regulation'
     gsea_source = gsea_results
     count_only_source = False
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
 
     if gsea_source is not None:
+        gsea_source = filter_pathway_rows(
+            gsea_source,
+            pathway_filter=pathway_queries,
+            term_col='Term',
+            match_mode=pathway_match,
+        )
         if gsea_source.empty or 'Term' not in gsea_source.columns or 'NES' not in gsea_source.columns:
             return None
 
@@ -6798,6 +7303,11 @@ def plot_pathway_up_down(gene_pathways_map=None, pvalue_results=None, output_pat
         score_label = 'Normalized Enrichment Score (NES)'
         default_title = 'Up-Down Pathway Chart - GSEA NES'
     else:
+        gene_pathways_map = filter_gene_pathway_map(
+            gene_pathways_map,
+            pathway_filter=pathway_queries,
+            match_mode=pathway_match,
+        )
         if not gene_pathways_map:
             return None
 
@@ -6864,7 +7374,18 @@ def plot_pathway_up_down(gene_pathways_map=None, pvalue_results=None, output_pat
     count_source_mode = 'up_count' in pathway_df.columns and 'down_count' in pathway_df.columns
     total_count_mode = count_only_source and 'display_count' in pathway_df.columns
     count_ranked_mode = count_source_mode or total_count_mode
-    if count_source_mode:
+    if pathway_queries:
+        if count_source_mode:
+            pathway_df['abs_score'] = (
+                pd.to_numeric(pathway_df['up_count'], errors='coerce').fillna(0) +
+                pd.to_numeric(pathway_df['down_count'], errors='coerce').fillna(0)
+            )
+        else:
+            pathway_df['abs_score'] = abs(pathway_df['regulation_score'])
+        top_pathways_df = pathway_df.sort_values(
+            ['abs_score', 'regulation_score'], ascending=[False, False]
+        ).reset_index(drop=True)
+    elif count_source_mode:
         pathway_df['abs_score'] = (
             pd.to_numeric(pathway_df['up_count'], errors='coerce').fillna(0) +
             pd.to_numeric(pathway_df['down_count'], errors='coerce').fillna(0)
@@ -7105,6 +7626,9 @@ def plot_pathway_up_down(gene_pathways_map=None, pvalue_results=None, output_pat
     fig._up_down_pathway_count_labels = {'up': up_count_labels, 'down': down_count_labels}
     fig._up_down_pathway_count_texts = count_texts
     fig._up_down_pathway_count_order = 'largest_top' if count_ranked_mode else 'score_top'
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = pathway_match
+    fig._matched_pathways = top_pathways_df['pathway'].astype(str).tolist()
     
     # Use looser layout to ensure all information is fully displayed
     plt.tight_layout(rect=[0.05, 0.05, 0.95, 0.92])
@@ -7118,7 +7642,8 @@ def plot_pathway_up_down(gene_pathways_map=None, pvalue_results=None, output_pat
 
 
 def plot_chord_diagram(gene_pathways_map, gsea_results=None, output_path=None, top_n_genes=15, top_n_pathways=15, gene_expression_data=None, up_color='#F4B8C1', down_color='#A8D0E6', pathway_up_color='#EF4143', pathway_down_color='#73BAD6', custom_title=None, show_pvalue_colorbar=False, pv_min_color='#FF6B6B', pv_max_color='#6B9FFF', fdr_threshold=0.05,
-                       gene_point_size=None, chord_line_width=1.0, pathway_arc_width=0.08, gene_label_fontsize=8, pathway_label_fontsize=9, title_fontsize=14, legend_fontsize=9, legend_marker_size=1.0, fdr_colorbar_fontsize=9, ax=None):
+                       gene_point_size=None, chord_line_width=1.0, pathway_arc_width=0.08, gene_label_fontsize=8, pathway_label_fontsize=9, title_fontsize=14, legend_fontsize=9, legend_marker_size=1.0, fdr_colorbar_fontsize=9, ax=None,
+                       pathway_filter=None, pathway_match='contains'):
     """
     Plot Circular Chord Diagram (GOCircle) - Ring plot showing pathway enrichment analysis results
     
@@ -7135,6 +7660,12 @@ def plot_chord_diagram(gene_pathways_map, gsea_results=None, output_path=None, t
     Returns:
     matplotlib.figure.Figure - Circular chord diagram object
     """
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
+    gene_pathways_map = filter_gene_pathway_map(
+        gene_pathways_map,
+        pathway_filter=pathway_queries,
+        match_mode=pathway_match,
+    )
     if not gene_pathways_map:
         return None
     
@@ -7159,7 +7690,10 @@ def plot_chord_diagram(gene_pathways_map, gsea_results=None, output_path=None, t
     top_genes = [item[0] for item in sorted_genes[:actual_top_genes]]
     
     sorted_pathways = sorted(pathway_gene_count.items(), key=lambda x: len(x[1]), reverse=True)
-    top_pathways = [item[0] for item in sorted_pathways[:top_n_pathways]]
+    top_pathways = [
+        item[0]
+        for item in (sorted_pathways if pathway_queries else sorted_pathways[:top_n_pathways])
+    ]
     
     # When FDR coloring is enabled, build the pathway -> FDR mapping once and use it
     # for both sector colors and the colorbar.
@@ -7504,6 +8038,9 @@ def plot_chord_diagram(gene_pathways_map, gsea_results=None, output_path=None, t
     legend_anchor_x = 0.80
     fig._chord_diagram_layout_anchor = 'center'
     fig._chord_diagram_legend_anchor_x = legend_anchor_x
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = pathway_match
+    fig._matched_pathways = list(top_pathways)
     
     # Color legend (Up / Down regulated genes) - anchored to top of right panel
     legend_elements = [
@@ -9054,7 +9591,7 @@ def _chord_chart_gene_label_anchor_angle(anchor_values, theta1, theta2):
 def plot_chord_chart(pathway_genes, output_path=None, pathway_colors=None,
                      custom_title=None, show_grid=True, transparency=0.5, pvalue_data=None, pv_min_color='#FF6B6B', pv_max_color='#6B9FFF', fdr_threshold=0.05,
                      pathway_arc_width=0.07, gene_link_width=1.0, pathway_label_fontsize=10, gene_label_fontsize=None, title_fontsize=14, legend_fontsize=9, fdr_colorbar_fontsize=9,
-                     ax=None):
+                     ax=None, pathway_filter=None, pathway_match='contains'):
     """
     Draw a bipartite Chord Chart: pathways on upper half, genes on lower half.
     Chords connect each gene to its pathway(s).
@@ -9075,6 +9612,12 @@ def plot_chord_chart(pathway_genes, output_path=None, pathway_colors=None,
     default_colors = ['#E64B35', '#4DBBD5', '#00A087', '#3C5488', '#F39B7F',
                       '#8491B4', '#91D1C2', '#DC0000', '#7E6148', '#B09C85']
 
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
+    pathway_genes = filter_pathway_genes(
+        pathway_genes,
+        pathway_filter=pathway_queries,
+        match_mode=pathway_match,
+    )
     if not pathway_genes:
         return None
 
@@ -9436,6 +9979,9 @@ def plot_chord_chart(pathway_genes, output_path=None, pathway_colors=None,
     fig._chord_chart_export_extra_artists = tuple(chord_export_artists)
     fig._vis_keep_artist_sizes_on_scroll = True
     fig._vis_skip_auto_layout = True
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = pathway_match
+    fig._matched_pathways = list(pathways)
 
     if output_path:
         fig.savefig(output_path, dpi=1200, bbox_inches='tight', pad_inches=0.45,
@@ -9596,7 +10142,8 @@ def plot_multi_pathway(gene_pathway_maps, group_names=None, group_colors=None,
                        output_path=None, top_n=20, min_genes=2, custom_title=None,
                        show_grid=True, bar_height=0.8, bar_edge_width=0.5,
                        pathway_label_fontsize=10, title_fontsize=14, label_fontsize=12,
-                       tick_fontsize=10, legend_fontsize=9):
+                       tick_fontsize=10, legend_fontsize=9,
+                       pathway_filter=None, pathway_match='contains'):
     """Draw grouped horizontal pathway bars using each group's Top N union."""
     if not gene_pathway_maps:
         return None
@@ -9607,15 +10154,27 @@ def plot_multi_pathway(gene_pathway_maps, group_names=None, group_colors=None,
     if group_colors is None:
         group_colors = DEFAULT_MULTI_COLORS[:n_groups]
 
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
     per_group_counts = []
     selected_sequences = []
     for mapping in gene_pathway_maps:
-        counts = _pathway_gene_counts(mapping, min_genes=min_genes)
+        mapping = filter_gene_pathway_map(
+            mapping,
+            pathway_filter=pathway_queries,
+            match_mode=pathway_match,
+        )
+        counts = _pathway_gene_counts(
+            mapping,
+            min_genes=1 if pathway_queries else min_genes,
+        )
         per_group_counts.append(counts)
+        ranked_counts = sorted(
+            counts.items(), key=lambda item: item[1], reverse=True
+        )
+        if not pathway_queries:
+            ranked_counts = ranked_counts[:top_n]
         selected_sequences.append([
-            pathway for pathway, _ in sorted(
-                counts.items(), key=lambda item: item[1], reverse=True
-            )[:top_n]
+            pathway for pathway, _ in ranked_counts
         ])
 
     selected_pathways = _ordered_union(selected_sequences)
@@ -9663,6 +10222,9 @@ def plot_multi_pathway(gene_pathway_maps, group_names=None, group_colors=None,
     ax.set_axisbelow(True)
     ax.set_title(custom_title or 'Multi-Group Pathway Chart', fontsize=title_fontsize, fontweight='bold')
     ax.legend(loc='center left', bbox_to_anchor=(1.01, 0.5), fontsize=legend_fontsize, frameon=False)
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = pathway_match
+    fig._matched_pathways = list(selected_pathways)
     fig.tight_layout()
 
     if output_path:
@@ -9676,7 +10238,8 @@ def plot_multi_pathway_up_down(gene_pathway_maps=None, pvalue_results_list=None,
                                show_grid=True, bar_height=0.8, center_line_width=1.0,
                                bar_edge_width=0.5, pathway_label_fontsize=10,
                                title_fontsize=14, label_fontsize=12, tick_fontsize=10,
-                               legend_fontsize=9, gsea_results_list=None):
+                               legend_fontsize=9, gsea_results_list=None,
+                               pathway_filter=None, pathway_match='contains'):
     """Draw grouped diverging pathway bars using each group's Top N union."""
     if gsea_results_list is not None:
         if not gsea_results_list:
@@ -9697,6 +10260,7 @@ def plot_multi_pathway_up_down(gene_pathway_maps=None, pvalue_results_list=None,
     if pvalue_results_list is None:
         pvalue_results_list = [None] * n_groups
 
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
     per_group_scores = []
     selected_sequences = []
     x_label = 'Up / Down Regulation Score'
@@ -9704,6 +10268,13 @@ def plot_multi_pathway_up_down(gene_pathway_maps=None, pvalue_results_list=None,
         x_label = 'Normalized Enrichment Score (NES)'
         for gsea_df in gsea_results_list:
             scores = {}
+            if gsea_df is not None:
+                gsea_df = filter_pathway_rows(
+                    gsea_df,
+                    pathway_filter=pathway_queries,
+                    term_col='Term',
+                    match_mode=pathway_match,
+                )
             if gsea_df is not None and 'Term' in gsea_df.columns and 'NES' in gsea_df.columns:
                 for _, row in gsea_df.iterrows():
                     try:
@@ -9715,19 +10286,30 @@ def plot_multi_pathway_up_down(gene_pathway_maps=None, pvalue_results_list=None,
                         if pathway:
                             scores[pathway] = nes
             per_group_scores.append(scores)
+            ranked_scores = sorted(
+                scores.items(), key=lambda item: abs(item[1]), reverse=True
+            )
+            if not pathway_queries:
+                ranked_scores = ranked_scores[:top_n]
             selected_sequences.append([
-                pathway for pathway, _ in sorted(
-                    scores.items(), key=lambda item: abs(item[1]), reverse=True
-                )[:top_n]
+                pathway for pathway, _ in ranked_scores
             ])
     else:
         for mapping, pvalue_results in zip(gene_pathway_maps, pvalue_results_list):
+            mapping = filter_gene_pathway_map(
+                mapping,
+                pathway_filter=pathway_queries,
+                match_mode=pathway_match,
+            )
             scores = _pathway_regulation_scores(mapping, pvalue_results)
             per_group_scores.append(scores)
+            ranked_scores = sorted(
+                scores.items(), key=lambda item: abs(item[1]), reverse=True
+            )
+            if not pathway_queries:
+                ranked_scores = ranked_scores[:top_n]
             selected_sequences.append([
-                pathway for pathway, _ in sorted(
-                    scores.items(), key=lambda item: abs(item[1]), reverse=True
-                )[:top_n]
+                pathway for pathway, _ in ranked_scores
             ])
 
     selected_pathways = _ordered_union(selected_sequences)
@@ -9784,6 +10366,9 @@ def plot_multi_pathway_up_down(gene_pathway_maps=None, pvalue_results_list=None,
     ax.set_axisbelow(True)
     ax.set_title(custom_title or 'Multi-Group Up-Down Pathway Chart', fontsize=title_fontsize, fontweight='bold')
     ax.legend(loc='center left', bbox_to_anchor=(1.01, 0.5), fontsize=legend_fontsize, frameon=False)
+    fig._pathway_filter_queries = pathway_queries
+    fig._pathway_match_mode = pathway_match
+    fig._matched_pathways = list(selected_pathways)
     fig.tight_layout()
 
     if output_path:
@@ -9968,7 +10553,8 @@ def plot_multi_bar(datasets, group_names=None, group_colors=None, output_path=No
 
 
 def plot_multi_chord_diagrams(group_payloads, group_names=None, output_path=None,
-                              custom_title=None, **kwargs):
+                              custom_title=None, pathway_filter=None,
+                              pathway_match='contains', **kwargs):
     """Draw faceted circular chord diagrams, one facet per group."""
     if not group_payloads:
         return None
@@ -9995,11 +10581,25 @@ def plot_multi_chord_diagrams(group_payloads, group_names=None, output_path=None
             output_path=None,
             custom_title=group_names[idx],
             ax=ax,
+            pathway_filter=pathway_filter,
+            pathway_match=pathway_match,
             **kwargs,
         )
     for idx in range(n_groups, rows * cols):
         axes[idx // cols][idx % cols].set_visible(False)
     fig.suptitle(custom_title or 'Multi-Group Chord Diagram', fontsize=kwargs.get('title_fontsize', 14), fontweight='bold')
+    fig._pathway_filter_queries = _parse_pathway_filter_queries(pathway_filter)
+    fig._pathway_match_mode = pathway_match
+    fig._matched_pathways = _ordered_union([[
+        pathway
+        for payload in group_payloads
+        for pathways in filter_gene_pathway_map(
+            payload.get('gene_pathways_map', {}),
+            pathway_filter=pathway_filter,
+            match_mode=pathway_match,
+        ).values()
+        for pathway in pathways
+    ]])
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     if output_path:
         fig.savefig(output_path, dpi=1200, bbox_inches='tight', pad_inches=0.3)
@@ -10007,7 +10607,8 @@ def plot_multi_chord_diagrams(group_payloads, group_names=None, output_path=None
 
 
 def plot_multi_chord_charts(group_payloads, group_names=None, output_path=None,
-                            custom_title=None, **kwargs):
+                            custom_title=None, pathway_filter=None,
+                            pathway_match='contains', **kwargs):
     """Draw faceted bipartite chord charts, one facet per group."""
     if not group_payloads:
         return None
@@ -10027,11 +10628,23 @@ def plot_multi_chord_charts(group_payloads, group_names=None, output_path=None,
             custom_title=group_names[idx],
             pvalue_data=payload.get('pvalue_data'),
             ax=ax,
+            pathway_filter=pathway_filter,
+            pathway_match=pathway_match,
             **kwargs,
         )
     for idx in range(n_groups, rows * cols):
         axes[idx // cols][idx % cols].set_visible(False)
     fig.suptitle(custom_title or 'Multi-Group Chord Chart', fontsize=kwargs.get('title_fontsize', 14), fontweight='bold')
+    fig._pathway_filter_queries = _parse_pathway_filter_queries(pathway_filter)
+    fig._pathway_match_mode = pathway_match
+    fig._matched_pathways = _ordered_union([
+        list(filter_pathway_genes(
+            payload.get('pathway_genes', {}),
+            pathway_filter=pathway_filter,
+            match_mode=pathway_match,
+        ))
+        for payload in group_payloads
+    ])
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     if output_path:
         fig.savefig(output_path, dpi=1200, bbox_inches='tight', pad_inches=0.3)
@@ -11552,10 +12165,10 @@ def _omics_corr_prepare_pairs(data, x_col=None, y_col=None, pair_col=None,
     df = pd.DataFrame(data).copy()
     if df.empty:
         raise ValueError('Omics Correlation Plot requires a non-empty table.')
-    x_col = _omics_corr_find_col(df, x_col, ('log2fc_x', 'x_log2fc', 'logfc_x', 'x'))
-    y_col = _omics_corr_find_col(df, y_col, ('log2fc_y', 'y_log2fc', 'logfc_y', 'y'))
+    x_col = _omics_corr_find_col(df, x_col, ('log2fc_x', 'evidence_score_x', 'pathway_score_x', 'x_log2fc', 'logfc_x', 'x'))
+    y_col = _omics_corr_find_col(df, y_col, ('log2fc_y', 'evidence_score_y', 'pathway_score_y', 'y_log2fc', 'logfc_y', 'y'))
     pair_col = _omics_corr_find_col(df, pair_col, ('omics_pair', 'pair', 'comparison', 'pair_label'))
-    label_col = _omics_corr_find_col(df, label_col, ('feature_name', 'feature_label', 'gene_name', 'feature_key', 'gene'))
+    label_col = _omics_corr_find_col(df, label_col, ('mechanism_name', 'pathway', 'feature_name', 'feature_label', 'gene_name', 'mechanism_id', 'feature_key', 'gene'))
     if x_col and y_col:
         result = df.copy()
         result['_corr_x'] = pd.to_numeric(result[x_col], errors='coerce')
@@ -11570,15 +12183,27 @@ def _omics_corr_prepare_pairs(data, x_col=None, y_col=None, pair_col=None,
             else:
                 result['_corr_pair'] = 'Omics pair'
         result['_corr_label'] = result[label_col].astype(str) if label_col else result.index.astype(str)
+        pathway_mode = bool(
+            'evidence_score' in str(x_col).lower()
+            or 'pathway_score' in str(x_col).lower()
+            or 'mechanism_id' in result.columns
+        )
+        result['_corr_value_label'] = 'Pathway evidence percentile' if pathway_mode else 'log2FC'
+        result['_corr_item_type'] = 'pathway' if pathway_mode else 'feature'
         return result[result['_corr_x'].notna() & result['_corr_y'].notna()].copy()
 
     omics_col = _omics_corr_find_col(df, omics_col, ('omics_type', 'omics', 'layer', 'assay'))
-    feature_col = _omics_corr_find_col(df, feature_col, ('feature_key', 'feature_name', 'gene_name', 'gene', 'protein', 'metabolite'))
-    value_col = _omics_corr_find_col(df, value_col, ('log2fc', 'log2_fold_change', 'logfc', 'fold_change_log2'))
+    feature_col = _omics_corr_find_col(df, feature_col, ('mechanism_id', 'mechanism_name', 'pathway', 'feature_key', 'feature_name', 'gene_name', 'gene', 'protein', 'metabolite'))
+    value_col = _omics_corr_find_col(df, value_col, ('evidence_score', 'pathway_score', 'log2fc', 'log2_fold_change', 'logfc', 'fold_change_log2'))
     if not (omics_col and feature_col and value_col):
-        raise ValueError('Omics Correlation Plot needs either log2fc_x/log2fc_y columns or feature_key + omics_type + log2fc columns.')
+        raise ValueError('Omics Correlation Plot needs paired log2FC/evidence-score columns or standardized long rows.')
 
     label_col = label_col or feature_col
+    pathway_mode = bool(
+        'evidence_score' in str(value_col).lower()
+        or 'pathway_score' in str(value_col).lower()
+        or str(feature_col).lower() in ('mechanism_id', 'mechanism_name', 'pathway')
+    )
     rows = []
     tmp_cols = [feature_col, omics_col, value_col]
     if label_col in df.columns and label_col not in tmp_cols:
@@ -11613,6 +12238,8 @@ def _omics_corr_prepare_pairs(data, x_col=None, y_col=None, pair_col=None,
                     '_corr_y': value_y,
                     '_corr_pair': f'{omics_x} vs {omics_y}',
                     '_corr_label': label,
+                    '_corr_value_label': 'Pathway evidence percentile' if pathway_mode else 'log2FC',
+                    '_corr_item_type': 'pathway' if pathway_mode else 'feature',
                     'direction_pair': 'same_up' if value_x > 0 and value_y > 0 else ('same_down' if value_x < 0 and value_y < 0 else ('contains_zero' if value_x == 0 or value_y == 0 else 'opposite')),
                 })
     result = pd.DataFrame(rows)
@@ -11673,8 +12300,8 @@ def _multiomics_heatmap_truncate(value, max_len=36):
 
 def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
                                          top_n=30, omics_layers=None,
-                                         value_suffix='_log2fc', significant_suffix='_significant'):
-    """Prepare a feature x omics log2FC matrix from multiomics_evidence_matrix.csv."""
+                                         value_suffix=None, significant_suffix='_significant'):
+    """Prepare a feature/pathway x omics evidence matrix."""
     df = pd.DataFrame(data).copy()
     if df.empty:
         raise ValueError('Multi-Omics Evidence Heatmap requires a non-empty evidence matrix.')
@@ -11682,16 +12309,29 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
     feature_col = _multiomics_heatmap_find_col(
         df,
         feature_col,
-        ('representative_feature', 'feature_name', 'gene_name', 'gene', 'feature_key', 'protein', 'metabolite'),
+        ('representative_feature', 'mechanism_name', 'pathway', 'feature_name', 'gene_name', 'gene', 'mechanism_id', 'feature_key', 'protein', 'metabolite'),
     )
     label_col = _multiomics_heatmap_find_col(
         df,
         label_col,
-        ('representative_feature', 'feature_name', 'gene_name', 'gene', 'feature_key', 'protein', 'metabolite'),
+        ('representative_feature', 'mechanism_name', 'pathway', 'feature_name', 'gene_name', 'gene', 'mechanism_id', 'feature_key', 'protein', 'metabolite'),
     ) or feature_col
     if not feature_col:
         raise ValueError('Multi-Omics Evidence Heatmap could not detect a feature column.')
 
+    lower_columns = [str(col).lower() for col in df.columns]
+    pathway_table = any(col in lower_columns for col in ('mechanism_id', 'mechanism_name'))
+    if not value_suffix:
+        if pathway_table and any(col.endswith('_mean_log2fc') for col in lower_columns):
+            value_suffix = '_mean_log2fc'
+        elif pathway_table and any(col.endswith('_evidence_score') for col in lower_columns):
+            value_suffix = '_evidence_score'
+        elif any(col.endswith('_log2fc') for col in lower_columns):
+            value_suffix = '_log2fc'
+        elif any(col.endswith('_evidence_score') for col in lower_columns):
+            value_suffix = '_evidence_score'
+        else:
+            value_suffix = '_log2fc'
     value_suffix_lower = str(value_suffix).lower()
     aggregate_log2fc_columns = {
         'abs_log2fc',
@@ -11738,15 +12378,27 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
         value_cols = filtered
     value_cols = sorted(value_cols, key=lambda item: _omics_corr_layer_sort_key(item[0]))
     if not value_cols:
-        raise ValueError('Multi-Omics Evidence Heatmap needs per-omics columns ending with _log2fc, such as transcriptome_log2fc and proteome_log2fc.')
+        raise ValueError(
+            'Multi-Omics Evidence Heatmap needs per-omics columns ending with '
+            '_log2fc, _mean_log2fc, or _evidence_score.'
+        )
 
     working = df.copy()
     score_cols = []
-    for col in ('candidate_omics_count', 'significant_omics_count', 'observed_omics_count', 'combined_rank_score', 'mean_abs_log2fc', 'max_abs_log2fc'):
+    for col in (
+        'candidate_omics_count', 'significant_omics_count', 'observed_omics_count',
+        'omics_support_count', 'combined_rank_score', 'mechanism_score',
+        'mean_abs_log2fc', 'max_abs_log2fc'
+    ):
         if col in working.columns:
             working[col] = pd.to_numeric(working[col], errors='coerce')
             score_cols.append(col)
-    sort_cols = [col for col in ('candidate_omics_count', 'significant_omics_count', 'combined_rank_score', 'mean_abs_log2fc', 'max_abs_log2fc') if col in score_cols]
+    sort_cols = [
+        col for col in (
+            'omics_support_count', 'candidate_omics_count', 'significant_omics_count',
+            'mechanism_score', 'combined_rank_score', 'mean_abs_log2fc', 'max_abs_log2fc'
+        ) if col in score_cols
+    ]
     if sort_cols:
         working = working.sort_values(sort_cols, ascending=[False] * len(sort_cols), na_position='last')
     if top_n:
@@ -11764,11 +12416,32 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
     labels = [label if label.strip() and label.strip().lower() not in ('nan', 'none') else str(working.loc[idx, feature_col]) for label, idx in zip(labels, working.index)]
     matrix.index = labels
     sig_flags.index = labels
+    pathway_mode = pathway_table
+    directional_mode = value_suffix_lower.endswith('log2fc')
+    percentile_mode = bool(
+        pathway_mode
+        and not directional_mode
+        and 'evidence_score_method' in working.columns
+        and working['evidence_score_method'].astype(str).str.contains('percentile', case=False).any()
+    )
+    matrix.attrs['value_suffix'] = value_suffix
+    matrix.attrs['value_label'] = (
+        'Mean log2FC' if pathway_mode and directional_mode else
+        'Pathway evidence percentile' if percentile_mode else
+        'Pathway evidence score' if pathway_mode else
+        'log2FC'
+    )
+    matrix.attrs['row_label'] = 'Pathway mechanism' if pathway_mode else 'Candidate feature'
+    matrix.attrs['pathway_mode'] = pathway_mode
+    matrix.attrs['directional_mode'] = directional_mode
 
     metadata_cols = [col for col in (
         'feature_key', 'representative_feature', 'priority_class', 'candidate_omics',
         'candidate_omics_count', 'significant_omics_count', 'direction_consistency',
-        'combined_rank_score'
+        'combined_rank_score', 'mechanism_id', 'mechanism_name',
+        'mechanism_rank', 'mechanism_score', 'mechanism_priority',
+        'omics_support', 'omics_support_count', 'is_three_omics_common',
+        'evidence_score_method'
     ) if col in working.columns]
     metadata = working[metadata_cols].copy() if metadata_cols else pd.DataFrame(index=working.index)
     metadata.index = labels
@@ -11777,7 +12450,8 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
 
 def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, label_col=None,
                                      top_n=30, omics_layers=None, custom_title=None,
-                                     show_values=False, cluster_rows=False, cmap='RdBu_r',
+                                     show_values=False, cluster_rows=False, cmap=None,
+                                     value_suffix=None,
                                      max_label_length=36, title_fontsize=14,
                                      label_fontsize=10, tick_fontsize=9,
                                      annotation_fontsize=7, ax=None):
@@ -11788,9 +12462,16 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
         label_col=label_col,
         top_n=top_n,
         omics_layers=omics_layers,
+        value_suffix=value_suffix,
     )
     if matrix.empty:
         raise ValueError('No valid log2FC values were found for the evidence heatmap.')
+    pathway_mode = bool(matrix.attrs.get('pathway_mode'))
+    directional_mode = bool(matrix.attrs.get('directional_mode'))
+    value_label = matrix.attrs.get('value_label', 'log2FC')
+    row_label = matrix.attrs.get('row_label', 'Candidate feature')
+    if cmap is None:
+        cmap = 'RdBu_r'
 
     if cluster_rows and matrix.shape[0] > 2:
         try:
@@ -11817,12 +12498,24 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
     axis.set_facecolor('#F4F7FA')
 
     finite_values = matrix.values[np.isfinite(matrix.values)]
-    if finite_values.size:
-        vmax = float(np.nanpercentile(np.abs(finite_values), 95))
-        vmax = max(vmax, float(np.nanmax(np.abs(finite_values))), 1.0)
+    if pathway_mode and not directional_mode:
+        if 'percentile' in str(value_label).lower():
+            vmin = 0.0
+            vmax = 100.0
+            center = 50.0
+        else:
+            vmax = max(float(np.nanmax(finite_values)) if finite_values.size else 1.0, 1.0)
+            vmin = 0.0
+            center = vmax / 2.0
     else:
-        vmax = 1.0
-    vmax = min(vmax, 8.0)
+        if finite_values.size:
+            vmax = float(np.nanpercentile(np.abs(finite_values), 95))
+            vmax = max(vmax, float(np.nanmax(np.abs(finite_values))), 1.0)
+        else:
+            vmax = 1.0
+        vmax = min(vmax, 8.0)
+        vmin = -vmax
+        center = 0
 
     annotations = None
     if show_values:
@@ -11838,14 +12531,20 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
                     text += '*'
                 annotations.loc[row, col] = text
 
-    ytick_labels = [_multiomics_heatmap_truncate(label, max_label_length) for label in matrix.index]
+    if pathway_mode:
+        ytick_labels = [
+            _wrap_pathway_display_label(label, pathway_type='auto', max_chars=max_label_length)
+            for label in matrix.index
+        ]
+    else:
+        ytick_labels = [_multiomics_heatmap_truncate(label, max_label_length) for label in matrix.index]
     xtick_labels = [str(col).replace('_', ' ').title() for col in matrix.columns]
     heatmap = sns.heatmap(
         matrix.astype(float),
         ax=axis,
         cmap=cmap,
-        center=0,
-        vmin=-vmax,
+        center=center,
+        vmin=vmin,
         vmax=vmax,
         mask=matrix.isna(),
         linewidths=0.9,
@@ -11853,11 +12552,16 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
         annot=annotations if show_values else False,
         fmt='',
         annot_kws={'fontsize': annotation_fontsize, 'fontfamily': 'Arial', 'fontweight': 'bold'},
-        cbar_kws={'label': 'log2FC', 'shrink': 0.72, 'pad': 0.025},
+        cbar_kws={'label': value_label, 'shrink': 0.72, 'pad': 0.025},
     )
-    axis.set_title(custom_title or 'Multi-Omics Evidence Heatmap', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', pad=16)
+    default_title = (
+        'Multi-Omics Pathway log2FC Heatmap' if pathway_mode and directional_mode else
+        'Multi-Omics Pathway Evidence Heatmap' if pathway_mode else
+        'Multi-Omics Evidence Heatmap'
+    )
+    axis.set_title(custom_title or default_title, fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', pad=16)
     axis.set_xlabel('Omics layer', fontsize=label_fontsize, fontfamily='Arial', labelpad=10)
-    axis.set_ylabel('Candidate feature', fontsize=label_fontsize, fontfamily='Arial', labelpad=10)
+    axis.set_ylabel(row_label, fontsize=label_fontsize, fontfamily='Arial', labelpad=10)
     axis.set_xticklabels(xtick_labels, rotation=28, ha='right', fontsize=tick_fontsize, fontfamily='Arial')
     axis.set_yticklabels(ytick_labels, rotation=0, fontsize=tick_fontsize, fontfamily='Arial')
     axis.tick_params(axis='both', length=0)
@@ -11866,8 +12570,16 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
     cbar = heatmap.collections[0].colorbar if heatmap.collections else None
     if cbar is not None:
         cbar.ax.tick_params(labelsize=max(7, tick_fontsize - 1))
-        cbar.set_label('log2FC', fontsize=label_fontsize, fontfamily='Arial')
-    if show_values:
+        cbar.set_label(value_label, fontsize=label_fontsize, fontfamily='Arial')
+    if pathway_mode and directional_mode and show_values:
+        note = 'Cell color/number = mean log2FC of unique mapped candidates; red = positive, blue = negative; * = significant feature support; blank = no mapped log2FC.'
+    elif pathway_mode and directional_mode:
+        note = 'Cell color = mean log2FC of unique mapped candidates; red = positive, blue = negative, white = zero; blank = no mapped log2FC.'
+    elif pathway_mode and show_values:
+        note = 'Cell color/number = within-omics pathway evidence percentile; * = significant feature support in that layer; blank = no mapped pathway evidence.'
+    elif pathway_mode:
+        note = 'Cell color = within-omics pathway evidence percentile; blank = no mapped pathway evidence. Percentiles are not log2FC or enrichment FDR.'
+    elif show_values:
         note = 'Cell color = log2FC; numbers show log2FC; * = significant/candidate in that omics layer; blank cell = not measured, not mapped, or missing log2FC.'
     else:
         note = 'Cell color = log2FC; blank cell = not measured, not mapped, or missing log2FC.'
@@ -11915,7 +12627,7 @@ def _prepare_multiomics_priority_data(data, feature_col=None, score_col=None,
     feature_col = _multiomics_heatmap_find_col(
         df,
         feature_col,
-        ('representative_feature', 'feature_name', 'gene_name', 'gene', 'feature_key', 'protein', 'metabolite'),
+        ('representative_feature', 'mechanism_name', 'pathway', 'feature_name', 'gene_name', 'gene', 'mechanism_id', 'feature_key', 'protein', 'metabolite'),
     )
     if not feature_col:
         raise ValueError('Multi-Omics Priority Plot could not detect a feature column.')
@@ -11923,12 +12635,12 @@ def _prepare_multiomics_priority_data(data, feature_col=None, score_col=None,
     score_col = _multiomics_heatmap_find_col(
         df,
         score_col,
-        ('combined_rank_score', 'rank_score', 'priority_score', 'score', 'mean_abs_log2fc', 'max_abs_log2fc'),
+        ('candidate_priority_score', 'combined_rank_score', 'mechanism_score', 'rank_score', 'priority_score', 'score', 'mean_abs_log2fc', 'max_abs_log2fc'),
     )
     candidate_count_col = _multiomics_heatmap_find_col(
         df,
         candidate_count_col,
-        ('candidate_omics_count', 'observed_omics_count', 'omics_count', 'support_count'),
+        ('candidate_omics_count', 'omics_support_count', 'observed_omics_count', 'omics_count', 'support_count'),
     )
     significant_count_col = _multiomics_heatmap_find_col(
         df,
@@ -11938,7 +12650,7 @@ def _prepare_multiomics_priority_data(data, feature_col=None, score_col=None,
     priority_col = _multiomics_heatmap_find_col(
         df,
         priority_col,
-        ('priority_class', 'priority_tier', 'class', 'category'),
+        ('priority_class', 'mechanism_priority', 'priority_tier', 'class', 'category'),
     )
     direction_col = _multiomics_heatmap_find_col(
         df,
@@ -11988,8 +12700,16 @@ def _prepare_multiomics_priority_data(data, feature_col=None, score_col=None,
         raise ValueError('No valid candidate features were found for the priority plot.')
 
     preferred_sort = sort_by or score_col or 'combined_rank_score'
+    pathway_input = 'mechanism_id' in df.columns or 'mechanism_name' in df.columns
     sort_candidates = []
-    for col in (preferred_sort, 'candidate_omics_count', 'significant_omics_count', 'combined_rank_score', '_priority_score'):
+    sort_order = (
+        (candidate_count_col, significant_count_col, preferred_sort, 'combined_rank_score', '_priority_score')
+        if pathway_input else
+        (preferred_sort, 'candidate_omics_count', 'significant_omics_count', 'combined_rank_score', '_priority_score')
+    )
+    for col in sort_order:
+        if not col:
+            continue
         actual = _multiomics_heatmap_find_col(df, col, (col,))
         if actual and actual not in sort_candidates:
             sort_candidates.append(actual)
@@ -12031,9 +12751,24 @@ def plot_multiomics_priority_plot(data, output_path=None, feature_col=None, scor
         top_n=top_n,
         sort_by=sort_by,
     )
+    pathway_mode = bool(
+        'mechanism_id' in plot_df.columns
+        or str(column_info.get('feature_col') or '').lower() in ('mechanism_name', 'pathway')
+        or str(column_info.get('score_col') or '').lower() == 'mechanism_score'
+    )
+    raw_labels = plot_df['_priority_feature'].astype(str).tolist()
+    labels = (
+        [
+            _wrap_pathway_display_label(value, pathway_type='auto', max_chars=40)
+            for value in raw_labels
+        ]
+        if pathway_mode else
+        [_multiomics_heatmap_truncate(value, 34) for value in raw_labels]
+    )
     n_rows = len(plot_df)
-    fig_width = 10.8
-    fig_height = max(4.8, min(16.0, 2.4 + 0.34 * n_rows))
+    label_units = _pathway_label_layout_units(labels) if pathway_mode else float(n_rows)
+    fig_width = 12.0 if pathway_mode else 10.8
+    fig_height = max(4.8, min(20.0, 2.4 + 0.34 * label_units))
     if ax is None:
         fig, axis = plt.subplots(figsize=(fig_width, fig_height))
     else:
@@ -12068,6 +12803,9 @@ def plot_multiomics_priority_plot(data, output_path=None, feature_col=None, scor
             'multi_layer_candidate': '#4E79A7',
             'two_layer_candidate': '#4E79A7',
             'single_layer_followup': '#8D99AE',
+            'three_omics_common_pathway': '#008B7A',
+            'two_omics_common_pathway': '#4E79A7',
+            'single_omics_pathway': '#8D99AE',
             'Unclassified': '#6C757D',
             'Candidate': '#4E79A7',
         }
@@ -12099,11 +12837,12 @@ def plot_multiomics_priority_plot(data, output_path=None, feature_col=None, scor
             zorder=3,
         )
     if show_counts:
+        count_prefix = 'O' if pathway_mode else 'C'
         for y, value, c_count, s_count in zip(y_pos, score, candidate_counts, significant_counts):
             axis.text(
                 value + x_pad * 0.12,
                 y,
-                f'C{int(c_count)}/S{int(s_count)}',
+                f'{count_prefix}{int(c_count)}/S{int(s_count)}',
                 va='center',
                 ha='left',
                 fontsize=max(7, tick_fontsize - 1),
@@ -12126,14 +12865,22 @@ def plot_multiomics_priority_plot(data, output_path=None, feature_col=None, scor
                 zorder=4,
             )
 
-    labels = [_multiomics_heatmap_truncate(value, 34) for value in plot_df['_priority_feature'].astype(str).tolist()]
     axis.set_yticks(y_pos)
     axis.set_yticklabels(labels, fontsize=tick_fontsize, fontfamily='Arial')
     axis.invert_yaxis()
     axis.set_xlim(x_min - x_pad * 0.12, x_max + x_pad)
-    axis.set_xlabel('Candidate priority score', fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
-    axis.set_ylabel('Candidate feature', fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
-    axis.set_title(custom_title or 'Multi-Omics Candidate Priority Plot', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', pad=16)
+    score_name = str(column_info.get('score_col') or '').strip().lower()
+    pathway_candidate_axis = pathway_mode and score_name == 'candidate_priority_score'
+    if pathway_candidate_axis:
+        x_axis_label = 'Mean candidate priority score'
+    elif pathway_mode:
+        x_axis_label = 'Mechanism priority score'
+    else:
+        x_axis_label = 'Candidate priority score'
+    axis.set_xlabel(x_axis_label, fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
+    axis.set_ylabel('Pathway mechanism' if pathway_mode else 'Candidate feature', fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
+    default_title = 'Multi-Omics Pathway Priority Plot' if pathway_mode else 'Multi-Omics Candidate Priority Plot'
+    axis.set_title(custom_title or default_title, fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', pad=16)
     axis.grid(True, axis='x', color='#E8EDF3', linewidth=0.9, zorder=0)
     axis.grid(False, axis='y')
     axis.tick_params(axis='x', labelsize=tick_fontsize)
@@ -12170,7 +12917,11 @@ def plot_multiomics_priority_plot(data, output_path=None, feature_col=None, scor
         except Exception:
             pass
 
-    note = 'Bubble size = candidate omics count; ring width = significant omics count; C/S labels = candidate/significant omics support.'
+    if pathway_mode:
+        score_note = 'X-axis = mean priority score across unique mapped candidates; ' if pathway_candidate_axis else ''
+        note = score_note + 'bubble size = supporting omics count; ring width = omics layers with significant features; O/S labels = omics/significant-layer support.'
+    else:
+        note = 'Bubble size = candidate omics count; ring width = significant omics count; C/S labels = candidate/significant omics support.'
     fig.text(
         0.5,
         0.018,
@@ -12184,6 +12935,7 @@ def plot_multiomics_priority_plot(data, output_path=None, feature_col=None, scor
     )
     fig._multiomics_priority_plot_data = plot_df
     fig._multiomics_priority_column_info = column_info
+    fig._multiomics_priority_pathway_mode = pathway_mode
     fig._vis_skip_auto_layout = True
     fig.tight_layout(rect=[0.02, 0.24, 0.98, 0.97])
     if output_path:
@@ -12211,6 +12963,11 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
     )
     if pairs.empty:
         raise ValueError('No valid cross-omics correlation pairs were found.')
+    value_labels = pairs.get('_corr_value_label', pd.Series(['log2FC'])).dropna().astype(str).unique().tolist()
+    value_label = value_labels[0] if value_labels else 'log2FC'
+    item_types = pairs.get('_corr_item_type', pd.Series(['feature'])).dropna().astype(str).unique().tolist()
+    item_type = item_types[0] if item_types else 'feature'
+    pathway_mode = item_type == 'pathway' or value_label.lower() != 'log2fc'
     color_col = _omics_corr_find_col(pairs, color_col, ('direction_pair', 'both_candidate', 'both_significant'))
     pair_names = pairs['_corr_pair'].dropna().astype(str).unique().tolist()
     pair_names = pair_names[:max(1, int(max_pairs or 6))]
@@ -12244,6 +13001,8 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
         'same_down': '#4F81BD',
         'opposite': '#7A869A',
         'contains_zero': '#B8B8B8',
+        'mixed_direction': '#8E6BBE',
+        'unknown': '#8D99AE',
         True: '#00A087',
         False: '#C8CDD3',
     }
@@ -12253,6 +13012,8 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
         'same_down': 'Same down',
         'opposite': 'Opposite',
         'contains_zero': 'Contains zero',
+        'mixed_direction': 'Mixed direction',
+        'unknown': 'Unknown direction',
         True: 'Both candidates',
         False: 'Not both candidates',
     }
@@ -12268,6 +13029,8 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
         summary_rows.append({
             'omics_pair': pair_name,
             'n_features': int(len(sub)),
+            'item_type': item_type,
+            'value_type': value_label,
             'pearson_r': r,
             'pearson_pvalue': p,
         })
@@ -12312,15 +13075,23 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
             abs(float(sub['_corr_y'].max())),
             1.0,
         )
-        axis.axhline(0, color='#9AA5B1', linewidth=0.9, linestyle='--', zorder=1)
-        axis.axvline(0, color='#9AA5B1', linewidth=0.9, linestyle='--', zorder=1)
-        axis.plot([-limit, limit], [-limit, limit], color='#52616B', linewidth=1.0, linestyle=':', zorder=2)
+        nonnegative_mode = pathway_mode and bool((sub['_corr_x'] >= 0).all() and (sub['_corr_y'] >= 0).all())
+        if nonnegative_mode:
+            axis.plot([0, limit], [0, limit], color='#52616B', linewidth=1.0, linestyle=':', zorder=2)
+        else:
+            axis.axhline(0, color='#9AA5B1', linewidth=0.9, linestyle='--', zorder=1)
+            axis.axvline(0, color='#9AA5B1', linewidth=0.9, linestyle='--', zorder=1)
+            axis.plot([-limit, limit], [-limit, limit], color='#52616B', linewidth=1.0, linestyle=':', zorder=2)
         if show_regression and len(sub) >= 2 and sub['_corr_x'].std(ddof=0) > 0:
             coef = np.polyfit(sub['_corr_x'], sub['_corr_y'], 1)
-            xs = np.linspace(-limit, limit, 80)
+            xs = np.linspace(0 if nonnegative_mode else -limit, limit, 80)
             axis.plot(xs, coef[0] * xs + coef[1], color='#111111', linewidth=1.5, alpha=0.72, zorder=2)
-        axis.set_xlim(-limit * 1.18, limit * 1.18)
-        axis.set_ylim(-limit * 1.18, limit * 1.18)
+        if nonnegative_mode:
+            axis.set_xlim(-limit * 0.04, limit * 1.18)
+            axis.set_ylim(-limit * 0.04, limit * 1.18)
+        else:
+            axis.set_xlim(-limit * 1.18, limit * 1.18)
+            axis.set_ylim(-limit * 1.18, limit * 1.18)
         axis.set_aspect('equal', adjustable='box')
         title_text = _wrap_plot_text(
             str(pair_name).replace('_', ' '),
@@ -12342,8 +13113,8 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
                     y_layer = values[0].replace('_', ' ')
                 break
         axis.set_title(title_text, fontsize=label_fontsize + 1, fontweight='bold', fontfamily='Arial', pad=10)
-        x_label = f'log2FC - {_shorten_plot_text(x_layer, 20)}' if x_layer else 'log2FC - X omics'
-        y_label = f'log2FC - {_shorten_plot_text(y_layer, 20)}' if y_layer else 'log2FC - Y omics'
+        x_label = f'{value_label} - {_shorten_plot_text(x_layer, 20)}' if x_layer else f'{value_label} - X omics'
+        y_label = f'{value_label} - {_shorten_plot_text(y_layer, 20)}' if y_layer else f'{value_label} - Y omics'
         axis.set_xlabel(x_label, fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
         axis.set_ylabel(y_label, fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
         stats_text = f'n={len(sub)}'
@@ -12421,7 +13192,8 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
 
     for idx in range(n_pairs, len(flat_axes)):
         flat_axes[idx].axis('off')
-    fig.suptitle(custom_title or 'Omics Correlation Plot', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', y=0.985)
+    default_title = 'Pathway Omics Evidence Correlation Plot' if pathway_mode else 'Omics Correlation Plot'
+    fig.suptitle(custom_title or default_title, fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', y=0.985)
     if legend_items:
         legend = fig.legend(
             handles=list(legend_items.values()),
@@ -12430,7 +13202,7 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
             ncol=min(4, len(legend_items)),
             fontsize=legend_fontsize,
             frameon=True,
-            bbox_to_anchor=(0.5, 0.015),
+            bbox_to_anchor=(0.5, 0.060 if pathway_mode else 0.015),
         )
         if legend:
             legend.get_frame().set_edgecolor('#D9E2EC')
@@ -12442,8 +13214,18 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
     fig._omics_correlation_pairs = pairs
     fig._omics_correlation_summary = pd.DataFrame(summary_rows)
     fig._omics_correlation_label_connectors = omics_label_connectors_used
+    fig._omics_correlation_pathway_mode = pathway_mode
     fig._vis_skip_auto_layout = True
-    bottom_margin = 0.13 if legend_items else 0.04
+    if pathway_mode:
+        fig.text(
+            0.5, 0.012,
+            'Pearson r compares within-omics pathway evidence percentile ranks across pathways; this is not sample-level pathway activity correlation.',
+            ha='center', va='bottom', fontsize=max(7, tick_fontsize - 1),
+            fontfamily='Arial', color='#4A5568',
+        )
+        bottom_margin = 0.17 if legend_items else 0.08
+    else:
+        bottom_margin = 0.13 if legend_items else 0.04
     fig.tight_layout(rect=[0.025, bottom_margin, 0.985, 0.925], h_pad=2.45, w_pad=2.65)
     if output_path:
         _save_publication_figure(fig, output_path, preferred_dpi=1200, bbox_inches='tight', pad_inches=0.25)
@@ -13544,6 +14326,91 @@ def _scale_panel_point(relative_point, panel_rect):
     return panel_left + rel_x * panel_width, panel_bottom + rel_y * panel_height
 
 
+def _fit_composer_content_rect(target_fig, panel_rect, source_aspect):
+    """Fit a source figure into a panel using one uniform physical scale."""
+    try:
+        source_aspect = float(source_aspect)
+        fig_width, fig_height = (float(value) for value in target_fig.get_size_inches())
+        left, bottom, width, height = (float(value) for value in panel_rect)
+    except Exception:
+        return tuple(panel_rect)
+    if source_aspect <= 0 or fig_width <= 0 or fig_height <= 0 or width <= 0 or height <= 0:
+        return tuple(panel_rect)
+
+    panel_aspect = (width * fig_width) / (height * fig_height)
+    if panel_aspect > source_aspect:
+        fitted_width = height * fig_height * source_aspect / fig_width
+        return (left + (width - fitted_width) / 2.0, bottom, fitted_width, height)
+    fitted_height = width * fig_width / source_aspect / fig_height
+    return (left, bottom + (height - fitted_height) / 2.0, width, fitted_height)
+
+
+def _composer_source_aspect(source_fig):
+    try:
+        width, height = (float(value) for value in source_fig.get_size_inches())
+        if width > 0 and height > 0:
+            return width / height
+    except Exception:
+        pass
+    return 1.0
+
+
+def _reparent_composer_axis(source_ax, target_fig, source_fig=None):
+    """Move an Axes to *target_fig* without retaining source-canvas transforms.
+
+    Matplotlib does not officially support moving an existing Axes between
+    figures.  Assigning ``ax.figure`` is enough for ``Figure.add_axes`` to
+    accept the Axes, but its display bbox still points at the old figure's
+    ``transSubfigure``.  The normalized position then looks correct while the
+    artists are rendered in the old canvas' pixel coordinate system (usually
+    below or outside their composer panel).
+
+    Preserve the Axes' existing transform graph, because all of its artists
+    already reference it, and retarget the root display bbox to the composer
+    figure.  Artist figure references are updated as well for DPI-dependent
+    drawing code and interactive editing.
+    """
+    if source_fig is None:
+        source_fig = source_ax.get_figure()
+    if source_fig is None:
+        try:
+            source_fig = next(
+                artist.figure for artist in source_ax.findobj()
+                if artist is not source_ax and getattr(artist, 'figure', None) is not None
+            )
+        except Exception:
+            source_fig = None
+    target_transform = getattr(target_fig, 'transSubfigure', target_fig.transFigure)
+
+    bbox = getattr(source_ax, 'bbox', None)
+    if bbox is not None and hasattr(bbox, '_bbox') and hasattr(bbox, '_transform'):
+        try:
+            bbox._transform = target_transform
+            bbox.set_children(bbox._bbox, target_transform)
+            bbox.invalidate()
+        except Exception:
+            pass
+
+    try:
+        source_ax.set_axes_locator(None)
+    except Exception:
+        pass
+
+    source_ax.figure = target_fig
+    try:
+        artists = source_ax.findobj()
+    except Exception:
+        artists = source_ax.get_children()
+    for artist in artists:
+        if artist is source_ax:
+            continue
+        try:
+            if getattr(artist, 'figure', None) is source_fig:
+                artist.figure = target_fig
+        except Exception:
+            pass
+
+
 def _text_linespacing(text_obj):
     getter = getattr(text_obj, 'get_linespacing', None)
     if callable(getter):
@@ -13856,10 +14723,12 @@ def _copy_pdf_component_axis_to_panel(target_fig, source_ax, panel_rect, panel_i
             copied._vis_pdf_component = True
             if getattr(text, '_vis_pdf_text_component', False):
                 copied._vis_pdf_text_component = True
-            if getattr(text, '_vis_pdf_text_proxy', False):
-                copied._vis_pdf_text_proxy = True
-                copied._vis_pdf_original_bbox = getattr(text, '_vis_pdf_original_bbox', None)
-                proxy_id = getattr(text, '_vis_pdf_text_proxy_id', None)
+                if getattr(text, '_vis_pdf_text_proxy', False):
+                    copied._vis_pdf_text_proxy = True
+                    copied._vis_pdf_original_bbox = getattr(text, '_vis_pdf_original_bbox', None)
+                    if getattr(text, '_vis_pdf_stable_overlay_proxy', False):
+                        copied._vis_pdf_stable_overlay_proxy = True
+                    proxy_id = getattr(text, '_vis_pdf_text_proxy_id', None)
                 if proxy_id:
                     copied._vis_pdf_text_proxy_id = proxy_id
                     copied_text_by_proxy_id[proxy_id] = copied
@@ -13891,20 +14760,23 @@ def _add_figure_to_panel(target_fig, source_fig, panel_rect, panel_index):
     child_axes = []
     child_texts = []
     child_legends = []
+    source_aspect = _composer_source_aspect(source_fig)
+    content_rect = _fit_composer_content_rect(target_fig, panel_rect, source_aspect)
     child_axes.append((_add_composer_panel_background_axis(target_fig, panel_rect, panel_index), (0.0, 0.0, 1.0, 1.0)))
 
     for source_ax in list(source_fig.get_axes()):
         rel_rect = tuple(source_ax.get_position().bounds)
-        new_rect = _scale_panel_rect(rel_rect, panel_rect)
+        new_rect = _scale_panel_rect(rel_rect, content_rect)
         if getattr(source_fig, '_vis_pdf_component_source', None):
             new_ax = _copy_pdf_component_axis_to_panel(target_fig, source_ax, new_rect, panel_index)
             child_axes.append((new_ax, rel_rect))
             continue
+        original_fig = source_ax.get_figure()
         try:
             source_ax.remove()
         except Exception:
             pass
-        source_ax.figure = target_fig
+        _reparent_composer_axis(source_ax, target_fig, source_fig=original_fig)
         target_fig.add_axes(source_ax)
         source_ax.set_position(new_rect)
         try:
@@ -13945,20 +14817,25 @@ def _add_figure_to_panel(target_fig, source_fig, panel_rect, panel_index):
         if not source_text.get_text():
             continue
         try:
-            child_texts.append((_copy_figure_text_to_panel(target_fig, source_text, panel_rect, panel_index),
+            child_texts.append((_copy_figure_text_to_panel(target_fig, source_text, content_rect, panel_index),
                                 source_text.get_position()))
         except Exception:
             pass
 
     for source_legend in list(getattr(source_fig, 'legends', [])):
         try:
-            copied_legend, rel_bbox = _copy_figure_legend_to_panel(target_fig, source_fig, source_legend, panel_rect, panel_index)
+            copied_legend, rel_bbox = _copy_figure_legend_to_panel(target_fig, source_fig, source_legend, content_rect, panel_index)
             if copied_legend is not None and rel_bbox is not None:
                 child_legends.append((copied_legend, rel_bbox))
         except Exception:
             pass
 
-    return {'axes': child_axes, 'texts': child_texts, 'legends': child_legends}
+    return {
+        'axes': child_axes,
+        'texts': child_texts,
+        'legends': child_legends,
+        'source_aspect': source_aspect,
+    }
 
 
 def update_composer_panel_children(fig, panel_index, panel_rect):
@@ -13967,21 +14844,27 @@ def update_composer_panel_children(fig, panel_index, panel_rect):
     children = children_by_panel.get(panel_index)
     if not children:
         return
+    content_rect = _fit_composer_content_rect(
+        fig,
+        panel_rect,
+        children.get('source_aspect', 1.0),
+    )
     for ax, rel_rect in children.get('axes', []):
         try:
-            child_rect = _scale_panel_rect(rel_rect, panel_rect)
+            base_rect = panel_rect if getattr(ax, '_vis_composer_panel_background_axis', False) else content_rect
+            child_rect = _scale_panel_rect(rel_rect, base_rect)
             ax.set_position(child_rect)
             _update_pdf_component_artist_sizes(fig, ax, child_rect)
         except Exception:
             pass
     for text_obj, rel_pos in children.get('texts', []):
         try:
-            text_obj.set_position(_scale_panel_point(rel_pos, panel_rect))
+            text_obj.set_position(_scale_panel_point(rel_pos, content_rect))
         except Exception:
             pass
     for legend, rel_bbox in children.get('legends', []):
         try:
-            legend.set_bbox_to_anchor(_scale_panel_rect(rel_bbox, panel_rect), transform=fig.transFigure)
+            legend.set_bbox_to_anchor(_scale_panel_rect(rel_bbox, content_rect), transform=fig.transFigure)
         except Exception:
             pass
 
@@ -15091,6 +15974,7 @@ def create_pdf_component_figure(pdf_path, page_number=0, trim_to_content=False,
                 if prefer_stable_overlay:
                     text_obj.set_alpha(0.0)
                     text_obj._vis_pdf_text_proxy = True
+                    text_obj._vis_pdf_stable_overlay_proxy = True
                     text_obj._vis_pdf_original_bbox = span['bbox']
                 component_bounds = _pdf_expand_bounds(component_bounds, span['bbox'])
                 component_counts['text'] += 1
@@ -15223,6 +16107,12 @@ def compose_image_panels(images, grid=None, panel_labels=None, panel_titles=None
             ax.patch.set_alpha(1.0)
             _add_composer_panel_background(ax, 'white')
             ax.imshow(image, aspect='equal')
+            # Preserve the panel rectangle.  With the default ``adjustable='box'``
+            # Matplotlib silently shrinks portrait/landscape image axes during a
+            # draw; storing that active position makes repeated composer builds
+            # shrink the panel again.  Expanding the data limits keeps the image
+            # undistorted while the panel itself remains stable.
+            ax.set_adjustable('datalim')
         ax.set_anchor('C')
         ax.axis('off')
         ax._vis_composer_index = idx

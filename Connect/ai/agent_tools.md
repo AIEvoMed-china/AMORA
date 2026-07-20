@@ -192,7 +192,8 @@ Args:
   "file_path": "ATTACHED_FILE",
   "top_n": 20,
   "fdr_threshold": 0.25,
-  "run_downstream": true
+  "run_downstream": true,
+  "include_go": true
 }
 ```
 
@@ -204,9 +205,9 @@ Behavior:
 - If multiple transcriptome/proteome/metabolome result tables are attached and the user asks for multi-omics integration, use `integrate_multiomics_results` instead of merging them as raw expression matrices.
 - For pure numeric, transcriptome, proteome, and metabolome matrices, mirror Data Matrix Analysis output behavior: create cache-ready CSV/TXT files for Scientific Visualization rather than treating Data Matrix Analysis as a plotting page. Data Matrix Analysis starts with General Numerical Analysis or Omics Feature Analysis. General Numerical Analysis hides omics controls and uses no omics suffix. Omics Feature Analysis has independent ID Conversion and Omics Type controls; each imported file keeps the omics type selected at import time. Do not describe Data Matrix Analysis as mirroring the Gene Set Annotation species selector. Automatic ID conversion currently applies only to transcriptome-style Human ENSG IDs through GeneInfo/MyGene; protein/metabolite IDs require curated mapping. Saving writes a structured `<input>_raw_results` folder whose `Visualization_Plotting` subfolders match chart names only when those files are actually produced, such as `Volcano_Plot/volcano_plot_data.csv`, `Heatmap/heatmap_matrix.csv`, `PCA_Plot/pca_plot_data.csv`, `Venn_Plot/venn_plot_data.csv`, `UpSet_Plot/upset_plot_data.csv`, and `Omics_Correlation_Plot/omics_correlation_plot_data.csv`. Single-omics runs do not create empty Multi_Omics folders. When Data Matrix Analysis imports at least two files tagged as different omics layers and the files already look like differential/statistical result tables, saving also runs multi-omics integration and writes plot-ready files into the corresponding multi-omics chart folders. Raw matrices should produce an integration note rather than a false integrated conclusion. Explain which chart folder/file supports which downstream plot or review task.
 - For broad file tasks and analysis tasks, set `run_downstream: true` by default so the executor prioritizes every relevant built-in workflow the detected data can support: p-value/statistical output, cache-ready Data Matrix Analysis files, downstream significant-gene filtering, pathway enrichment, gene/disease/pathway annotation, supported Scientific Visualization images, result exports, and reproducibility records. Use `run_downstream: false` only for quick inspection, format checking, or when the user explicitly asks to avoid downstream work.
-- Before p-value analysis, inspect expression values and choose parameters from the data: raw non-negative integer count matrices should use DESeq2; normalized/log-scale matrices should use the appropriate two-group or multi-group statistical tests. Paired-looking two-group samples are only a hint; paired design should be confirmed by the user unless it was explicitly provided. Multi-group choices should use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn according to data and group structure. Save the selected method and reason in `pvalue_parameters.txt`.
+- Before p-value analysis, inspect expression values and choose parameters from the data: raw non-negative integer count matrices default to DESeq2; normalized/log-scale two-group matrices default to the simulated limma-style linear model with empirical Bayes moderation. Explicit t-test/non-parametric selections remain available. Multi-group choices use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn according to data and group structure. Save the selected method and reason in `pvalue_parameters.txt`.
 - If expression scale or sample grouping is ambiguous, stop after inspection/profile output and ask the user for the missing choice instead of running p-value analysis. The user can reply with inline hints such as `data_scale=raw_count`, `data_scale=log2`, `data_scale=normalized_unlogged`, and `conditions={"Control":["C1","C2"],"Treatment":["T1","T2"]}`. If the user then clearly insists on continuing, include `force_continue: true`, `assume_if_ambiguous: true`, and `allow_inferred_groups: true`; the executor will continue only with a recorded default assumption and will write that assumption to `dataset_profile.txt`, `pvalue_parameters.txt`, and the manual reproduction guide.
-- If the table looks like differential expression output with gene, log2fc, and p-value/FDR columns, generate a Volcano Plot and run pathway enrichment with the same GSEA implementation used by Gene Set Enrichment, then generate enrichment plots when possible.
+- If the table looks like differential expression output with gene, log2fc, and p-value/FDR columns, generate a Volcano Plot and run pathway enrichment with the same GSEA implementation used by Gene Set Enrichment, then generate enrichment plots when possible. When `include_go` is true, automatic downstream analysis also runs a separate GO GSEA in `GO_enrichment_builtin_local_gmt` so GO and KEGG standard filenames do not overwrite each other.
 - For differential expression output, also create a downstream significant-gene table before gene-level downstream work. Unless the user requests otherwise, filter by `pvalue <= 0.05` when a pvalue column exists, otherwise by the available adjusted/FDR column. Use this processed downstream file for Gene Set Annotation-style disease/pathway annotation and every supported downstream plot that can be built from those outputs, such as Network Chart, gene-disease Heatmap, Pathway Chart, Network Pathway Chart, Chord Chart, and Up-Down Pathway Chart.
 - Users can override downstream filtering with hints such as `downstream_filter=all`, `downstream_filter_col=padj`, `downstream_pvalue_threshold=0.01`, or `downstream_log2fc_threshold=1`.
 - If the table looks like a multi-group p-value result, extract contrast-level differential-expression tables, then generate supported Volcano and Ridge plots for those contrasts and expand a representative contrast into downstream enrichment/annotation when possible.
@@ -246,7 +247,7 @@ Args:
   },
   "test_group": "Treatment",
   "control_group": "Control",
-  "test_method": "ttest_ind",
+  "test_method": "limma",
   "is_log2": true
 }
 ```
@@ -260,6 +261,7 @@ Allowed `test_method` values:
 - wilcoxon
 - kruskal
 - deseq2
+- limma
 
 For more than two condition groups, use multi-group settings instead of two-group contrast:
 
@@ -267,8 +269,7 @@ For more than two condition groups, use multi-group settings instead of two-grou
 - `posthoc_method`: tukey, games_howell, dunn, or bonferroni
 - `do_posthoc`: true or false
 
-Use `deseq2` only when the input is raw integer count data. Use `ttest_ind` or a non-parametric method for normalized matrices.
-If `test_method`, `omnibus_method`, or `posthoc_method` is omitted, the local Agent chooses from the software-supported methods based on data type, sample pairing, group sizes, and variance structure, then records the reason in `pvalue_parameters.txt`. Paired-looking sample names are not enough by themselves; if the selected method would be paired, ask the user to confirm paired design or provide `test_method=ttest_ind`/`test_method=mannwhitneyu`/`paired=false` instead.
+Use `deseq2` for raw integer count data and `limma` for normalized/log2 expression matrices. No `auto` method is exposed: when `test_method` is omitted, the local Agent resolves the concrete default from the confirmed data scale and records either `deseq2` or `limma` in `pvalue_parameters.txt`. Explicit t-test, paired, or non-parametric methods remain available.
 If the matrix could be either raw counts or normalized/log-transformed expression, require `data_scale` or `is_log2` before first execution. If the user explicitly instructs the Agent to continue after the warning, pass `force_continue: true` and `assume_if_ambiguous: true` so the executor can proceed with a recorded default assumption.
 
 Outputs:
@@ -318,6 +319,10 @@ Outputs:
 - `multiomics_evidence_matrix.csv`: wide per-feature evidence matrix with per-omics log2FC, p/FDR, direction, candidate, and significance flags.
 - `multiomics_omics_summary.csv`: omics-layer QC summary with detected rows, candidates, significant features, missing values, and mapping counts.
 - `multiomics_correlation_pairs.csv`: pairwise cross-omics log2FC table for Omics Correlation Plot.
+- `multiomics_common_mechanism_table.csv`: feature-to-pathway audit table used to build pathway-level plots.
+- `multiomics_pathway_evidence_matrix.csv`: one-row-per-pathway matrix with raw per-omics evidence and 0-100 within-omics percentiles for Multi-Omics Evidence Heatmap.
+- `multiomics_pathway_priority.csv`: unique pathway ranking for Multi-Omics Priority Plot.
+- `multiomics_pathway_correlation_pairs.csv`: paired within-omics pathway evidence percentiles for Omics Correlation Plot; this is ranking concordance across pathways, not sample-level pathway activity correlation.
 - `multiomics_correlation_summary.csv`: per-omics-pair concordance summary with n, Pearson r, same-direction counts, and opposite-direction counts.
 - `multiomics_feature_sets_for_venn.csv`: wide candidate-set table for Venn Plot from cache.
 - `multiomics_feature_set_members.csv`: exact membership audit table for Venn/candidate sets.
@@ -347,7 +352,7 @@ Args:
 }
 ```
 
-Use `genes` for a short typed list, or `file_path` for a CSV/TSV/TXT/XLSX gene list. If `gene_col` is omitted, the first column is used.
+Use `genes` for a short typed list, or `file_path` for a CSV/TSV/TXT/XLSX gene list. If `gene_col` is omitted, the first column is used. For GO, Gene Ontology, GO annotation, GO enrichment, biological process, molecular function, or cellular component requests, keep `include_go: true`; the executor writes `gene_go_mapping.csv` plus `gene_go_mapping.gmt` from the bundled local GO GMT when available and falls back to the built-in GO query if needed.
 
 Outputs:
 
@@ -400,9 +405,11 @@ For `plot_type=upset`, common arguments are `mode`, `set_cols`, `item_col`, `gro
 
 For `plot_type=omics_correlation`, common arguments are `x_col`, `y_col`, `pair_col`, `label_col`, `color_col`, `omics_col`, `feature_col`, `value_col`, `top_n_labels`, `max_pairs`, `show_regression`, and `show_labels`. Prefer `last_multiomics_correlation_pairs`, Data Matrix Analysis `Visualization_Plotting/Multi_Omics/Omics_Correlation_Plot/omics_correlation_plot_data.csv`, or AI `multiomics_correlation_pairs.csv` when available.
 
-For `plot_type=multiomics_evidence_heatmap`, common arguments are `feature_col`, `label_col`, `top_n`, `show_values`, `cluster_rows`, `title_fontsize`, `label_fontsize`, and `tick_fontsize`. Prefer `last_multiomics_evidence_matrix` or AI `multiomics_evidence_matrix.csv` when available. This plot gives a candidate-by-omics overview: cell color is log2FC, `*` means significant/candidate evidence for that omics layer, and blank cells mean missing or unmapped evidence.
+For `plot_type=multiomics_evidence_heatmap`, common arguments are `feature_col`, `label_col`, `top_n`, `show_values`, `cluster_rows`, `value_suffix`, `title_fontsize`, `label_fontsize`, and `tick_fontsize`. Prefer `last_multiomics_evidence_matrix` or AI `multiomics_evidence_matrix.csv` when available. This plot gives a candidate-by-omics overview: cell color is log2FC, `*` means significant/candidate evidence for that omics layer, and blank cells mean missing or unmapped evidence.
 
 For `plot_type=multiomics_priority_plot`, common arguments are `feature_col`, `score_col`, `candidate_count_col`, `significant_count_col`, `priority_col`, `direction_col`, `top_n`, `sort_by`, `color_by`, `show_counts`, and `show_score_labels`. Prefer `last_multiomics_candidates` or AI `multiomics_integrated_candidates.csv`. This plot ranks candidates for follow-up: bubble size shows candidate omics count, ring width shows significant omics count, color shows priority class or direction consistency, and C/S labels show candidate/significant support counts.
+
+For `plot_type=bubble`, `pathway`, pathway-level `ridge`, `up_down_pathway`, `chord_diagram`, `network_pathway`, or `chord_chart`, pass `pathway_filter: ["cell cycle", "apoptosis"]` to draw one or multiple matching pathways before Top N selection. `pathway_match` can be `contains` (default, case-insensitive related-name matching) or `exact`. Targeted bubble plots retain requested rows above the FDR threshold by default; set `include_nonsignificant_targets=false` to enforce it.
 
 Supported `plot_type` values:
 
@@ -471,13 +478,20 @@ Args:
 {
   "file_path": "ATTACHED_FILE",
   "gmt_file": "optional full path to a GMT file",
+  "gene_set_source": "KEGG or GO",
+  "include_go": false,
   "method": "gsea",
   "gene_col": "optional gene column name",
   "log2fc_col": "optional log2fc column name",
   "fdr_threshold": 0.25,
   "threshold_metric": "fdr_le",
   "top_n": 20,
-  "title": "GSEA Enrichment Bubble Plot"
+  "target_pathways": ["cell cycle"],
+  "pathway_match": "contains",
+  "plot_types": ["bubble", "ridge"],
+  "include_nonsignificant_targets": true,
+  "title": "GSEA Enrichment Bubble Plot",
+  "output_subdir": "optional output subfolder"
 }
 ```
 
@@ -485,9 +499,12 @@ Input rules:
 
 - The differential expression table must contain gene names and a numeric `log2fc` column. If `gene_col` is omitted, the first column is used, matching the Gene Set Enrichment page behavior.
 - If `gmt_file` is provided, it is parsed as a GMT pathway set file.
-- If `gmt_file` is not provided, the Agent uses the bundled human KEGG gene sets and writes the exact GMT used into the output folder so the user can inspect or reuse it.
+- If `gmt_file` is not provided, the Agent uses the bundled human KEGG gene sets by default and writes the exact GMT used into the output folder so the user can inspect or reuse it. For GO/Gene Ontology requests, set `gene_set_source: "GO"` or `include_go: true`; the executor prefers the bundled local GO GMT, writes `gene_go_mapping.gmt`, then runs the same Gene Set Enrichment implementation on that GO GMT. If the local GO GMT is unavailable, it falls back to the built-in GO query.
+- Use `output_subdir` when running KEGG and GO enrichment in the same task; otherwise both analyses use the same standard GSEA filenames.
 - `method` can be `gsea` or `gsva`; `gsva` runs the page's `run_gsva_analysis` implementation with ssGSEA mode.
 - `threshold_metric` controls the filtered/significant subset. GSEA supports `fdr_le`, `pval_le`, `fwerp_le`, `abs_nes_ge`, `nes_ge`, `nes_le`, and `hits_ge`; GSVA supports `fdr_le`, `pval_le`, `abs_gsva_score_ge`, `gsva_score_ge`, `gsva_score_le`, and `hits_ge`.
+- When the user names a pathway such as `cell cycle`, pass it in `target_pathways` and select `bubble`, `ridge`, or both in `plot_types`. The default `contains` match is case-insensitive and also matches labels such as `KEGG_CELL_CYCLE` and `Mitotic cell cycle`; use `exact` only when requested.
+- Targeted plots retain explicitly requested pathway rows by default even when they exceed the FDR display threshold. The original FDR remains in the matched table and figure color scale; set `include_nonsignificant_targets=false` to require the threshold.
 
 Outputs:
 
@@ -500,6 +517,8 @@ Outputs:
 - gsea_plotting_data.xlsx
 - GSEA_all_results.txt
 - GSEA_filtered_results.txt
+- gsea_target_pathway_matches.csv or gsva_target_pathway_matches.csv when `target_pathways` is used
+- gsea_target_pathways_bubble.png and/or gsea_target_pathways_ridge.png for targeted GSEA figures
 - gsea_bubble.png, when plotting succeeds
 
 Only software-supported chart outputs, such as the Agent-created PCA/Omics Correlation/Multi-Omics Evidence Heatmap/Venn/UpSet/bubble/ridge/volcano plots, should be returned as image results. Native pathway running-score images written internally by the GSEA engine are not Scientific Visualization chart types and should not be listed or previewed as Agent figure outputs.
@@ -535,6 +554,7 @@ Only software-supported chart outputs, such as the Agent-created PCA/Omics Corre
 - Preferred inputs are Data Matrix Analysis `Visualization_Plotting/Multi_Omics/Omics_Correlation_Plot/omics_correlation_plot_data.csv` or AI `multiomics_correlation_pairs.csv`. Standardized long tables with `feature_key`, `omics_type`, and `log2fc` are also accepted.
 - Explain that the plot checks direction concordance and effect-size agreement; it is not a replacement for pathway enrichment, ID annotation, or causal interpretation.
 - When the Agent generates the plot, it should also return `omics_correlation_summary.csv`, which records n, Pearson r, and p-value for each omics pair.
+- For the pathway version, use `plot_type=pathway_omics_correlation` with `multiomics_pathway_correlation_pairs.csv` or state key `last_multiomics_pathway_correlation_pairs`. Explain that Pearson r compares aggregated pathway evidence scores across common pathways, not sample-level pathway activity.
 
 ### Multi-Omics Evidence Heatmap agent support
 
@@ -542,6 +562,7 @@ Only software-supported chart outputs, such as the Agent-created PCA/Omics Corre
 - Use this plot after AI multi-omics integration to show candidate feature evidence across transcriptome, proteome, metabolome, or mapped target layers.
 - Preferred input is AI `multiomics_evidence_matrix.csv`; when it exists in state, use `last_multiomics_evidence_matrix`.
 - Explain the plot as an evidence overview, not a statistical test: rows are candidates, columns are omics layers, cell color is log2FC, `*` marks significant/candidate layer evidence, and blank cells flag absent mapping or missing log2FC.
+- For the pathway version, use `plot_type=pathway_evidence_heatmap` with `multiomics_pathway_evidence_matrix.csv` or state key `last_multiomics_pathway_evidence_matrix`. By default, rows are pathways and color is the mean log2FC of unique mapped candidates within each omics layer: red is positive, blue is negative, and white is zero. Pass `value_suffix=_evidence_score` only when an explicit non-directional evidence-percentile heatmap is requested.
 
 ### Multi-Omics Priority Plot agent support
 
@@ -549,6 +570,7 @@ Only software-supported chart outputs, such as the Agent-created PCA/Omics Corre
 - Use this plot after AI multi-omics integration to prioritize candidate features before detailed network, pathway, box, violin, or single-gene follow-up.
 - Preferred input is AI `multiomics_integrated_candidates.csv`; when it exists in state, use `last_multiomics_candidates`.
 - Explain the plot as a candidate-selection overview: x-axis is candidate priority score, bubble size is candidate omics count, ring width is significant omics count, color is priority class or direction consistency, and C/S labels show candidate/significant support counts.
+- For the pathway version, use `plot_type=pathway_priority_plot` with `multiomics_pathway_priority.csv` or state key `last_multiomics_pathway_priority`. The x-axis uses `candidate_priority_score`, defined as the mean feature-level `combined_rank_score` across unique mapped candidates in that pathway; max, median, top-candidate name, feature count, and the separate mechanism score remain in the table for audit. It keeps the same lollipop/bubble style and uses O/S labels for omics/significant-layer support.
 
 ### Network-category chart support
 

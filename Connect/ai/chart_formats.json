@@ -36,31 +36,31 @@
     "typical_source": "Data Matrix Analysis Visualization_Plotting/Expression_QC/PCA_Plot/pca_plot_data.csv"
   },
   "Omics Correlation Plot": {
-    "purpose": "Compare paired log2FC values for the same feature across omics layers to check direction concordance and effect-size agreement.",
-    "accepted_inputs": ["Pairwise cross-omics log2FC table", "Standardized multi-omics long table"],
-    "required_columns": "Pair table: log2fc_x, log2fc_y, omics_pair. Long table: feature_key, omics_type, log2fc.",
+    "purpose": "Compare paired log2FC values for the same feature, or aggregated evidence scores for the same pathway, across omics layers.",
+    "accepted_inputs": ["Pairwise cross-omics log2FC table", "Standardized multi-omics long table", "Pathway evidence-score pair table"],
+    "required_columns": "Feature pair table: log2fc_x, log2fc_y, omics_pair. Long table: feature_key, omics_type, log2fc. Pathway pair table: evidence_score_x, evidence_score_y, omics_pair, mechanism_name.",
     "optional_columns": ["feature_name", "direction_pair", "both_candidate", "both_significant", "omics_x", "omics_y", "pvalue_x", "pvalue_y", "padj_x", "padj_y"],
     "common_settings": ["x_col", "y_col", "pair_col", "label_col", "color_col", "omics_col", "feature_col", "value_col", "top_n_labels", "max_pairs", "show_regression", "show_labels", "point_size"],
-    "typical_source": "Data Matrix Analysis Visualization_Plotting/Multi_Omics/Omics_Correlation_Plot/omics_correlation_plot_data.csv or AI multiomics_correlation_pairs.csv",
-    "notes": "Use after multi-omics integration for transcriptome-proteome, proteome-metabolome-target, or other paired omics-layer effect comparisons. It is a concordance/QC interpretation plot, not a pathway enrichment or causal test. Agent output also saves omics_correlation_summary.csv with n, Pearson r, and p-value per omics pair."
+    "typical_source": "Data Matrix Analysis Visualization_Plotting/Multi_Omics/Omics_Correlation_Plot/omics_correlation_plot_data.csv, AI multiomics_correlation_pairs.csv, or AI multiomics_pathway_correlation_pairs.csv",
+    "notes": "Feature mode compares paired log2FC values. Pathway mode applies Pearson correlation to 0-100 within-omics percentile ranks of aggregated pathway evidence across common pathways; it is not sample-level pathway activity correlation, enrichment significance, or a causal test. Agent output also saves omics_correlation_summary.csv with n, Pearson r, and p-value per omics pair."
   },
   "Multi-Omics Evidence Heatmap": {
     "purpose": "Summarize candidate-level evidence across transcriptome, proteome, metabolome, or mapped target layers in one matrix.",
-    "accepted_inputs": ["AI multiomics_evidence_matrix.csv"],
-    "required_columns": "Feature column such as representative_feature or feature_key, plus per-layer *_log2fc columns such as transcriptome_log2fc and proteome_log2fc.",
+    "accepted_inputs": ["AI multiomics_evidence_matrix.csv", "AI multiomics_pathway_evidence_matrix.csv"],
+    "required_columns": "Feature mode: representative_feature or feature_key plus per-layer *_log2fc columns. Pathway mode: mechanism_name or mechanism_id plus per-layer *_mean_log2fc columns; *_evidence_score remains available as an explicit non-directional mode.",
     "optional_columns": ["*_significant", "*_candidate", "candidate_omics_count", "significant_omics_count", "priority_class", "direction_consistency", "combined_rank_score"],
-    "common_settings": ["feature_col", "label_col", "top_n", "show_values", "cluster_rows", "title_fontsize", "label_fontsize", "tick_fontsize"],
-    "typical_source": "AI multiomics_evidence_matrix.csv from integrate_multiomics_results",
-    "notes": "Use this plot before detailed networks or single-feature follow-up figures. Cell color shows log2FC; a cell annotation ending in * marks significant/candidate evidence for that omics layer; blank cells mean the feature was not measured, not mapped, or lacks log2FC in that layer."
+    "common_settings": ["feature_col", "label_col", "top_n", "show_values", "cluster_rows", "value_suffix", "title_fontsize", "label_fontsize", "tick_fontsize"],
+    "typical_source": "AI multiomics_evidence_matrix.csv or multiomics_pathway_evidence_matrix.csv from integrate_multiomics_results",
+    "notes": "Feature mode uses per-feature log2FC. Pathway mode defaults to the mean log2FC of unique mapped candidates within each omics layer, with red positive, blue negative, and white zero. Explicit value_suffix=_evidence_score displays the retained 0-100 evidence percentiles instead; those percentiles are not log2FC or enrichment FDR."
   },
   "Multi-Omics Priority Plot": {
     "purpose": "Rank integrated multi-omics candidates by cross-omics support, significant support, score, priority class, and direction consistency.",
-    "accepted_inputs": ["AI multiomics_integrated_candidates.csv"],
-    "required_columns": "Feature column such as representative_feature or feature_key, plus a ranking score such as combined_rank_score. Candidate/significant support columns are recommended.",
+    "accepted_inputs": ["AI multiomics_integrated_candidates.csv", "AI multiomics_pathway_priority.csv"],
+    "required_columns": "Feature mode: representative_feature or feature_key plus combined_rank_score. Pathway mode: mechanism_name or representative_feature plus mechanism_score/combined_rank_score and omics support counts.",
     "optional_columns": ["candidate_omics_count", "significant_omics_count", "priority_class", "direction_consistency", "max_abs_log2fc", "mean_abs_log2fc", "best_padj"],
     "common_settings": ["feature_col", "score_col", "candidate_count_col", "significant_count_col", "priority_col", "direction_col", "top_n", "sort_by", "color_by", "show_counts", "show_score_labels"],
-    "typical_source": "AI multiomics_integrated_candidates.csv from integrate_multiomics_results",
-    "notes": "Use this plot as a candidate-selection overview. Bubble size represents candidate omics count, ring width represents significant omics count, color represents priority class or direction consistency, and C/S labels show candidate/significant support counts."
+    "typical_source": "AI multiomics_integrated_candidates.csv or multiomics_pathway_priority.csv from integrate_multiomics_results",
+    "notes": "Feature mode ranks candidates. Pathway mode ranks one row per mechanism; bubble size is supporting omics count, ring width is significant-layer count, and O/S labels show omics/significant-layer support."
   },
   "Network Chart": {
     "purpose": "Visualize gene-disease associations as a network.",
@@ -101,37 +101,37 @@
     "purpose": "Visualize pathway enrichment results with bubble size and significance color.",
     "required_columns": ["Term", "NES", "FDR"],
     "optional_columns": ["pval", "gene_count", "Genes"],
-    "common_settings": ["top N", "NES threshold", "FDR threshold", "up/down colors", "p-value color scale", "bubble size", "title", "grid lines"],
+    "common_settings": ["target pathway name filter", "contains or exact pathway matching", "top N", "NES threshold", "FDR threshold", "up/down colors", "p-value color scale", "bubble size", "title", "grid lines"],
     "typical_source": "Gene Set Enrichment plotting data export"
   },
   "Pathway Chart": {
     "purpose": "Show pathway gene counts or pathway categories.",
     "accepted_inputs": ["GMT file", "gene_name/pathway mapping table", "optional p-value result table for FDR color display"],
-    "common_settings": ["top pathways", "minimum genes", "pathway type", "FDR color display", "GO category coloring", "title", "grid lines"],
+    "common_settings": ["one or multiple target pathway filters", "contains or exact pathway matching", "top pathways", "minimum genes", "pathway type", "FDR color display", "GO category coloring", "title", "grid lines"],
     "typical_source": "Gene Set Annotation pathway result export"
   },
   "Ridge Plot": {
     "purpose": "Show distributions of gene-level or pathway-level statistics.",
     "accepted_inputs": ["GSEA result table", "p-value result table"],
-    "common_settings": ["top N", "p-value threshold", "log2FC threshold", "FDR threshold", "up/down colors", "p-value color scale", "overlap mode for multi-group"],
+    "common_settings": ["target pathway name filter", "contains or exact pathway matching", "top N", "p-value threshold", "log2FC threshold", "FDR threshold", "up/down colors", "p-value color scale", "overlap mode for multi-group"],
     "typical_source": "Gene Set Enrichment or Data Matrix Analysis exports"
   },
   "Up-Down Pathway Chart": {
     "purpose": "Compare up-regulated and down-regulated genes across pathways.",
     "accepted_inputs": ["GMT pathway file", "p-value result table"],
-    "common_settings": ["top pathways", "minimum genes", "up/down colors", "FDR color display", "title", "grid lines"],
+    "common_settings": ["one or multiple target pathway filters", "contains or exact pathway matching", "top pathways", "minimum genes", "up/down colors", "FDR color display", "title", "grid lines"],
     "typical_source": "Gene Set Annotation GMT plus Data Matrix Analysis p-value result"
   },
   "Chord Diagram": {
     "purpose": "Show relationships between genes and pathways in a circular diagram.",
     "accepted_inputs": ["gene-pathway mapping", "GSEA result table", "expression data"],
-    "common_settings": ["top genes", "top pathways", "gene colors", "pathway colors", "FDR colorbar", "title"],
+    "common_settings": ["one or multiple target pathway filters", "contains or exact pathway matching", "top genes", "top pathways", "gene colors", "pathway colors", "FDR colorbar", "title"],
     "typical_source": "Gene Set Annotation pathway mapping and pathway analysis results"
   },
   "Network Pathway Chart": {
     "purpose": "Visualize pathway-to-pathway relationships based on shared genes.",
     "accepted_inputs": ["GMT file", "gene_name/pathway mapping table", "optional p-value result table for FDR color display"],
-    "common_settings": ["top pathways", "minimum genes", "minimum shared genes", "pathway node size", "edge width", "node color", "edge color", "FDR color display"],
+    "common_settings": ["one or multiple target pathway filters", "contains or exact pathway matching", "top pathways", "minimum genes", "minimum shared genes", "pathway node size", "edge width", "node color", "edge color", "FDR color display"],
     "typical_source": "Gene Set Annotation pathway result export"
   },
   "Box Plot": {
@@ -149,7 +149,7 @@
   "Chord Chart": {
     "purpose": "Show pathway-gene links as a chord-style relationship chart.",
     "accepted_inputs": ["GMT file", "gene_name/pathway mapping table", "optional p-value result table"],
-    "common_settings": ["pathway count", "maximum genes", "pathway colors", "FDR color display", "title"],
+    "common_settings": ["one or multiple target pathway filters", "contains or exact pathway matching", "pathway count", "maximum genes", "pathway colors", "FDR color display", "title"],
     "typical_source": "Gene Set Annotation pathway result export"
   },
   "Pie Chart": {

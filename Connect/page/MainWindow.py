@@ -159,8 +159,9 @@ if function_dir not in sys.path:
 
 # Import visualization modules
 try:
-    from function.vis import plot_volcano, plot_heatmap, plot_two_group_comparison_heatmap, plot_pca, plot_venn, plot_upset, plot_omics_correlation, plot_multiomics_evidence_heatmap, plot_multiomics_priority_plot, plot_network, plot_functional_gene_network, plot_functional_evidence_network, plot_four_method_hub_network, calculate_four_method_hub_scores, plot_bubble, plot_pathway, plot_ridge, plot_ridge_cluster_style, plot_pathway_up_down, plot_chord_diagram, plot_volcano_with_methods, plot_go_classification, plot_volcano_with_three_methods, plot_box, plot_violin, plot_chord_chart, plot_pie, plot_line, plot_bar, plot_multi_pathway, plot_multi_pathway_up_down, plot_multi_chord_diagrams, plot_multi_chord_charts, plot_multi_pie, plot_multi_line, plot_multi_bar, compose_image_panels, update_composer_panel_children, create_pdf_component_figure, split_rgba_visible_components, split_rgba_layout_groups, save_figure_with_editable_text
+    from function.vis import plot_volcano, plot_heatmap, plot_two_group_comparison_heatmap, plot_pca, plot_venn, plot_upset, plot_omics_correlation, plot_multiomics_evidence_heatmap, plot_multiomics_priority_plot, plot_network, plot_functional_gene_network, plot_functional_evidence_network, plot_four_method_hub_network, calculate_four_method_hub_scores, plot_bubble, plot_pathway, plot_ridge, plot_ridge_cluster_style, plot_pathway_up_down, plot_chord_diagram, plot_volcano_with_methods, plot_go_classification, plot_volcano_with_three_methods, plot_box, plot_violin, plot_chord_chart, plot_pie, plot_line, plot_bar, plot_multi_pathway, plot_multi_pathway_up_down, plot_multi_chord_diagrams, plot_multi_chord_charts, plot_multi_pie, plot_multi_line, plot_multi_bar, compose_image_panels, update_composer_panel_children, create_pdf_component_figure, split_rgba_visible_components, split_rgba_layout_groups, save_figure_with_editable_text, save_composer_vector_pdf
     from function.vis import create_patchwork, create_overlay, create_facet
+    from function.vis import filter_gene_pathway_map, filter_pathway_rows
 except ImportError:
     import importlib.util
     vis_path = os.path.join(function_dir, 'vis.py')
@@ -185,6 +186,9 @@ except ImportError:
     plot_bubble = vis_module.plot_bubble
     plot_pathway = vis_module.plot_pathway
     plot_ridge = vis_module.plot_ridge
+    plot_ridge_cluster_style = vis_module.plot_ridge_cluster_style
+    filter_gene_pathway_map = vis_module.filter_gene_pathway_map
+    filter_pathway_rows = vis_module.filter_pathway_rows
     plot_pathway_up_down = vis_module.plot_pathway_up_down
     plot_chord_diagram = vis_module.plot_chord_diagram
     plot_volcano_with_methods = vis_module.plot_volcano_with_methods
@@ -199,6 +203,7 @@ except ImportError:
     split_rgba_visible_components = vis_module.split_rgba_visible_components
     split_rgba_layout_groups = vis_module.split_rgba_layout_groups
     save_figure_with_editable_text = vis_module.save_figure_with_editable_text
+    save_composer_vector_pdf = vis_module.save_composer_vector_pdf
 
 # Try to directly import the statis module
 import sys
@@ -626,8 +631,9 @@ class PValueCalculationWorker(QThread):
             # Emit data type to main thread for dynamic threshold adjustment
             self.data_type_signal.emit(is_raw_count)
             
-            # If non-DESeq2 method selected, use scipy-based test
-            if self.test_method != 'deseq2':
+            # Limma-style has its own linear-model/eBayes path. Other
+            # non-DESeq2 methods use the simpler scipy-based tests.
+            if self.test_method not in ('deseq2', 'limma'):
                 self.progress_signal.emit(f"Using {self.test_method} statistical test...")
                 self.progress_percent_signal.emit(15)
                 results = self._run_scipy_test()
@@ -637,7 +643,7 @@ class PValueCalculationWorker(QThread):
                     self.result_signal.emit(results)
                 return
             
-            if is_raw_count:
+            if is_raw_count and self.test_method == 'deseq2':
                 # Use original GetPValue method for raw count data
                 self.progress_signal.emit("Using DESeq2 for raw count data...")
                 self.progress_percent_signal.emit(15)
@@ -684,7 +690,7 @@ class PValueCalculationWorker(QThread):
                 self._check_cancelled()
                 self.progress_percent_signal.emit(90)
             else:
-                # Use limma-style for normalized data with log2 transform + quantile normalization + eBayes
+                # Use limma-style for normalized data with scale-aware log2 handling + eBayes
                 self.progress_signal.emit("Using limma-style method for normalized data...")
                 self.progress_percent_signal.emit(15)
                 try:
@@ -757,25 +763,18 @@ class PValueCalculationWorker(QThread):
                         expr_log2 = np.log2(expr_values + 1)
                     
                     # ============================================================
-                    # Step 2: Quantile normalization
+                    # Step 2: Use the resolved log-expression matrix
                     # ============================================================
-                    self.progress_signal.emit("Applying quantile normalization...")
+                    # Standardized TPM/FPKM/log-expression inputs should not be
+                    # quantile-normalized again by default. Users can still
+                    # request quantile normalization in the preprocessing panel.
+                    self.progress_signal.emit("Using log-expression values without forced quantile normalization...")
                     self.progress_percent_signal.emit(20)
                     self._check_cancelled()
-                    
-                    n_genes, n_samples = expr_log2.shape
-                    # Sort each column, compute mean across ranks, then map back
-                    sorted_indices = np.argsort(expr_log2, axis=0)
-                    sorted_data = np.sort(expr_log2, axis=0)
-                    rank_means = np.mean(sorted_data, axis=1)
-                    
-                    # Map rank means back to original positions
-                    expr_normalized = np.zeros_like(expr_log2)
-                    for j in range(n_samples):
-                        self._check_cancelled()
-                        expr_normalized[sorted_indices[:, j], j] = rank_means
-                    
-                    self.progress_signal.emit(f"Normalization complete. Range: {expr_normalized.min():.2f} ~ {expr_normalized.max():.2f}")
+
+                    expr_normalized = expr_log2.copy()
+                    n_genes, n_samples = expr_normalized.shape
+                    self.progress_signal.emit(f"Limma input range: {np.nanmin(expr_normalized):.2f} ~ {np.nanmax(expr_normalized):.2f}")
 
                     if self.batch_info and self.batch_correction_method == 'pycombat':
                         from function.GetInfo import apply_pycombat_norm
@@ -954,7 +953,10 @@ class PValueCalculationWorker(QThread):
                         
                         if se_moderated > 0:
                             t_mod = log2fc_arr[i] / se_moderated
-                            pvalue = 2 * (1 - stats.t.cdf(abs(t_mod), df=df_total))
+                            pvalue = max(
+                                2 * stats.t.sf(abs(t_mod), df=df_total),
+                                np.finfo(float).tiny,
+                            )
                         else:
                             t_mod = 0
                             pvalue = 1.0
@@ -1024,6 +1026,7 @@ class PValueCalculationWorker(QThread):
             
             if not self._cancel_requested:
                 self.result_signal.emit(results)
+            return results
             
         except Exception as e:
             if "Task cancelled" in str(e):
@@ -2317,10 +2320,10 @@ class GeneDiseaseApp(QMainWindow):
             profile['recommended_method'] = 'DESeq2'
         elif detected == 'Protein intensity matrix':
             profile['detected_data_scale'] = 'continuous_intensity'
-            profile['recommended_method'] = 'log/normalization-aware limma-style or two-group statistical test'
+            profile['recommended_method'] = 'Limma-style (normalized-data default)'
         elif detected == 'Metabolite intensity matrix':
             profile['detected_data_scale'] = 'continuous_intensity'
-            profile['recommended_method'] = 'log/scaling-aware t-test, Wilcoxon, ANOVA, or Kruskal-Wallis'
+            profile['recommended_method'] = 'Limma-style (normalized-data default)'
         elif detected == 'Differential result table':
             profile['detected_data_scale'] = 'differential_result'
             profile['recommended_method'] = 'do not recalculate p-values; use Scientific Visualization from cache'
@@ -2332,7 +2335,7 @@ class GeneDiseaseApp(QMainWindow):
             profile['recommended_method'] = 'check file-level omics labels; only compare samples when the design is biologically valid'
         else:
             profile['detected_data_scale'] = 'normalized_or_log_expression'
-            profile['recommended_method'] = 'limma-style, t-test, or non-parametric test'
+            profile['recommended_method'] = 'Limma-style (normalized-data default)'
 
         if detected != 'RNA-seq raw count' and profile['integer_like_percent'] >= 98 and profile['max_value'] > 1000:
             profile['warnings'].append('Values look count-like. Confirm omics type before using continuous-data tests.')
@@ -2342,10 +2345,20 @@ class GeneDiseaseApp(QMainWindow):
             profile['warnings'].append('High missing rate detected; consider missing-value filtering before interpretation.')
         return profile
 
+    def _sync_raw_default_two_group_method(self, profile=None):
+        """Select the scale-appropriate default without exposing an auto method."""
+        if not hasattr(self, 'two_group_test_combo'):
+            return
+        profile = profile or self._raw_omics_profile()
+        method_index = 1 if profile.get('detected_data_scale') == 'raw_count' else 2
+        if self.two_group_test_combo.currentIndex() != method_index:
+            self.two_group_test_combo.setCurrentIndex(method_index)
+
     def _update_raw_omics_profile_display(self):
         """Display Data Matrix Analysis profile after data loading."""
         profile = self._raw_omics_profile()
         self._raw_omics_last_profile = profile
+        self._sync_raw_default_two_group_method(profile)
         lines = [
             f"Analysis mode: {'Omics Feature Analysis' if self._is_raw_omics_analysis() else 'General Numerical Analysis'}",
         ]
@@ -2704,6 +2717,12 @@ class GeneDiseaseApp(QMainWindow):
         name = os.path.basename(str(path or '')).lower()
         rel = str(path or '').replace('\\', '/')
         rel_lower = rel.lower()
+        if 'pathway_priority' in name:
+            return 'Cross-omics common-pathway ranking table', 'Multi-Omics Priority Plot'
+        if 'pathway_evidence_matrix' in name or 'pathway_evidence_heatmap' in name:
+            return 'Pathway-by-omics aggregated evidence matrix', 'Multi-Omics Evidence Heatmap'
+        if 'pathway_correlation_pairs' in name or 'pathway_correlation_plot' in name:
+            return 'Pairwise pathway evidence-score concordance table', 'Omics Correlation Plot'
         if name in ('pvalue_results.csv', 'significant_pvalue_results.csv', 'multi_group_results.csv'):
             return 'Data Matrix Analysis main statistical result', 'Data Matrix Analysis'
         if name == 'filtered_original_expression.csv':
@@ -4269,7 +4288,10 @@ class GeneDiseaseApp(QMainWindow):
                     'integrated_candidates': (output_dirs['multiomics_priority'], 'multiomics_priority_plot_data.csv'),
                     'candidate_followup': (output_dirs['multiomics_priority'], 'multiomics_candidate_followup.csv'),
                     'evidence_matrix': (output_dirs['multiomics_evidence'], 'multiomics_evidence_heatmap_data.csv'),
+                    'pathway_evidence_matrix': (output_dirs['multiomics_evidence'], 'multiomics_pathway_evidence_heatmap_data.csv'),
+                    'pathway_priority': (output_dirs['multiomics_priority'], 'multiomics_pathway_priority_plot_data.csv'),
                     'correlation_pairs': (output_dirs['omics_correlation'], 'omics_correlation_plot_data.csv'),
+                    'pathway_correlation_pairs': (output_dirs['omics_correlation'], 'multiomics_pathway_correlation_plot_data.csv'),
                     'feature_sets_for_venn': (output_dirs['venn'], 'multiomics_venn_plot_data.csv'),
                     'feature_set_members': (output_dirs['venn'], 'multiomics_venn_members.csv'),
                     'upset_intersections': (output_dirs['upset'], 'multiomics_upset_plot_data.csv'),
@@ -4279,6 +4301,9 @@ class GeneDiseaseApp(QMainWindow):
                     'pathway_ready_features': (output_dirs['multiomics_report'], 'multiomics_pathway_ready_features.csv'),
                     'pathway_ranked_genes': (output_dirs['multiomics_report'], 'multiomics_pathway_ranked_genes.csv'),
                     'pathway_ranked_genes_rnk': (output_dirs['multiomics_report'], 'multiomics_pathway_ranked_genes.rnk'),
+                    'common_mechanism_table': (output_dirs['multiomics_report'], 'multiomics_common_mechanism_table.csv'),
+                    'metabolite_pathway_mapping': (output_dirs['multiomics_report'], 'multiomics_metabolite_pathway_mapping.csv'),
+                    'metabolite_pathway_query_audit': (output_dirs['multiomics_report'], 'multiomics_metabolite_pathway_query_audit.csv'),
                     'correlation_summary': (output_dirs['multiomics_report'], 'multiomics_correlation_summary.csv'),
                     'input_overview': (output_dirs['multiomics_report'], 'multiomics_input_overview.csv'),
                     'mapping_issues': (output_dirs['multiomics_report'], 'multiomics_mapping_issues.csv'),
@@ -5030,9 +5055,10 @@ class GeneDiseaseApp(QMainWindow):
 
         # Update two_group_test_combo items
         if hasattr(self, 'two_group_test_combo'):
-            two_keys = ['page2_separator_parametric', 'page2_method_deseq2', 'page2_method_ttest_ind',
-                        'page2_method_ttest_paired', 'page2_method_anova', 'page2_separator_nonparametric',
-                        'page2_method_mannwhitney', 'page2_method_wilcoxon', 'page2_method_kruskal']
+            two_keys = ['page2_separator_parametric', 'page2_method_deseq2', 'page2_method_limma',
+                        'page2_method_ttest_ind', 'page2_method_ttest_paired', 'page2_method_anova',
+                        'page2_separator_nonparametric', 'page2_method_mannwhitney',
+                        'page2_method_wilcoxon', 'page2_method_kruskal']
             for i, key in enumerate(two_keys):
                 if i < self.two_group_test_combo.count():
                     self.two_group_test_combo.setItemText(i, self._tr(key))
@@ -6951,6 +6977,7 @@ class GeneDiseaseApp(QMainWindow):
         self.two_group_test_combo.addItems([
             '── Parametric ──',
             'DESeq2 (Recommended for raw counts)',
+            'Limma-style (Recommended for normalized data)',
             'Independent samples T-test',
             'Paired samples T-test',
             'One-way ANOVA',
@@ -6962,7 +6989,7 @@ class GeneDiseaseApp(QMainWindow):
         # Set separator items as non-selectable
         model = self.two_group_test_combo.model()
         model.item(0).setEnabled(False)  # ── Parametric ──
-        model.item(5).setEnabled(False)  # ── Non-parametric ──
+        model.item(6).setEnabled(False)  # ── Non-parametric ──
         self.two_group_test_combo.setCurrentIndex(1)  # Default DESeq2
         two_group_test_layout.addWidget(self.two_group_test_combo)
         
@@ -9678,8 +9705,13 @@ class GeneDiseaseApp(QMainWindow):
         
         # Get selected test method by index (robust to translation)
         test_method_idx = self.two_group_test_combo.currentIndex()
-        # Index mapping: 0=separator, 1=deseq2, 2=ttest_ind, 3=ttest_paired, 4=anova, 5=separator, 6=mannwhitneyu, 7=wilcoxon, 8=kruskal
-        test_method_idx_map = {1: 'deseq2', 2: 'ttest_ind', 3: 'ttest_paired', 4: 'anova', 6: 'mannwhitneyu', 7: 'wilcoxon', 8: 'kruskal'}
+        # Index mapping: 0=separator, 1=deseq2, 2=limma, 3=ttest_ind,
+        # 4=ttest_paired, 5=anova, 6=separator, 7=mannwhitneyu,
+        # 8=wilcoxon, 9=kruskal.
+        test_method_idx_map = {
+            1: 'deseq2', 2: 'limma', 3: 'ttest_ind', 4: 'ttest_paired',
+            5: 'anova', 7: 'mannwhitneyu', 8: 'wilcoxon', 9: 'kruskal'
+        }
         test_method = test_method_idx_map.get(test_method_idx, 'deseq2')
         
         self.pvalue_worker = PValueCalculationWorker(
@@ -11764,8 +11796,11 @@ class GeneDiseaseApp(QMainWindow):
             'Visualization_Plotting/Set_Enrichment/Venn_Plot/venn_members.csv: member audit table for Venn Plot.',
             'Visualization_Plotting/Set_Enrichment/UpSet_Plot/upset_plot_data.csv: exact set-intersection table for UpSet Plot.',
             'Visualization_Plotting/Multi_Omics/Omics_Correlation_Plot/omics_correlation_plot_data.csv: pairwise cross-omics log2FC table for Omics Correlation Plot.',
+            'Visualization_Plotting/Multi_Omics/Omics_Correlation_Plot/multiomics_pathway_correlation_plot_data.csv: paired pathway evidence-score table for the pathway form of Omics Correlation Plot.',
             'Visualization_Plotting/Multi_Omics/Multi_Omics_Priority_Plot/multiomics_priority_plot_data.csv: candidate ranking/support data for Multi-Omics Priority Plot.',
+            'Visualization_Plotting/Multi_Omics/Multi_Omics_Priority_Plot/multiomics_pathway_priority_plot_data.csv: unique common-pathway ranking for the pathway form of Multi-Omics Priority Plot.',
             'Visualization_Plotting/Multi_Omics/Multi_Omics_Evidence_Heatmap/multiomics_evidence_heatmap_data.csv: candidate-by-omics support matrix.',
+            'Visualization_Plotting/Multi_Omics/Multi_Omics_Evidence_Heatmap/multiomics_pathway_evidence_heatmap_data.csv: pathway-by-omics aggregated evidence matrix.',
             'Visualization_Plotting/Networks/Network_Chart/network_chart_edges.csv: canonical feature-status edge table for Network Chart.',
             'Visualization_Plotting/Networks/Functional_Evidence_Network/functional_evidence_network_edges.csv: edge table for Functional Evidence Network.',
             'Visualization_Plotting/Networks/Four_Method_Hub_Network/four_method_hub_network_edges.csv: edge table for Four-Method Hub Network.',
@@ -18214,6 +18249,14 @@ class GeneDiseaseApp(QMainWindow):
             return state.get('last_multiomics_pathway_ranked_genes') or state.get('last_multiomics_candidates') or selected_file
         if value in ('last_multiomics_pathway_ranked_genes_rnk', 'last_multiomics_ranked_genes_rnk'):
             return state.get('last_multiomics_pathway_ranked_genes_rnk') or state.get('last_multiomics_pathway_ranked_genes') or state.get('last_multiomics_candidates') or selected_file
+        if value in ('last_multiomics_common_mechanism_table', 'last_multiomics_common_mechanism'):
+            return state.get('last_multiomics_common_mechanism_table') or state.get('last_multiomics_candidates') or selected_file
+        if value in ('last_multiomics_pathway_evidence_matrix', 'last_pathway_evidence_matrix'):
+            return state.get('last_multiomics_pathway_evidence_matrix') or state.get('last_multiomics_common_mechanism_table') or selected_file
+        if value in ('last_multiomics_pathway_priority', 'last_pathway_priority'):
+            return state.get('last_multiomics_pathway_priority') or state.get('last_multiomics_common_mechanism_table') or selected_file
+        if value in ('last_multiomics_pathway_correlation_pairs', 'last_pathway_correlation_pairs'):
+            return state.get('last_multiomics_pathway_correlation_pairs') or state.get('last_multiomics_common_mechanism_table') or selected_file
         if value in ('last_multiomics_figure_plan', 'last_multiomics_plan'):
             return state.get('last_multiomics_figure_plan') or state.get('last_multiomics_candidates') or selected_file
         if value in ('last_multiomics_report', 'last_multiomics_md_report'):
@@ -18651,7 +18694,7 @@ class GeneDiseaseApp(QMainWindow):
 
     def _ai_output_category_for_directory(self, dir_path):
         name = os.path.basename(str(dir_path or '')).lower()
-        if any(fragment in name for fragment in ('gsea', 'gsva', 'result', 'table')):
+        if any(fragment in name for fragment in ('gsea', 'gsva', 'result', 'table', 'enrichment')):
             return '02_results'
         if any(fragment in name for fragment in ('figure', 'plot', 'image', 'chart')):
             return '03_figures'
@@ -19392,7 +19435,6 @@ class GeneDiseaseApp(QMainWindow):
             display_args.setdefault('run_downstream', False)
             display_args.setdefault('xlsx_row_limit', 12000)
         elif tool == 'run_pvalue_analysis':
-            display_args.setdefault('test_method', 'auto')
             display_args.setdefault('xlsx_row_limit', 12000)
         elif tool == 'generate_visualization_plot':
             display_args.setdefault('export_formats', ['pdf'])
@@ -19442,7 +19484,8 @@ class GeneDiseaseApp(QMainWindow):
                 'item_col', 'set_names', 'mode', 'signature_col', 'size_col',
                 'label_col', 'pair_col', 'x_col', 'y_col', 'color_col',
                 'omics_col', 'feature_col', 'value_col', 'max_pairs',
-                'max_sets', 'sort_by', 'show_percent', 'title', 'show_grid'
+                'max_sets', 'sort_by', 'show_percent', 'title', 'show_grid',
+                'pathway_filter', 'target_pathways', 'pathway_match'
             ],
             'run_pathway_enrichment': [
                 'file_path', 'method', 'gene_col', 'log2fc_col', 'score_col',
@@ -19543,7 +19586,7 @@ class GeneDiseaseApp(QMainWindow):
         if tool == 'auto_analyze_dataset':
             return f'Step {index}/{total}: I am classifying the input, deciding which supported workflow fits it, and generating only the outputs that were actually run. If this is an expression matrix, I will check whether it looks like raw counts or transformed values before choosing the differential method.'
         if tool == 'run_pvalue_analysis':
-            return f'Step {index}/{total}: I am calculating differential expression from the groups and data scale. The contrast direction, method, thresholds, and automatic method-selection reason will be recorded in pvalue_parameters.txt. Saving results creates a structured <input_name>_raw_results folder: Raw_Data_Analysis stores the main result, and Scientific Visualization chart folders are created only when matching data files are actually written. Single-omics runs do not create empty Multi_Omics folders. README.txt and file_manifest.csv explain each file-to-plot relationship.'
+            return f'Step {index}/{total}: I am calculating differential expression from the groups and data scale. The contrast direction, concrete method, thresholds, and resolved method-selection reason will be recorded in pvalue_parameters.txt. Saving results creates a structured <input_name>_raw_results folder: Raw_Data_Analysis stores the main result, and Scientific Visualization chart folders are created only when matching data files are actually written. Single-omics runs do not create empty Multi_Omics folders. README.txt and file_manifest.csv explain each file-to-plot relationship.'
         if tool == 'integrate_multiomics_results':
             return f'Step {index}/{total}: I am standardizing transcriptome, proteome, and metabolome result tables, identifying feature/log2FC/p-value/FDR columns, then integrating candidates by cross-omics support and direction consistency. This step writes reviewable CSV/TXT files only; it does not invent UniProt, HMDB, or KEGG Compound mappings.'
         if tool == 'generate_visualization_plot':
@@ -20132,7 +20175,7 @@ class GeneDiseaseApp(QMainWindow):
                 'data_type': 'unknown',
                 'is_raw_count': False,
                 'is_log2': True,
-                'test_method': 'ttest_ind',
+                'test_method': 'limma',
                 'requires_user_confirmation': True,
                 'confidence': 'low',
                 'stats': {},
@@ -20172,7 +20215,7 @@ class GeneDiseaseApp(QMainWindow):
                 'data_type': 'ambiguous_count_or_normalized',
                 'is_raw_count': False,
                 'is_log2': False,
-                'test_method': 'ttest_ind',
+                'test_method': 'limma',
                 'requires_user_confirmation': True,
                 'confidence': 'low',
                 'stats': stats,
@@ -20190,7 +20233,7 @@ class GeneDiseaseApp(QMainWindow):
                 'data_type': 'ambiguous_log2_or_unlogged',
                 'is_raw_count': False,
                 'is_log2': True,
-                'test_method': 'ttest_ind',
+                'test_method': 'limma',
                 'requires_user_confirmation': True,
                 'confidence': 'low',
                 'stats': stats,
@@ -20205,14 +20248,14 @@ class GeneDiseaseApp(QMainWindow):
             'data_type': 'log2_normalized' if looks_log2 else 'normalized_unlogged',
             'is_raw_count': False,
             'is_log2': looks_log2,
-            'test_method': 'ttest_ind',
+            'test_method': 'limma',
             'requires_user_confirmation': False,
             'confidence': 'medium' if looks_log2 else 'high',
             'stats': stats,
             'reason': (
-                'Values look log2-scale; use two-group statistical testing with log2 fold-change as a difference.'
+                'Values look log2-scale; use the limma-style linear model with log2 fold-change as a difference.'
                 if looks_log2 else
-                'Values look normalized but not log2-scale; use two-group statistical testing with log2 fold-change ratio calculation.'
+                'Values look normalized but not log2-scale; apply log2(x+1) and use the limma-style linear model.'
             )
         }
 
@@ -20246,7 +20289,7 @@ class GeneDiseaseApp(QMainWindow):
                     'data_type': 'log2_normalized',
                     'is_raw_count': False,
                     'is_log2': True,
-                    'test_method': 'ttest_ind',
+                    'test_method': 'limma',
                     'requires_user_confirmation': False,
                     'confidence': 'user_confirmed',
                     'reason': 'User specified that the expression matrix is log2-transformed or log-scale normalized.',
@@ -20256,7 +20299,7 @@ class GeneDiseaseApp(QMainWindow):
                     'data_type': 'normalized_unlogged',
                     'is_raw_count': False,
                     'is_log2': False,
-                    'test_method': 'ttest_ind',
+                    'test_method': 'limma',
                     'requires_user_confirmation': False,
                     'confidence': 'user_confirmed',
                     'reason': 'User specified that the expression matrix is normalized but not log2-transformed.',
@@ -20269,7 +20312,7 @@ class GeneDiseaseApp(QMainWindow):
                 'data_type': 'log2_normalized' if is_log2 else 'normalized_unlogged',
                 'is_raw_count': False,
                 'is_log2': is_log2,
-                'test_method': 'ttest_ind',
+                'test_method': 'limma',
                 'requires_user_confirmation': False,
                 'confidence': 'user_confirmed',
                 'reason': (
@@ -20310,7 +20353,7 @@ class GeneDiseaseApp(QMainWindow):
                     'data_type': 'log2_normalized',
                     'is_raw_count': False,
                     'is_log2': True,
-                    'test_method': 'ttest_ind',
+                    'test_method': 'limma',
                     'requires_user_confirmation': False,
                     'confidence': 'auto_assumed_after_user_continue',
                     'auto_assumption': True,
@@ -20392,7 +20435,7 @@ class GeneDiseaseApp(QMainWindow):
             )
         else:
             design_note = 'The statistical method is not fully determined from the file alone.'
-            choices = 'Please provide test_method, omnibus_method/posthoc_method, or confirm the automatically selected method.'
+            choices = 'Please provide test_method, omnibus_method/posthoc_method, or confirm the resolved concrete method.'
         return (
             'Need user confirmation before statistical testing:\n'
             f'{design_note}\n'
@@ -20483,27 +20526,7 @@ class GeneDiseaseApp(QMainWindow):
 
         if data_profile.get('is_raw_count') or data_profile.get('test_method') == 'deseq2':
             return 'deseq2', data_profile.get('reason') or 'Raw count expression data should use DESeq2.'
-
-        control_samples = conditions.get(control_group, [])
-        test_samples = conditions.get(test_group, [])
-        if self._ai_groups_look_paired(control_samples, test_samples):
-            return 'ttest_paired', 'Sample names and group sizes indicate paired observations, so the paired t-test matches the software two-group workflow.'
-
-        min_group_size = min(len(control_samples), len(test_samples)) if control_samples and test_samples else 0
-        if min_group_size < 3:
-            return 'mannwhitneyu', 'At least one group has fewer than three samples; Mann-Whitney U is a more conservative non-parametric two-group choice.'
-
-        control_values = self._ai_values_for_samples(df, control_samples)
-        test_values = self._ai_values_for_samples(df, test_samples)
-        if control_values.size and test_values.size:
-            control_var = float(np.nanvar(control_values))
-            test_var = float(np.nanvar(test_values))
-            small_var = max(min(control_var, test_var), 1e-12)
-            variance_ratio = max(control_var, test_var) / small_var
-            if variance_ratio > 8:
-                return 'mannwhitneyu', f'Group variance ratio is high ({variance_ratio:.2f}); Mann-Whitney U is selected to avoid a fragile equal-variance assumption.'
-
-        return 'ttest_ind', 'Normalized/log-scale two-group expression data with no paired pattern detected uses the software independent t-test path.'
+        return 'limma', 'Normalized/log-scale two-group expression data uses the limma-style linear model with empirical Bayes moderation.'
 
     def _ai_choose_multi_group_methods(self, df, conditions, data_profile, requested_omnibus=None, requested_posthoc=None):
         if requested_omnibus or requested_posthoc:
@@ -21035,6 +21058,41 @@ class GeneDiseaseApp(QMainWindow):
             except Exception as e:
                 log(f'Pathway enrichment skipped: {e}')
 
+            if self._ai_bool(args.get('include_go'), True):
+                try:
+                    go_enrichment = self._ai_tool_run_pathway_enrichment({
+                        'file_path': downstream_file_path or file_path,
+                        'gene_col': downstream_gene_col,
+                        'log2fc_col': downstream_log2fc_col,
+                        'fdr_threshold': args.get('fdr_threshold', 0.25),
+                        'top_n': args.get('top_n', 20),
+                        'include_go': True,
+                        'gene_set_source': 'GO',
+                        'species': args.get('species', 'Human'),
+                        'title': args.get('go_gsea_title', 'GO GSEA Enrichment Bubble Plot'),
+                        'output_subdir': 'GO_enrichment_builtin_local_gmt',
+                    }, state, log)
+                    self._ai_merge_tool_result(output_files, state_updates, go_enrichment)
+                    state.update(go_enrichment.get('state_updates', {}))
+                    actions.append('ran GO GSEA enrichment and generated supported GO enrichment outputs')
+                    go_state = go_enrichment.get('state_updates', {}) or {}
+                    go_plotting_file = go_state.get('last_enrichment_result') or go_state.get('last_gsea_result')
+                    try:
+                        go_ridge = self._ai_tool_generate_visualization_plot({
+                            'file_path': go_plotting_file or 'last_enrichment_result',
+                            'plot_type': 'ridge',
+                            'export_formats': ['pdf'],
+                            'top_n': args.get('top_n', 20),
+                            'title': args.get('go_ridge_title', 'Ridge Plot - GO GSEA Results'),
+                        }, state, log)
+                        self._ai_merge_tool_result(output_files, state_updates, go_ridge)
+                        state.update(go_ridge.get('state_updates', {}))
+                        actions.append('generated ridge plot from GO enrichment output')
+                    except Exception as e:
+                        log(f'GO ridge plot skipped: {e}')
+                except Exception as e:
+                    log(f'GO pathway enrichment skipped: {e}')
+
             downstream_padj_col = self._ai_choose_downstream_significance_col(downstream_df, args) if not downstream_df.empty else None
             significant_genes = self._ai_significant_genes_from_de_table(
                 downstream_df,
@@ -21049,7 +21107,7 @@ class GeneDiseaseApp(QMainWindow):
                     gene_query = self._ai_tool_query_gene_list({
                         'genes': significant_genes,
                         'include_pathways': True,
-                        'include_go': self._ai_bool(args.get('include_go'), False),
+                        'include_go': self._ai_bool(args.get('include_go'), True),
                         'species': args.get('species', 'Human'),
                     }, state, log)
                     self._ai_merge_tool_result(output_files, state_updates, gene_query)
@@ -21127,7 +21185,7 @@ class GeneDiseaseApp(QMainWindow):
                             'fdr_threshold': args.get('fdr_threshold', 0.25),
                             'pvalue_threshold': args.get('pvalue_threshold', 0.05),
                             'log2fc_threshold': args.get('log2fc_threshold', 1.0),
-                            'include_go': args.get('include_go', False),
+                            'include_go': self._ai_bool(args.get('include_go'), True),
                             'gene_query_top_n': args.get('gene_query_top_n', 80),
                         }, state, log)
                         self._ai_merge_tool_result(output_files, state_updates, downstream)
@@ -21369,7 +21427,7 @@ class GeneDiseaseApp(QMainWindow):
                                         'fdr_threshold': args.get('fdr_threshold', 0.25),
                                         'pvalue_threshold': args.get('pvalue_threshold', 0.05),
                                         'log2fc_threshold': args.get('log2fc_threshold', 1.0),
-                                        'include_go': args.get('include_go', False),
+                                        'include_go': self._ai_bool(args.get('include_go'), True),
                                         'gene_query_top_n': args.get('gene_query_top_n', 80),
                                     }, state, log)
                                     self._ai_merge_tool_result(output_files, state_updates, downstream)
@@ -21403,7 +21461,7 @@ class GeneDiseaseApp(QMainWindow):
                                         'fdr_threshold': args.get('fdr_threshold', 0.25),
                                         'pvalue_threshold': args.get('pvalue_threshold', 0.05),
                                         'log2fc_threshold': args.get('log2fc_threshold', 1.0),
-                                        'include_go': args.get('include_go', False),
+                                        'include_go': self._ai_bool(args.get('include_go'), True),
                                         'gene_query_top_n': args.get('gene_query_top_n', 80),
                                     }, state, log)
                                     self._ai_merge_tool_result(output_files, state_updates, downstream)
@@ -21676,6 +21734,24 @@ class GeneDiseaseApp(QMainWindow):
         if test_method == 'deseq2':
             data_for_analysis = data.set_index('GeneID')
             results_df = GetPValue(data_for_analysis, conditions=conditions, contrast=contrast, batch_info=batch_info)
+        elif test_method == 'limma':
+            worker = PValueCalculationWorker(
+                data,
+                conditions,
+                contrast,
+                batch_info=batch_info,
+                is_log2_scale=is_log2,
+                test_method='limma',
+                species=args.get('species', 'Human'),
+                batch_correction_method=batch_correction_method,
+                parent=None
+            )
+            limma_errors = []
+            worker.error_signal.connect(limma_errors.append)
+            results_df = worker.run()
+            if results_df is None:
+                detail = limma_errors[0] if limma_errors else 'limma-style analysis returned no result.'
+                raise RuntimeError(detail)
         else:
             worker = PValueCalculationWorker(
                 data,
@@ -21815,6 +21891,10 @@ class GeneDiseaseApp(QMainWindow):
             f"{os.path.basename(files_dict.get('pathway_ready_features', ''))}: pathway-ready feature table separating gene-enrichment candidates from rows needing curated mapping.",
             f"{os.path.basename(files_dict.get('pathway_ranked_genes', ''))}: ranked gene CSV for GO/KEGG/GSEA follow-up.",
             f"{os.path.basename(files_dict.get('pathway_ranked_genes_rnk', ''))}: two-column RNK file for preranked GSEA-style workflows.",
+            f"{os.path.basename(files_dict.get('common_mechanism_table', ''))}: feature-to-pathway audit table for common mechanism review.",
+            f"{os.path.basename(files_dict.get('pathway_evidence_matrix', ''))}: one-row-per-pathway evidence matrix for the pathway form of Multi-Omics Evidence Heatmap.",
+            f"{os.path.basename(files_dict.get('pathway_priority', ''))}: unique pathway ranking table for the pathway form of Multi-Omics Priority Plot.",
+            f"{os.path.basename(files_dict.get('pathway_correlation_pairs', ''))}: paired pathway evidence-score table for the pathway form of Omics Correlation Plot; not a sample-level correlation.",
             f"{os.path.basename(files_dict.get('feature_sets_for_venn', ''))}: wide candidate-set table for Venn Plot from cache.",
             f"{os.path.basename(files_dict.get('feature_set_members', ''))}: exact membership audit table for candidate sets.",
             f"{os.path.basename(files_dict.get('upset_intersections', ''))}: exact intersection-size summary for UpSet-style review when more than three sets are useful.",
@@ -21843,6 +21923,10 @@ class GeneDiseaseApp(QMainWindow):
         pathway_ready_features_path = files_dict.get('pathway_ready_features')
         pathway_ranked_genes_path = files_dict.get('pathway_ranked_genes')
         pathway_ranked_genes_rnk_path = files_dict.get('pathway_ranked_genes_rnk')
+        common_mechanism_path = files_dict.get('common_mechanism_table')
+        pathway_evidence_matrix_path = files_dict.get('pathway_evidence_matrix')
+        pathway_priority_path = files_dict.get('pathway_priority')
+        pathway_correlation_pairs_path = files_dict.get('pathway_correlation_pairs')
         figure_plan_path = files_dict.get('figure_plan')
         report_path = files_dict.get('report')
         state_updates = {
@@ -21853,6 +21937,10 @@ class GeneDiseaseApp(QMainWindow):
             'last_multiomics_pathway_ready_features': pathway_ready_features_path,
             'last_multiomics_pathway_ranked_genes': pathway_ranked_genes_path,
             'last_multiomics_pathway_ranked_genes_rnk': pathway_ranked_genes_rnk_path,
+            'last_multiomics_common_mechanism_table': common_mechanism_path,
+            'last_multiomics_pathway_evidence_matrix': pathway_evidence_matrix_path,
+            'last_multiomics_pathway_priority': pathway_priority_path,
+            'last_multiomics_pathway_correlation_pairs': pathway_correlation_pairs_path,
             'last_multiomics_venn': venn_path,
             'last_multiomics_upset': upset_path,
             'last_multiomics_network_edges': network_edges_path,
@@ -22015,6 +22103,117 @@ class GeneDiseaseApp(QMainWindow):
                 if clean_genes:
                     f.write(f'{pathway}\t{pathway}\t' + '\t'.join(clean_genes) + '\n')
 
+    def _ai_query_go_pathways_for_genes(self, genes, species_name, task_dir, log=None):
+        clean_genes = []
+        seen = set()
+        for gene in genes or []:
+            text = str(gene).strip()
+            if not text:
+                continue
+            key = text.upper()
+            if key in seen:
+                continue
+            seen.add(key)
+            clean_genes.append(text)
+
+        go_csv = os.path.join(task_dir, 'gene_go_mapping.csv')
+        go_gmt = os.path.join(task_dir, 'gene_go_mapping.gmt')
+        go_rows = []
+        go_pathway_map = {}
+        mygene_species = self._ai_species_to_mygene(species_name or 'Human')
+
+        local_go_gmt = self._ai_builtin_go_gmt_file()
+        if mygene_species == 'human' and local_go_gmt:
+            local_query_genes = list(clean_genes)
+            ensg_query_genes = [
+                str(gene).split('.')[0]
+                for gene in clean_genes
+                if re.match(r'^ENS[A-Z]*G\d+$', str(gene).split('.')[0].upper())
+            ]
+            if ensg_query_genes:
+                try:
+                    from function.gene_id_converter import convert_ensg_to_gene_names
+                    local_query_genes.extend(convert_ensg_to_gene_names(ensg_query_genes))
+                except Exception as e:
+                    if log:
+                        log(f'Local GO annotation ENSG-to-symbol conversion skipped: {e}')
+            requested_genes = {
+                str(gene).strip().upper(): str(gene).strip()
+                for gene in local_query_genes
+                if str(gene).strip()
+            }
+            try:
+                local_gene_sets = self._ai_read_gmt_gene_sets(local_go_gmt)
+                for pathway, pathway_genes in local_gene_sets.items():
+                    matched_genes = []
+                    seen_matched = set()
+                    for pathway_gene in pathway_genes:
+                        key = str(pathway_gene).strip().upper()
+                        matched_gene = requested_genes.get(key)
+                        if matched_gene and matched_gene.upper() not in seen_matched:
+                            seen_matched.add(matched_gene.upper())
+                            matched_genes.append(matched_gene)
+                    if matched_genes:
+                        go_pathway_map[pathway] = matched_genes
+                        for matched_gene in matched_genes:
+                            go_rows.append({'gene_name': matched_gene, 'pathway': pathway, 'source': 'GO'})
+                pd.DataFrame(go_rows, columns=['gene_name', 'pathway', 'source']).to_csv(
+                    go_csv,
+                    index=False,
+                    encoding='utf-8-sig'
+                )
+                self._ai_write_gmt_gene_sets(go_pathway_map, go_gmt)
+                return {
+                    'csv': go_csv,
+                    'gmt': go_gmt,
+                    'pathway_map': go_pathway_map,
+                    'go_term_count': len(go_pathway_map),
+                    'mapped_gene_rows': len(go_rows),
+                    'converted_ensg_count': len(ensg_query_genes),
+                    'mygene_species': mygene_species,
+                    'source': f'local_go_gmt:{local_go_gmt}',
+                }
+            except Exception as e:
+                if log:
+                    log(f'Local GO annotation mapping skipped: {e}')
+
+        direct_ensg_ids = []
+        gene_symbols = []
+        for gene in clean_genes:
+            gene_text = str(gene).strip()
+            gene_base = gene_text.split('.')[0]
+            if re.match(r'^ENS[A-Z]*G\d+$', gene_base.upper()):
+                direct_ensg_ids.append(gene_base)
+            else:
+                gene_symbols.append(gene_text)
+
+        from function.gene_id_converter import convert_gene_names_to_ensg
+        converted_ensg_ids = convert_gene_names_to_ensg(gene_symbols) if gene_symbols else []
+        converted_ensg_ids = direct_ensg_ids + [str(item).strip() for item in converted_ensg_ids if str(item).strip()]
+        converted_ensg_ids = list(dict.fromkeys(converted_ensg_ids))
+        if converted_ensg_ids:
+            go_pathway_map, _ = analyze_gene_pathways(converted_ensg_ids, species=mygene_species)
+        elif log:
+            log('GO pathway query found no convertible ENSG IDs; empty GO mapping files will be written.')
+
+        for pathway, mapped_genes in (go_pathway_map or {}).items():
+            for gene in mapped_genes or []:
+                gene_text = str(gene).strip()
+                if gene_text:
+                    go_rows.append({'gene_name': gene_text, 'pathway': pathway, 'source': 'GO'})
+
+        pd.DataFrame(go_rows, columns=['gene_name', 'pathway', 'source']).to_csv(go_csv, index=False, encoding='utf-8-sig')
+        self._ai_save_pathway_gmt(go_pathway_map or {}, go_gmt)
+        return {
+            'csv': go_csv,
+            'gmt': go_gmt,
+            'pathway_map': go_pathway_map or {},
+            'go_term_count': len(go_pathway_map or {}),
+            'mapped_gene_rows': len(go_rows),
+            'converted_ensg_count': len(converted_ensg_ids),
+            'mygene_species': mygene_species,
+        }
+
     def _ai_tool_query_gene_list(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
         task_dir = state['task_dir']
@@ -22042,8 +22241,12 @@ class GeneDiseaseApp(QMainWindow):
         output_files.append(network_csv)
 
         include_pathways = self._ai_bool(args.get('include_pathways'), True)
+        include_go = self._ai_bool(args.get('include_go'), True)
         pathway_csv = ''
         pathway_gmt = ''
+        go_csv = ''
+        go_gmt = ''
+        go_summary = {'requested': include_go, 'status': 'not_requested'}
         if include_pathways:
             pathway_rows, pathway_gene_map = self._ai_query_kegg_pathways_for_genes(genes, species_name)
             pathway_df = pd.DataFrame(pathway_rows)
@@ -22053,22 +22256,32 @@ class GeneDiseaseApp(QMainWindow):
             self._ai_save_pathway_gmt(pathway_gene_map, pathway_gmt)
             output_files.extend([pathway_csv, pathway_gmt])
 
-            if self._ai_bool(args.get('include_go'), False):
-                try:
-                    from function.gene_id_converter import convert_gene_names_to_ensg
-                    converted_ensg_ids = convert_gene_names_to_ensg(genes)
-                    go_pathway_map, _ = analyze_gene_pathways(list(converted_ensg_ids), species=mygene_species)
-                    go_rows = []
-                    for pathway, mapped_genes in go_pathway_map.items():
-                        for gene in mapped_genes:
-                            go_rows.append({'gene_name': gene, 'pathway': pathway, 'source': 'GO'})
-                    go_csv = os.path.join(task_dir, 'gene_go_mapping.csv')
-                    go_gmt = os.path.join(task_dir, 'gene_go_mapping.gmt')
-                    pd.DataFrame(go_rows).to_csv(go_csv, index=False, encoding='utf-8-sig')
-                    self._ai_save_pathway_gmt(go_pathway_map, go_gmt)
-                    output_files.extend([go_csv, go_gmt])
-                except Exception as e:
-                    log(f'GO pathway query skipped: {e}')
+        if include_go:
+            try:
+                go_result = self._ai_query_go_pathways_for_genes(genes, species_name, task_dir, log)
+                go_csv = go_result['csv']
+                go_gmt = go_result['gmt']
+                output_files.extend([go_csv, go_gmt])
+                go_summary = {
+                    'requested': True,
+                    'status': 'ok',
+                    'go_term_count': go_result.get('go_term_count', 0),
+                    'mapped_gene_rows': go_result.get('mapped_gene_rows', 0),
+                    'converted_ensg_count': go_result.get('converted_ensg_count', 0),
+                    'mygene_species': go_result.get('mygene_species', mygene_species),
+                    'mapping_csv': go_csv,
+                    'mapping_gmt': go_gmt,
+                }
+            except Exception as e:
+                go_summary = {
+                    'requested': True,
+                    'status': 'error',
+                    'error': str(e),
+                    'go_term_count': 0,
+                    'mapped_gene_rows': 0,
+                    'converted_ensg_count': 0,
+                }
+                log(f'GO pathway query skipped: {e}')
 
         import json
         summary_path = os.path.join(task_dir, 'gene_query_summary.json')
@@ -22079,6 +22292,7 @@ class GeneDiseaseApp(QMainWindow):
             'unique_diseases': unique_diseases,
             'species': species_name,
             'disease_filter': disease_filter,
+            'go': go_summary,
         }
         with open(summary_path, 'w', encoding='utf-8') as f:
             json.dump(query_summary, f, ensure_ascii=False, indent=2)
@@ -22093,8 +22307,14 @@ class GeneDiseaseApp(QMainWindow):
         if pathway_csv:
             state_updates['last_pathway_mapping'] = pathway_csv
             state_updates['last_pathway_gmt'] = pathway_gmt
+        if go_csv:
+            state_updates['last_go_mapping'] = go_csv
+            state_updates['last_go_gmt'] = go_gmt
+        go_msg = ''
+        if include_go:
+            go_msg = f" GO terms: {go_summary.get('go_term_count', 0)} ({go_summary.get('status', 'unknown')})."
         return {
-            'message': f'Gene Set Annotation completed with existing Open Targets/KEGG query logic. Genes with diseases: {found_count}; unique diseases: {len(unique_diseases)}.',
+            'message': f'Gene Set Annotation completed with existing Open Targets/KEGG query logic. Genes with diseases: {found_count}; unique diseases: {len(unique_diseases)}.' + go_msg,
             'files': output_files,
             'state_updates': state_updates,
         }
@@ -22282,6 +22502,12 @@ class GeneDiseaseApp(QMainWindow):
             file_arg = 'last_multiomics_evidence_matrix'
         if not file_arg and plot_type in ('multiomics_priority_plot', 'priority_plot', 'candidate_priority_plot', 'multiomics_candidate_plot'):
             file_arg = 'last_multiomics_candidates'
+        if not file_arg and plot_type in ('pathway_evidence_heatmap', 'multiomics_pathway_evidence_heatmap'):
+            file_arg = 'last_multiomics_pathway_evidence_matrix'
+        if not file_arg and plot_type in ('pathway_priority_plot', 'multiomics_pathway_priority_plot'):
+            file_arg = 'last_multiomics_pathway_priority'
+        if not file_arg and plot_type in ('pathway_omics_correlation', 'pathway_correlation_plot', 'multiomics_pathway_correlation'):
+            file_arg = 'last_multiomics_pathway_correlation_pairs'
         file_path, df, source_files = self._prepare_ai_agent_table_input(file_arg, state, log)
         task_dir = state['task_dir']
         formats = args.get('export_formats') or ['pdf']
@@ -22292,6 +22518,13 @@ class GeneDiseaseApp(QMainWindow):
             formats = ['pdf']
 
         title = args.get('title') or args.get('custom_title')
+        pathway_filter = (
+            args.get('pathway_filter')
+            or args.get('target_pathways')
+            or args.get('pathway_names')
+            or args.get('pathway_name')
+        )
+        pathway_match = args.get('pathway_match', 'contains')
         output_files = []
         log(f'Generating {plot_type} plot from {os.path.basename(file_path)}')
         venn_table_written = False
@@ -22390,7 +22623,7 @@ class GeneDiseaseApp(QMainWindow):
                     show_grid=self._ai_bool(args.get('show_grid'), True),
                     point_size=int(args.get('point_size', 70)),
                 )
-            elif plot_type in ('omics_correlation', 'omics_correlation_plot', 'multiomics_correlation', 'multiomics_corr', 'correlation_plot'):
+            elif plot_type in ('omics_correlation', 'omics_correlation_plot', 'multiomics_correlation', 'multiomics_corr', 'correlation_plot', 'pathway_omics_correlation', 'pathway_correlation_plot', 'multiomics_pathway_correlation'):
                 fig = plot_omics_correlation(
                     df,
                     output_path=output_path,
@@ -22421,7 +22654,7 @@ class GeneDiseaseApp(QMainWindow):
                         table.to_csv(table_path, index=False, encoding='utf-8-sig')
                         extra_output_files.append(table_path)
                         omics_corr_summary_written = True
-            elif plot_type in ('multiomics_evidence_heatmap', 'evidence_heatmap', 'omics_evidence_heatmap', 'multiomics_heatmap'):
+            elif plot_type in ('multiomics_evidence_heatmap', 'evidence_heatmap', 'omics_evidence_heatmap', 'multiomics_heatmap', 'pathway_evidence_heatmap', 'multiomics_pathway_evidence_heatmap'):
                 fig = plot_multiomics_evidence_heatmap(
                     df,
                     output_path=output_path,
@@ -22431,11 +22664,12 @@ class GeneDiseaseApp(QMainWindow):
                     custom_title=title,
                     show_values=self._ai_bool(args.get('show_values'), False),
                     cluster_rows=self._ai_bool(args.get('cluster_rows'), False),
+                    value_suffix=args.get('value_suffix'),
                     title_fontsize=int(args.get('title_fontsize', 14)),
                     label_fontsize=int(args.get('label_fontsize', 10)),
                     tick_fontsize=int(args.get('tick_fontsize', 9)),
                 )
-            elif plot_type in ('multiomics_priority_plot', 'priority_plot', 'candidate_priority_plot', 'multiomics_candidate_plot'):
+            elif plot_type in ('multiomics_priority_plot', 'priority_plot', 'candidate_priority_plot', 'multiomics_candidate_plot', 'pathway_priority_plot', 'multiomics_pathway_priority_plot'):
                 fig = plot_multiomics_priority_plot(
                     df,
                     output_path=output_path,
@@ -22522,6 +22756,12 @@ class GeneDiseaseApp(QMainWindow):
                         extra_output_files.append(table_path)
                         upset_table_written = True
             elif plot_type in ('bubble', 'bubble_plot'):
+                pathway_filter = (
+                    args.get('pathway_filter')
+                    or args.get('target_pathways')
+                    or args.get('pathway_names')
+                    or args.get('pathway_name')
+                )
                 fig = plot_bubble(
                     df,
                     output_path=output_path,
@@ -22532,11 +22772,21 @@ class GeneDiseaseApp(QMainWindow):
                     down_color=args.get('down_color', '#A8D0E6'),
                     custom_title=title,
                     show_grid=self._ai_bool(args.get('show_grid'), True),
+                    show_pvalue_color=self._ai_bool(args.get('show_pvalue_color'), bool(pathway_filter)),
                     fdr_threshold=float(args.get('fdr_threshold', 0.05)),
+                    pathway_filter=pathway_filter,
+                    pathway_match=args.get('pathway_match', 'contains'),
+                    include_nonsignificant_targets=self._ai_bool(args.get('include_nonsignificant_targets'), True),
                 )
             elif plot_type in ('ridge', 'ridge_plot', 'pvalue_ridge', 'ridge_pvalue'):
                 if 'Term' not in df.columns or 'NES' not in df.columns:
                     raise ValueError('Ridge Plot requires a GSEA result file with Term and NES columns.')
+                pathway_filter = (
+                    args.get('pathway_filter')
+                    or args.get('target_pathways')
+                    or args.get('pathway_names')
+                    or args.get('pathway_name')
+                )
                 fig = plot_ridge_cluster_style(
                     df,
                     output_path=output_path,
@@ -22547,6 +22797,8 @@ class GeneDiseaseApp(QMainWindow):
                     show_grid=self._ai_bool(args.get('show_grid'), True),
                     show_pvalue_color=self._ai_bool(args.get('show_pvalue_color'), False),
                     fdr_threshold=float(args.get('fdr_threshold', 0.05)),
+                    pathway_filter=pathway_filter,
+                    pathway_match=args.get('pathway_match', 'contains'),
                 )
             elif plot_type in ('functional_evidence_network', 'evidence_network', 'genemania_network', 'functional_relation_network'):
                 node_df = self._ai_optional_df_arg(args, state, 'node_file')
@@ -22717,6 +22969,8 @@ class GeneDiseaseApp(QMainWindow):
                     show_grid=self._ai_bool(args.get('show_grid'), True),
                     pvalue_data=self._ai_pvalue_map_from_arg(args, state),
                     fdr_threshold=float(args.get('fdr_threshold', 0.05)),
+                    pathway_filter=pathway_filter,
+                    pathway_match=pathway_match,
                 )
             elif plot_type in ('up_down_pathway', 'up-down_pathway', 'updown_pathway'):
                 if 'Term' not in df.columns or 'NES' not in df.columns:
@@ -22730,6 +22984,8 @@ class GeneDiseaseApp(QMainWindow):
                     show_grid=self._ai_bool(args.get('show_grid'), True),
                     pvalue_data=self._ai_pvalue_map_from_arg(args, state, key='gsea_file') or {},
                     fdr_threshold=float(args.get('fdr_threshold', 0.05)),
+                    pathway_filter=pathway_filter,
+                    pathway_match=pathway_match,
                 )
             elif plot_type in ('chord', 'chord_diagram'):
                 gene_pathways_map = self._ai_gene_pathways_map_from_df(df)
@@ -22749,15 +23005,23 @@ class GeneDiseaseApp(QMainWindow):
                     custom_title=title,
                     show_pvalue_colorbar=self._ai_bool(args.get('show_pvalue_color'), False),
                     fdr_threshold=float(args.get('fdr_threshold', 0.05)),
+                    pathway_filter=pathway_filter,
+                    pathway_match=pathway_match,
                 )
             elif plot_type in ('network_pathway', 'network_pathway_chart'):
                 if 'gene_name' not in df.columns or 'pathway' not in df.columns:
                     raise ValueError('Network Pathway Chart requires gene_name and pathway columns, or a GMT file.')
                 import networkx as nx
-                graph = self._build_network_pathway_graph(
+                network_df = filter_pathway_rows(
                     df,
-                    top_n=int(args.get('top_n', 20)),
-                    min_genes=int(args.get('min_genes', 2)),
+                    pathway_filter=pathway_filter,
+                    term_col='pathway',
+                    match_mode=pathway_match,
+                )
+                graph = self._build_network_pathway_graph(
+                    network_df,
+                    top_n=(int(network_df['pathway'].nunique()) if pathway_filter else int(args.get('top_n', 20))),
+                    min_genes=(1 if pathway_filter else int(args.get('min_genes', 2))),
                     min_common=int(args.get('min_common', 1)),
                 )
                 if not graph.nodes:
@@ -22835,9 +23099,15 @@ class GeneDiseaseApp(QMainWindow):
                     show_grid=self._ai_bool(args.get('show_grid'), True),
                 )
             elif plot_type in ('chord_chart',):
-                pathway_genes = self._ai_pathway_genes_from_df(
+                chord_chart_df = filter_pathway_rows(
                     df,
-                    max_pathways=args.get('max_pathways', args.get('top_n', 15)),
+                    pathway_filter=pathway_filter,
+                    term_col='pathway',
+                    match_mode=pathway_match,
+                )
+                pathway_genes = self._ai_pathway_genes_from_df(
+                    chord_chart_df,
+                    max_pathways=(None if pathway_filter else args.get('max_pathways', args.get('top_n', 15))),
                     max_genes=args.get('max_genes', 15),
                 )
                 fig = plot_chord_chart(
@@ -22848,6 +23118,8 @@ class GeneDiseaseApp(QMainWindow):
                     show_grid=self._ai_bool(args.get('show_grid'), True),
                     pvalue_data=self._ai_pvalue_map_from_arg(args, state),
                     fdr_threshold=float(args.get('fdr_threshold', 0.05)),
+                    pathway_filter=pathway_filter,
+                    pathway_match=pathway_match,
                 )
             elif plot_type in ('pie', 'pie_chart'):
                 pie_df = df.copy()
@@ -22924,6 +23196,8 @@ class GeneDiseaseApp(QMainWindow):
                 'log2fc_threshold': _num_arg('log2fc_threshold', 1.0, float),
                 'fdr_threshold': _num_arg('fdr_threshold', 0.05, float),
                 'score_threshold': _num_arg('score_threshold', 0.5, float),
+                'pathway_filter': pathway_filter,
+                'pathway_match': pathway_match,
                 'effective_args': self._sanitize_ai_reproducibility_obj(args),
             }
             with open(params_path, 'w', encoding='utf-8') as f:
@@ -22992,6 +23266,40 @@ class GeneDiseaseApp(QMainWindow):
                 if clean_genes:
                     f.write(f'{pathway}\t{pathway}\t' + '\t'.join(clean_genes) + '\n')
 
+    def _ai_builtin_go_gmt_file(self):
+        candidates = [
+            os.path.join(_PROJECT_ROOT, 'pathway_go.gmt'),
+            get_resource_path('pathway_go.gmt'),
+            get_resource_path(os.path.join('function', 'pathway_go.gmt')),
+        ]
+        seen = set()
+        for path in candidates:
+            norm = os.path.normpath(path)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            if os.path.exists(norm):
+                return norm
+        return ''
+
+    def _ai_write_gene_set_mapping_csv(self, gene_sets, output_path, source='GO'):
+        rows = []
+        for pathway, genes in gene_sets.items():
+            pathway_text = str(pathway).strip()
+            for gene in genes:
+                gene_text = str(gene).strip()
+                if gene_text and pathway_text:
+                    rows.append({
+                        'gene_name': gene_text,
+                        'pathway': pathway_text,
+                        'source': source,
+                    })
+        pd.DataFrame(rows, columns=['gene_name', 'pathway', 'source']).to_csv(
+            output_path,
+            index=False,
+            encoding='utf-8-sig'
+        )
+
     def _ai_find_column(self, df, candidates, fallback=None):
         lower_to_col = {str(col).lower(): col for col in df.columns}
         for candidate in candidates:
@@ -23017,10 +23325,140 @@ class GeneDiseaseApp(QMainWindow):
             pval_col = self._ai_find_column(df, ['pvalue', 'p_value', 'p-value', 'p.val', 'p_val', 'pval', 'P.Value', 'PValue', 'raw_pvalue', 'nominal_pvalue', 'p'])
         return gene_col, score_col, padj_col, pval_col
 
+    def _ai_target_pathway_values(self, args):
+        raw = (
+            args.get('target_pathways')
+            or args.get('pathway_filter')
+            or args.get('pathway_names')
+            or args.get('pathway_name')
+            or args.get('target_pathway')
+        )
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            values = re.split(r'[,;；，|\r\n]+', raw)
+        elif isinstance(raw, (list, tuple, set)):
+            values = list(raw)
+        else:
+            values = [raw]
+        return [str(value).strip() for value in values if str(value or '').strip()]
+
+    def _ai_enrichment_plot_types(self, args):
+        raw = args.get('plot_types') or args.get('pathway_plot_types') or args.get('plots')
+        if raw is None:
+            raw = ['bubble']
+        elif isinstance(raw, str):
+            raw = re.split(r'[,;；，|\s]+', raw)
+        normalized = []
+        aliases = {
+            'bubble_plot': 'bubble',
+            'bubble chart': 'bubble',
+            'ridge_plot': 'ridge',
+            'ridgeplot': 'ridge',
+            'ridgeline': 'ridge',
+        }
+        for item in raw:
+            key = str(item or '').strip().lower()
+            key = aliases.get(key, key)
+            if key in ('bubble', 'ridge') and key not in normalized:
+                normalized.append(key)
+        return normalized or ['bubble']
+
+    def _ai_generate_enrichment_plots(self, plot_df, task_dir, args, prefix, fdr_threshold, log):
+        target_pathways = self._ai_target_pathway_values(args)
+        pathway_match = str(args.get('pathway_match') or 'contains').strip().lower()
+        include_nonsignificant = self._ai_bool(args.get('include_nonsignificant_targets'), True)
+        plot_types = self._ai_enrichment_plot_types(args)
+        matched_df = filter_pathway_rows(
+            plot_df,
+            pathway_filter=target_pathways,
+            term_col='Term',
+            match_mode=pathway_match,
+        )
+        if target_pathways and (matched_df is None or matched_df.empty):
+            available = plot_df['Term'].dropna().astype(str).head(12).tolist() if 'Term' in plot_df.columns else []
+            examples = f" Available pathway examples: {', '.join(available)}." if available else ''
+            raise ValueError(
+                f"No pathway matched {target_pathways!r} using {pathway_match!r} matching.{examples}"
+            )
+
+        output_files = []
+        matched_pathways = (
+            matched_df['Term'].astype(str).tolist()
+            if target_pathways and matched_df is not None and 'Term' in matched_df.columns
+            else []
+        )
+        if target_pathways:
+            matched_path = os.path.join(task_dir, f'{prefix}_target_pathway_matches.csv')
+            matched_df.to_csv(matched_path, index=False, encoding='utf-8-sig')
+            output_files.append(matched_path)
+
+        file_stem = f'{prefix}_target_pathways' if target_pathways else prefix
+        for plot_type in plot_types:
+            output_path = os.path.join(task_dir, f'{file_stem}_{plot_type}.png')
+            try:
+                if plot_type == 'bubble':
+                    fig = plot_bubble(
+                        plot_df,
+                        output_path=output_path,
+                        top_n=int(args.get('top_n', 20)),
+                        pvalue_threshold=fdr_threshold,
+                        nes_threshold=float(args.get('nes_threshold', 0)),
+                        custom_title=(
+                            args.get('bubble_title')
+                            or args.get('title')
+                            or (None if target_pathways else f'{prefix.upper()} Enrichment Bubble Plot')
+                        ),
+                        show_grid=True,
+                        show_pvalue_color=self._ai_bool(args.get('show_pvalue_color'), bool(target_pathways)),
+                        fdr_threshold=fdr_threshold,
+                        pathway_filter=target_pathways,
+                        pathway_match=pathway_match,
+                        include_nonsignificant_targets=include_nonsignificant,
+                    )
+                else:
+                    fig = plot_ridge_cluster_style(
+                        plot_df,
+                        output_path=output_path,
+                        top_n=int(args.get('top_n', 20)),
+                        custom_title=(
+                            args.get('ridge_title')
+                            or args.get('title')
+                            or (None if target_pathways else f'{prefix.upper()} Enrichment Ridge Plot')
+                        ),
+                        show_grid=True,
+                        show_pvalue_color=self._ai_bool(args.get('show_pvalue_color'), bool(target_pathways)),
+                        fdr_threshold=fdr_threshold,
+                        pathway_filter=target_pathways,
+                        pathway_match=pathway_match,
+                    )
+                if fig is None:
+                    message = f'{plot_type.title()} plot had no rows after pathway/threshold filtering.'
+                    if target_pathways:
+                        raise ValueError(message)
+                    log(f'{message} Plot skipped.')
+                    continue
+                output_files.append(output_path)
+                plt.close(fig)
+            except Exception as e:
+                if target_pathways:
+                    raise
+                log(f'{plot_type.title()} plot skipped: {e}')
+
+        return output_files, matched_pathways, plot_types
+
     def _ai_tool_run_pathway_enrichment(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
         file_path, df, source_files = self._prepare_ai_agent_table_input(args.get('file_path'), state, log)
         task_dir = state['task_dir']
+        base_task_dir = task_dir
+        output_subdir = str(args.get('output_subdir') or args.get('subdir') or '').strip()
+        explicit_output_dir = str(args.get('output_dir') or '').strip()
+        if explicit_output_dir:
+            task_dir = os.path.normpath(explicit_output_dir)
+        elif output_subdir:
+            task_dir = os.path.join(base_task_dir, self._safe_ai_filename(output_subdir))
+        os.makedirs(task_dir, exist_ok=True)
 
         # Keep Agent execution on the same pathway as the GUI Gene Set Enrichment page.
         # The Agent only prepares file/parameter input, then delegates the GSEA algorithm
@@ -23043,16 +23481,77 @@ class GeneDiseaseApp(QMainWindow):
 
         gmt_file = args.get('gmt_file') or args.get('gene_set_file') or args.get('pathway_file')
         gene_sets_source = ''
+        gene_set_kind = 'custom'
+        gene_set_aux_files = []
+        gene_set_source_arg = str(args.get('gene_set_source') or args.get('gene_set_library') or args.get('library') or args.get('ontology') or '').strip().lower()
+        use_go_gene_sets = (
+            self._ai_bool(args.get('include_go'), False)
+            or 'go' in gene_set_source_arg
+            or 'gene ontology' in gene_set_source_arg
+        )
         if gmt_file:
             if not os.path.exists(gmt_file):
                 raise ValueError(f'GMT file does not exist: {gmt_file}')
             pathway_sets = self._ai_read_gmt_gene_sets(gmt_file)
             gene_sets_source = gmt_file
+            gene_set_kind = 'custom_gmt'
+        elif use_go_gene_sets:
+            pathway_sets = {}
+            local_go_gmt = self._ai_builtin_go_gmt_file()
+            if local_go_gmt:
+                try:
+                    pathway_sets = self._ai_read_gmt_gene_sets(local_go_gmt)
+                except Exception as e:
+                    pathway_sets = {}
+                    if log:
+                        log(f'Local GO GMT read skipped: {e}')
+            if pathway_sets:
+                gmt_file = os.path.join(task_dir, 'gene_go_mapping.gmt')
+                self._ai_write_gmt_gene_sets(pathway_sets, gmt_file)
+                go_csv = os.path.join(task_dir, 'gene_go_mapping.csv')
+                self._ai_write_gene_set_mapping_csv(pathway_sets, go_csv, source='GO')
+                gene_sets_source = f'Built-in local GO gene sets ({local_go_gmt})'
+                gene_set_kind = 'GO'
+                gene_set_aux_files = [go_csv, gmt_file]
+            else:
+                go_result = self._ai_query_go_pathways_for_genes(
+                    analysis_data['gene_name'].tolist(),
+                    args.get('species') or 'Human',
+                    task_dir,
+                    log,
+                )
+                pathway_sets = {
+                    pathway: [str(gene).strip() for gene in genes if str(gene).strip()]
+                    for pathway, genes in (go_result.get('pathway_map') or {}).items()
+                }
+                pathway_sets = {pathway: genes for pathway, genes in pathway_sets.items() if genes}
+                gmt_file = go_result.get('gmt') or os.path.join(task_dir, 'gene_go_mapping.gmt')
+                gene_sets_source = 'Built-in GO annotations from Gene Set Annotation query'
+                gene_set_kind = 'GO'
+                gene_set_aux_files = [item for item in [go_result.get('csv'), go_result.get('gmt')] if item]
+            pathway_gene_names = {gene for genes in pathway_sets.values() for gene in genes}
+            ranked_gene_names = set(analysis_data['gene_name'].astype(str))
+            if pathway_gene_names and ranked_gene_names.isdisjoint(pathway_gene_names):
+                try:
+                    from function.gene_id_converter import convert_ensg_to_gene_names
+                    converted_names = convert_ensg_to_gene_names(analysis_data['gene_name'].astype(str).tolist())
+                    aligned_data = analysis_data.copy()
+                    aligned_data['gene_name'] = [str(item).strip() for item in converted_names]
+                    aligned_data = aligned_data[aligned_data['gene_name'] != '']
+                    aligned_gene_names = set(aligned_data['gene_name'].astype(str))
+                    if aligned_gene_names & pathway_gene_names:
+                        analysis_data = aligned_data
+                    elif log:
+                        log('GO GSEA identifier alignment found no overlap after ENSG-to-symbol conversion.')
+                except Exception as e:
+                    if log:
+                        log(f'GO GSEA identifier alignment skipped: {e}')
         else:
             pathway_sets = self._ai_builtin_kegg_gene_sets()
             gmt_file = os.path.join(task_dir, 'gene_sets_used_builtin_human_kegg.gmt')
             self._ai_write_gmt_gene_sets(pathway_sets, gmt_file)
             gene_sets_source = 'Built-in human KEGG gene sets'
+            gene_set_kind = 'KEGG'
         if not pathway_sets:
             raise ValueError('No pathway gene sets were available for GSEA.')
 
@@ -23126,25 +23625,20 @@ class GeneDiseaseApp(QMainWindow):
             threshold_desc = self._format_pathway_threshold_desc(threshold_metric, fdr_threshold, method_key='gsva')
 
             output_files = [input_csv, gmt_file, result_csv, result_xlsx, significant_csv, plotting_csv, plotting_xlsx]
+            for aux_file in gene_set_aux_files:
+                if aux_file and aux_file not in output_files:
+                    output_files.insert(1, aux_file)
             if len(source_files) > 1:
                 output_files.insert(0, file_path)
-            bubble_path = os.path.join(task_dir, 'gsva_bubble.png')
-            try:
-                fig = plot_bubble(
-                    plot_df,
-                    output_path=bubble_path,
-                    top_n=int(args.get('top_n', 20)),
-                    pvalue_threshold=fdr_threshold,
-                    nes_threshold=float(args.get('nes_threshold', 0)),
-                    custom_title=args.get('title', 'GSVA Enrichment Bubble Plot'),
-                    show_grid=True,
-                    fdr_threshold=fdr_threshold,
-                )
-                if fig is not None:
-                    output_files.append(bubble_path)
-                    plt.close(fig)
-            except Exception as e:
-                log(f'Bubble plot skipped: {e}')
+            plot_files, matched_pathways, generated_plot_types = self._ai_generate_enrichment_plots(
+                plot_df,
+                task_dir,
+                args,
+                prefix='gsva',
+                fdr_threshold=fdr_threshold,
+                log=log,
+            )
+            output_files.extend(path for path in plot_files if path not in output_files)
 
             for root, _, files in os.walk(gsva_dir):
                 for name in files:
@@ -23172,6 +23666,9 @@ class GeneDiseaseApp(QMainWindow):
                     'total_input_genes': int(len(analysis_data)),
                     'total_pathways': int(len(results)),
                     'significant_pathways': int(len(sig_df)),
+                    'target_pathways': self._ai_target_pathway_values(args),
+                    'matched_pathways': matched_pathways,
+                    'generated_plot_types': generated_plot_types,
                     'effective_args': self._sanitize_ai_reproducibility_obj(args),
                 }
                 with open(params_path, 'w', encoding='utf-8') as f:
@@ -23184,8 +23681,9 @@ class GeneDiseaseApp(QMainWindow):
             except Exception as e:
                 log(f'Pathway enrichment parameter record skipped: {e}')
 
+            target_summary = f' Requested pathway matches: {len(matched_pathways)}.' if self._ai_target_pathway_values(args) else ''
             return {
-                'message': f'GSVA/ssGSEA completed with the same Gene Set Enrichment implementation using {gene_sets_source}. Total pathways: {len(results)}; selected by {threshold_desc}: {len(sig_df)}.',
+                'message': f'GSVA/ssGSEA completed with the same Gene Set Enrichment implementation using {gene_sets_source}. Total pathways: {len(results)}; selected by {threshold_desc}: {len(sig_df)}.{target_summary}',
                 'files': output_files,
                 'state_updates': {
                     'last_enrichment_result': plotting_csv,
@@ -23193,6 +23691,8 @@ class GeneDiseaseApp(QMainWindow):
                     'last_table_file': result_csv,
                     'last_input_files': source_files,
                     'last_plot_files': [p for p in output_files if p.lower().endswith(('.png', '.pdf', '.svg'))],
+                    'last_go_mapping': gene_set_aux_files[0] if gene_set_kind == 'GO' and gene_set_aux_files else state.get('last_go_mapping', ''),
+                    'last_go_gmt': gmt_file if gene_set_kind == 'GO' else state.get('last_go_gmt', ''),
                 },
             }
 
@@ -23293,6 +23793,9 @@ class GeneDiseaseApp(QMainWindow):
             input_csv, gmt_file, result_csv, result_xlsx, significant_csv,
             plotting_csv, plotting_xlsx, gsea_txt, gsea_filtered_txt
         ]
+        for aux_file in gene_set_aux_files:
+            if aux_file and aux_file not in output_files:
+                output_files.insert(1, aux_file)
         if len(source_files) > 1:
             output_files.insert(0, file_path)
         if result_df.empty:
@@ -23301,23 +23804,15 @@ class GeneDiseaseApp(QMainWindow):
             sig_df = result_df[pd.to_numeric(result_df['fdr'], errors='coerce') <= fdr_threshold].copy()
         sig_df.to_csv(significant_csv, index=False, encoding='utf-8-sig')
 
-        bubble_path = os.path.join(task_dir, 'gsea_bubble.png')
-        try:
-            fig = plot_bubble(
-                plot_df,
-                output_path=bubble_path,
-                top_n=int(args.get('top_n', 20)),
-                pvalue_threshold=fdr_threshold,
-                nes_threshold=float(args.get('nes_threshold', 0)),
-                custom_title=args.get('title', 'GSEA Enrichment Bubble Plot'),
-                show_grid=True,
-                fdr_threshold=fdr_threshold,
-            )
-            if fig is not None:
-                output_files.append(bubble_path)
-                plt.close(fig)
-        except Exception as e:
-            log(f'Bubble plot skipped: {e}')
+        plot_files, matched_pathways, generated_plot_types = self._ai_generate_enrichment_plots(
+            plot_df,
+            task_dir,
+            args,
+            prefix='gsea',
+            fdr_threshold=fdr_threshold,
+            log=log,
+        )
+        output_files.extend(path for path in plot_files if path not in output_files)
 
         for root, _, files in os.walk(gsea_dir):
             for name in files:
@@ -23346,6 +23841,9 @@ class GeneDiseaseApp(QMainWindow):
                 'total_input_genes': int(len(analysis_data)),
                 'total_pathways': int(len(results)),
                 'significant_pathways': int(len(significant_pathways)),
+                'target_pathways': self._ai_target_pathway_values(args),
+                'matched_pathways': matched_pathways,
+                'generated_plot_types': generated_plot_types,
                 'effective_args': self._sanitize_ai_reproducibility_obj(args),
             }
             with open(params_path, 'w', encoding='utf-8') as f:
@@ -23358,8 +23856,9 @@ class GeneDiseaseApp(QMainWindow):
         except Exception as e:
             log(f'Pathway enrichment parameter record skipped: {e}')
 
+        target_summary = f' Requested pathway matches: {len(matched_pathways)}.' if self._ai_target_pathway_values(args) else ''
         return {
-            'message': f'GSEA enrichment completed with the same Gene Set Enrichment implementation using {gene_sets_source}. Total pathways: {len(results)}; significant at FDR <= {fdr_threshold}: {len(significant_pathways)}.',
+            'message': f'GSEA enrichment completed with the same Gene Set Enrichment implementation using {gene_sets_source}. Total pathways: {len(results)}; significant at FDR <= {fdr_threshold}: {len(significant_pathways)}.{target_summary}',
             'files': output_files,
             'state_updates': {
                 'last_enrichment_result': plotting_csv,
@@ -23367,6 +23866,8 @@ class GeneDiseaseApp(QMainWindow):
                 'last_table_file': result_csv,
                 'last_input_files': source_files,
                 'last_plot_files': [p for p in output_files if p.lower().endswith(('.png', '.pdf', '.svg'))],
+                'last_go_mapping': gene_set_aux_files[0] if gene_set_kind == 'GO' and gene_set_aux_files else state.get('last_go_mapping', ''),
+                'last_go_gmt': gmt_file if gene_set_kind == 'GO' else state.get('last_go_gmt', ''),
             },
         }
 
@@ -24054,7 +24555,7 @@ def custom_plot(inputs, params, output):
                 else:
                     completed.append('已检查输入表结构，并记录列名、数据类型和预览行，方便复查 Agent 为什么选择这些步骤。')
             if has_pvalue:
-                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'auto'
+                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'not recorded'
                 test_group = pvalue.get('test_group') or ''
                 control_group = pvalue.get('control_group') or ''
                 contrast = f'{test_group} vs {control_group}' if test_group or control_group else '自动识别的比较组'
@@ -24090,7 +24591,7 @@ def custom_plot(inputs, params, output):
                 else:
                     completed.append('The input table structure was inspected and recorded for review.')
             if has_pvalue:
-                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'auto'
+                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'not recorded'
                 test_group = pvalue.get('test_group') or ''
                 control_group = pvalue.get('control_group') or ''
                 contrast = f'{test_group} vs {control_group}' if test_group or control_group else 'the inferred comparison'
@@ -24193,7 +24694,7 @@ def custom_plot(inputs, params, output):
                     condition_counts.append(f'{group}({count})')
             if prefer_cn:
                 mode = pvalue.get('analysis_mode') or 'unknown'
-                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'auto'
+                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'not recorded'
                 lines.append(f'差异分析模式：{mode}；使用方法：{method}。')
                 if pvalue.get('control_group') or pvalue.get('test_group'):
                     lines.append(f'对比方向：{pvalue.get("test_group", "")} vs {pvalue.get("control_group", "")}；log2FC 按这个方向解释。')
@@ -24212,7 +24713,7 @@ def custom_plot(inputs, params, output):
                     lines.append('大表格默认优先输出 CSV 和可读参数文本；Excel 未强制写出，以降低内存和卡退风险。')
             else:
                 mode = pvalue.get('analysis_mode') or 'unknown'
-                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'auto'
+                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'not recorded'
                 lines.append(f'Differential-analysis mode: {mode}; selected method: {method}.')
                 if pvalue.get('control_group') or pvalue.get('test_group'):
                     lines.append(f'Contrast direction: {pvalue.get("test_group", "")} vs {pvalue.get("control_group", "")}; log2FC should be interpreted in that direction.')
@@ -24358,7 +24859,7 @@ def custom_plot(inputs, params, output):
                 lines.append('分析专家：已完成输入文件合并、表结构检查和数据尺度判断；当前还没有进入会改变结论的统计步骤。')
                 lines.append('交互专家：现在暂停不是任务完成，而是在等待会影响结果的关键参数。请直接回复 data_scale=log2、data_scale=normalized_unlogged 或 data_scale=raw_count；如果推断分组正确，也可以补 allow_inferred_groups=true。')
             elif has_pvalue:
-                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'auto'
+                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'not recorded'
                 scale = pvalue.get('data_scale') or self._ai_expression_scale_label_for_record(pvalue.get('detected_profile') or {}, pvalue.get('is_log2'))
                 lines.append(f'分析专家：已按 Data Matrix Analysis 的统计流程完成差异分析，方法={method}，data_scale={scale}，主结果为 pvalue_result.csv。')
                 if pvalue.get('test_group') or pvalue.get('control_group'):
@@ -24381,7 +24882,7 @@ def custom_plot(inputs, params, output):
                 lines.append('Analysis role: input merge, table inspection, and data-scale profiling are complete; statistical steps that could change conclusions have not run yet.')
                 lines.append('Interaction role: the Agent is waiting for a result-changing choice. Reply with data_scale=log2, data_scale=normalized_unlogged, or data_scale=raw_count; add allow_inferred_groups=true if inferred groups are correct.')
             elif has_pvalue:
-                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'auto'
+                method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'not recorded'
                 scale = pvalue.get('data_scale') or self._ai_expression_scale_label_for_record(pvalue.get('detected_profile') or {}, pvalue.get('is_log2'))
                 lines.append(f'Analysis role: differential analysis ran through the Data Matrix Analysis workflow with method={method}, data_scale={scale}; the main table is pvalue_result.csv.')
                 if pvalue.get('test_group') or pvalue.get('control_group'):
@@ -25557,13 +26058,13 @@ def custom_plot(inputs, params, output):
             'raw_data_test_method': {
                 'filename': 'ai_guide_raw_data_test_method.png',
                 'title': 'Data Matrix Analysis: statistical method',
-                'subtitle': 'Select DESeq2, t-test, paired tests, ANOVA, or non-parametric tests according to the data.',
-                'caption_cn': 'Raw Data 统计方法区：根据 raw count、log2/normalized 数据、配对设计或多组比较选择合适方法。',
-                'caption_en': 'Raw Data statistical-method area for choosing DESeq2, t-tests, ANOVA, or non-parametric methods.',
+                'subtitle': 'Use DESeq2 for raw counts and limma-style for normalized two-group expression; explicit alternatives remain available.',
+                'caption_cn': 'Data Matrix Analysis 统计方法区：raw counts 默认使用 DESeq2，标准化两组表达数据默认使用 limma-style。',
+                'caption_en': 'Data Matrix Analysis statistical-method area with DESeq2 and limma-style scale-aware defaults.',
                 'widget': 'page2_test_method_group',
-                'keywords': ['method', 'deseq', 't-test', 'anova', 'wilcoxon', 'kruskal', '统计方法', '检验方法', '方法'],
-                'steps': ['Raw RNA-seq counts usually use DESeq2.', 'Normalized/log-scale two-group data use t-test, paired test, or non-parametric test as appropriate.', 'Multi-group data use ANOVA/Welch/Kruskal plus post-hoc tests.'],
-                'steps_cn': ['raw count RNA-seq 通常选择 DESeq2。', '标准化或 log2 数据按设计选择 t-test、配对检验或非参数检验。', '多组数据选择 ANOVA/Welch/Kruskal 及对应事后检验。'],
+                'keywords': ['method', 'deseq', 'limma', 't-test', 'anova', 'wilcoxon', 'kruskal', '统计方法', '检验方法', '方法'],
+                'steps': ['Raw RNA-seq counts default to DESeq2.', 'Normalized/log-scale two-group data default to the limma-style linear model with empirical Bayes moderation.', 'Explicit t-test, paired, non-parametric, and multi-group alternatives remain available.'],
+                'steps_cn': ['raw count RNA-seq 默认使用 DESeq2。', '标准化或 log2 两组表达数据默认使用带经验贝叶斯调节的 limma-style 线性模型。', '仍可显式选择 t-test、配对检验、非参数检验和多组检验。'],
             },
             'raw_data_batch': {
                 'filename': 'ai_guide_raw_data_batch.png',
@@ -32972,6 +33473,14 @@ def custom_plot(inputs, params, output):
         self.vis_bubble_nes.setSingleStep(0.5)
         self.vis_bubble_nes.setValue(0)
         bubble_param_layout.addWidget(self.vis_bubble_nes, 1, 1)
+        bubble_param_layout.addWidget(QLabel('Target Pathway(s):'), 1, 2)
+        self.vis_bubble_pathway_filter = QLineEdit('')
+        self.vis_bubble_pathway_filter.setPlaceholderText('e.g. cell cycle; apoptosis')
+        self.vis_bubble_pathway_filter.setToolTip(
+            'Optional case-insensitive pathway name filter. Separate multiple names with commas or semicolons. '
+            'Matched pathways are kept even above the FDR threshold so their original FDR can still be inspected.'
+        )
+        bubble_param_layout.addWidget(self.vis_bubble_pathway_filter, 1, 3)
         
         # 添加颜色选择功能
         bubble_param_layout.addWidget(QLabel('Up-regulated Color:'), 2, 0)
@@ -33342,6 +33851,11 @@ def custom_plot(inputs, params, output):
         pv_color_pw_layout.addStretch()
         self.vis_pathway_pv_color_container.setVisible(False)
         pathway_param_layout.addWidget(self.vis_pathway_pv_color_container, 9, 0, 1, 4)
+        pathway_param_layout.addWidget(QLabel('Target Pathways:'), 10, 0)
+        self.vis_pathway_pathway_filter = QLineEdit()
+        self.vis_pathway_pathway_filter.setPlaceholderText('e.g. cell cycle; apoptosis')
+        self.vis_pathway_pathway_filter.setToolTip('Search one or more pathway names; separate multiple terms with commas or semicolons. Matching is case-insensitive.')
+        pathway_param_layout.addWidget(self.vis_pathway_pathway_filter, 10, 1, 1, 3)
         pathway_layout.addWidget(pathway_param_group)
         
         # === Size and Text Settings ===
@@ -33638,6 +34152,14 @@ def custom_plot(inputs, params, output):
         self.vis_ridge_log2fc = QLineEdit('1.0')
         self.vis_ridge_log2fc.setFixedWidth(100)
         ridge_param_layout.addWidget(self.vis_ridge_log2fc, 1, 1)
+        ridge_param_layout.addWidget(QLabel('Target Pathway(s):'), 1, 2)
+        self.vis_ridge_pathway_filter = QLineEdit('')
+        self.vis_ridge_pathway_filter.setPlaceholderText('e.g. cell cycle; apoptosis')
+        self.vis_ridge_pathway_filter.setToolTip(
+            'Optional case-insensitive pathway name filter. Separate multiple names with commas or semicolons. '
+            'Matched pathways are kept even above the FDR threshold so their original FDR can still be inspected.'
+        )
+        ridge_param_layout.addWidget(self.vis_ridge_pathway_filter, 1, 3)
         
         # 添加颜色选择功能
         ridge_param_layout.addWidget(QLabel('Up-regulated Color:'), 2, 0)
@@ -34030,6 +34552,11 @@ def custom_plot(inputs, params, output):
         pv_color_udp_layout.addStretch()
         self.vis_up_down_pathway_pv_color_container.setVisible(False)
         up_down_pathway_param_layout.addWidget(self.vis_up_down_pathway_pv_color_container, 7, 0, 1, 4)
+        up_down_pathway_param_layout.addWidget(QLabel('Target Pathways:'), 8, 0)
+        self.vis_up_down_pathway_pathway_filter = QLineEdit()
+        self.vis_up_down_pathway_pathway_filter.setPlaceholderText('e.g. cell cycle; apoptosis')
+        self.vis_up_down_pathway_pathway_filter.setToolTip('Search one or more pathway names; separate multiple terms with commas or semicolons. Matching is case-insensitive.')
+        up_down_pathway_param_layout.addWidget(self.vis_up_down_pathway_pathway_filter, 8, 1, 1, 3)
         up_down_pathway_layout.addWidget(up_down_pathway_param_group)
         
         # === Size and Text Settings ===
@@ -34333,6 +34860,11 @@ def custom_plot(inputs, params, output):
         pv_color_cd_layout.addStretch()
         self.vis_chord_pv_color_container.setVisible(False)
         chord_param_layout.addWidget(self.vis_chord_pv_color_container, 4, 0, 1, 4)
+        chord_param_layout.addWidget(QLabel('Target Pathways:'), 5, 0)
+        self.vis_chord_pathway_filter = QLineEdit()
+        self.vis_chord_pathway_filter.setPlaceholderText('e.g. cell cycle; apoptosis')
+        self.vis_chord_pathway_filter.setToolTip('Search one or more pathway names; separate multiple terms with commas or semicolons. Matching is case-insensitive.')
+        chord_param_layout.addWidget(self.vis_chord_pathway_filter, 5, 1, 1, 3)
         
         chord_layout.addWidget(chord_param_group)
         
@@ -34605,6 +35137,11 @@ def custom_plot(inputs, params, output):
         pv_color_np_layout.addStretch()
         self.vis_network_pathway_pv_color_container.setVisible(False)
         network_pathway_param_layout.addWidget(self.vis_network_pathway_pv_color_container, 7, 0, 1, 4)
+        network_pathway_param_layout.addWidget(QLabel('Target Pathways:'), 8, 0)
+        self.vis_network_pathway_pathway_filter = QLineEdit()
+        self.vis_network_pathway_pathway_filter.setPlaceholderText('e.g. cell cycle; apoptosis')
+        self.vis_network_pathway_pathway_filter.setToolTip('Search one or more pathway names; separate multiple terms with commas or semicolons. Matching is case-insensitive.')
+        network_pathway_param_layout.addWidget(self.vis_network_pathway_pathway_filter, 8, 1, 1, 3)
         network_pathway_layout.addWidget(network_pathway_param_group)
         
         # === Size and Text Settings for Network Pathway ===
@@ -35260,6 +35797,11 @@ def custom_plot(inputs, params, output):
         self.vis_cc_custom_title = QLineEdit('')
         self.vis_cc_custom_title.setPlaceholderText('Leave empty to use default title')
         cc_param_layout.addWidget(self.vis_cc_custom_title, 2, 1, 1, 3)
+        cc_param_layout.addWidget(QLabel('Target Pathways:'), 3, 0)
+        self.vis_cc_pathway_filter = QLineEdit()
+        self.vis_cc_pathway_filter.setPlaceholderText('e.g. cell cycle; apoptosis')
+        self.vis_cc_pathway_filter.setToolTip('Search one or more pathway names; separate multiple terms with commas or semicolons. Matching is case-insensitive.')
+        cc_param_layout.addWidget(self.vis_cc_pathway_filter, 3, 1, 1, 3)
         
         chord_chart_layout.addWidget(cc_param_group)
         
@@ -36003,8 +36545,11 @@ def custom_plot(inputs, params, output):
 
         self.vis_composer_info = QLabel(
             'Combine charts generated by this software into one figure. '
-            'Editable .mplfig sources keep native chart objects; PDFs are imported as editable components when stable, '
-            'and very complex PDFs are kept as page images to preserve layout.'
+            'Editable .mplfig sources keep native chart objects. Grouped PDF panels use page images only for preview; '
+            'PDF export copies their original text and paths as vector objects instead of flattening them. '
+            'PNG/JPG panels remain raster because the source files contain no vector objects. '
+            'Drag inside a panel to move the whole panel; drag an edge or corner to resize it. '
+            'The mouse wheel does not resize panels.'
         )
         self.vis_composer_info.setWordWrap(True)
         self.set_label_style(self.vis_composer_info, is_instruction=True)
@@ -37810,13 +38355,73 @@ def custom_plot(inputs, params, output):
         ax._vis_pdf_component_patch_count = 0
         return fig
 
-    def _load_composer_sources_for_build(self):
+    def _close_composer_source_figures(self, figures=None):
+        """Release temporary source figures after their artists are composed."""
+        figures = list(figures if figures is not None else getattr(self, 'vis_composer_figures', []))
+        current_figure = getattr(self, '_vis_current_figure', None)
+        for source_fig in figures:
+            if source_fig is None or source_fig is current_figure:
+                continue
+            try:
+                plt.close(source_fig)
+            except Exception:
+                pass
+        self.vis_composer_figures = []
+
+    def _create_composer_vector_export_placeholder(self, entry):
+        """Create a lightweight correctly proportioned stand-in for a PDF page."""
+        source_path = str(entry.get('path', '') or '')
+        if not source_path or not os.path.isfile(source_path):
+            return None
+        page_size = entry.get('_composer_pdf_page_size')
+        try:
+            if not page_size:
+                try:
+                    import pymupdf as fitz
+                except Exception:
+                    import fitz
+                with fitz.open(source_path) as document:
+                    if document.page_count < 1:
+                        return None
+                    page_rect = document.load_page(0).rect
+                    page_size = (float(page_rect.width), float(page_rect.height))
+                entry['_composer_pdf_page_size'] = page_size
+            width, height = (float(value) for value in page_size)
+            if width <= 0 or height <= 0:
+                return None
+            placeholder = plt.figure(
+                figsize=(width / 72.0, height / 72.0),
+                dpi=72,
+                facecolor='none',
+            )
+            placeholder._vis_preserve_size = True
+            placeholder._vis_skip_auto_layout = True
+            placeholder._vis_composer_vector_export_placeholder = True
+            return placeholder
+        except Exception as e:
+            print(f"Vector PDF placeholder failed, using regular preview import: {e}")
+            return None
+
+    def _load_composer_sources_for_build(self, vector_pdf_export=False):
         import io
         from PIL import Image
 
+        self._close_composer_source_figures()
         images = []
         figures = []
         for entry in self.vis_composer_entries:
+            if (
+                vector_pdf_export
+                and entry.get('source_type') == 'pdf_components'
+                and entry.get('pdf_import_mode') != 'released'
+                and not entry.get('pdf_group_image_bytes')
+                and os.path.splitext(str(entry.get('path', '') or ''))[1].lower() == '.pdf'
+            ):
+                placeholder = self._create_composer_vector_export_placeholder(entry)
+                if placeholder is not None:
+                    images.append(None)
+                    figures.append(placeholder)
+                    continue
             if entry.get('source_type') == 'pdf_components' and entry.get('pdf_import_mode') != 'released':
                 group_image = entry.get('pdf_group_image_bytes')
                 if group_image:
@@ -37843,7 +38448,8 @@ def custom_plot(inputs, params, output):
         self.vis_composer_figures = figures
         return images, figures
 
-    def _build_composer_figure(self, include_helpers=False, reset_layout=False):
+    def _build_composer_figure(self, include_helpers=False, reset_layout=False,
+                               vector_pdf_export=False):
         if not self.vis_composer_entries:
             return None
 
@@ -37854,27 +38460,49 @@ def custom_plot(inputs, params, output):
             rows = needed_rows
             self.vis_composer_rows_spin.setValue(rows)
 
-        images, panel_figures = self._load_composer_sources_for_build()
-        panel_rects = None if reset_layout else self._get_composer_panel_rects()
-        fig = compose_image_panels(
-            images,
-            grid=(rows, cols),
-            panel_rects=panel_rects,
-            panel_figures=panel_figures,
-            panel_labels=[entry.get('label', '') for entry in self.vis_composer_entries],
-            panel_label_positions=[self._composer_entry_label_position(entry) for entry in self.vis_composer_entries],
-            panel_titles=[entry.get('title', '') for entry in self.vis_composer_entries],
-            figure_title=self.vis_composer_title_edit.text().strip() or None,
-            footer_text=self.vis_composer_footer_edit.text().strip() or None,
-            show_panel_labels=self.vis_composer_show_labels.isChecked(),
-            panel_label_fontsize=self.vis_composer_label_font_spin.value(),
-            panel_title_fontsize=self.vis_composer_panel_title_font_spin.value(),
-            figure_title_fontsize=self.vis_composer_title_font_spin.value(),
-            footer_fontsize=self.vis_composer_footer_font_spin.value(),
-            horizontal_spacing=self.vis_composer_hgap_spin.value(),
-            vertical_spacing=self.vis_composer_vgap_spin.value(),
+        images, panel_figures = self._load_composer_sources_for_build(
+            vector_pdf_export=vector_pdf_export,
         )
+        panel_rects = None if reset_layout else self._get_composer_panel_rects()
+        try:
+            fig = compose_image_panels(
+                images,
+                grid=(rows, cols),
+                panel_rects=panel_rects,
+                panel_figures=panel_figures,
+                panel_labels=[entry.get('label', '') for entry in self.vis_composer_entries],
+                panel_label_positions=[self._composer_entry_label_position(entry) for entry in self.vis_composer_entries],
+                panel_titles=[entry.get('title', '') for entry in self.vis_composer_entries],
+                figure_title=self.vis_composer_title_edit.text().strip() or None,
+                footer_text=self.vis_composer_footer_edit.text().strip() or None,
+                show_panel_labels=self.vis_composer_show_labels.isChecked(),
+                panel_label_fontsize=self.vis_composer_label_font_spin.value(),
+                panel_title_fontsize=self.vis_composer_panel_title_font_spin.value(),
+                figure_title_fontsize=self.vis_composer_title_font_spin.value(),
+                footer_fontsize=self.vis_composer_footer_font_spin.value(),
+                horizontal_spacing=self.vis_composer_hgap_spin.value(),
+                vertical_spacing=self.vis_composer_vgap_spin.value(),
+            )
+        finally:
+            self._close_composer_source_figures(panel_figures)
+            self.vis_composer_images = []
         if fig:
+            vector_pdf_sources = []
+            for panel_index, entry in enumerate(self.vis_composer_entries):
+                source_path = str(entry.get('path', '') or '')
+                if (
+                    entry.get('source_type') == 'pdf_components'
+                    and entry.get('pdf_import_mode') != 'released'
+                    and not entry.get('pdf_group_image_bytes')
+                    and os.path.splitext(source_path)[1].lower() == '.pdf'
+                    and os.path.isfile(source_path)
+                ):
+                    vector_pdf_sources.append({
+                        'index': panel_index,
+                        'path': os.path.abspath(source_path),
+                        'page_number': 0,
+                    })
+            fig._vis_composer_vector_pdf_sources = tuple(vector_pdf_sources)
             self._store_composer_rects_from_fig(fig)
             if include_helpers:
                 self._apply_composer_helpers_to_figure(fig)
@@ -38548,6 +39176,15 @@ def custom_plot(inputs, params, output):
             fig.set_size_inches((canvas_width * ratio) / dpi,
                                 (canvas_height * ratio) / dpi,
                                 forward=False)
+            if getattr(fig, '_vis_is_composer_figure', False):
+                for panel_ax in getattr(fig, '_vis_composer_axes', []):
+                    panel_index = getattr(panel_ax, '_vis_composer_index', None)
+                    if panel_index is not None:
+                        update_composer_panel_children(
+                            fig,
+                            panel_index,
+                            tuple(panel_ax.get_position().bounds),
+                        )
             return True
         except Exception:
             return False
@@ -39470,8 +40107,15 @@ def custom_plot(inputs, params, output):
             try:
                 width, height = fig.get_size_inches()
                 area = max(float(width) * float(height), 1.0)
-                max_pixels = 80_000_000
-                min_dpi = 450
+                if getattr(fig, '_vis_is_composer_figure', False):
+                    # Large multi-panel canvases can otherwise exceed several
+                    # hundred MB during PNG/JPEG encoding.  Source raster
+                    # panels gain no detail from that extra interpolation.
+                    max_pixels = 30_000_000
+                    min_dpi = 72
+                else:
+                    max_pixels = 80_000_000
+                    min_dpi = 450
                 if area * save_dpi * save_dpi > max_pixels:
                     save_dpi = max(min_dpi, int((float(max_pixels) / area) ** 0.5))
             except Exception:
@@ -39511,7 +40155,14 @@ def custom_plot(inputs, params, output):
             if export_size_inches is not None:
                 original_size_inches = tuple(fig.get_size_inches())
                 fig.set_size_inches(*export_size_inches, forward=False)
-            save_figure_with_editable_text(fig, file_path, **save_kwargs)
+            if (
+                file_ext == '.pdf'
+                and getattr(fig, '_vis_is_composer_figure', False)
+                and getattr(fig, '_vis_composer_vector_pdf_sources', ())
+            ):
+                save_composer_vector_pdf(fig, file_path, **save_kwargs)
+            else:
+                save_figure_with_editable_text(fig, file_path, **save_kwargs)
         finally:
             if original_size_inches is not None:
                 try:
@@ -39607,7 +40258,10 @@ def custom_plot(inputs, params, output):
                         hasattr(self, 'vis_composer_export_helpers')
                         and self.vis_composer_export_helpers.isChecked()
                     )
-                    export_fig = self._build_composer_figure(include_helpers=include_helpers)
+                    export_fig = self._build_composer_figure(
+                        include_helpers=include_helpers,
+                        vector_pdf_export=os.path.splitext(file_path)[1].lower() == '.pdf',
+                    )
                     if export_fig is not None:
                         fig_to_save = export_fig
                 self._save_figure_with_vis_export_options(fig_to_save, file_path, dpi=1200)
@@ -39812,20 +40466,19 @@ def custom_plot(inputs, params, output):
         bottom = max(0.0, min(1.0 - height, bottom))
         return left, bottom, width, height
 
-    def _composer_hit_mode(self, rect, fx, fy):
+    def _composer_hit_mode(self, rect, fx, fy, tol_x=0.012, tol_y=0.012):
         left, bottom, width, height = rect
         right = left + width
         top = bottom + height
-        tol = 0.035
-        in_x = left - tol <= fx <= right + tol
-        in_y = bottom - tol <= fy <= top + tol
+        in_x = left - tol_x <= fx <= right + tol_x
+        in_y = bottom - tol_y <= fy <= top + tol_y
         if not (in_x and in_y):
             return None
 
-        near_left = abs(fx - left) <= tol
-        near_right = abs(fx - right) <= tol
-        near_bottom = abs(fy - bottom) <= tol
-        near_top = abs(fy - top) <= tol
+        near_left = abs(fx - left) <= tol_x
+        near_right = abs(fx - right) <= tol_x
+        near_bottom = abs(fy - bottom) <= tol_y
+        near_top = abs(fy - top) <= tol_y
         if near_left and near_bottom:
             return 'resize_left_bottom'
         if near_left and near_top:
@@ -39854,13 +40507,19 @@ def custom_plot(inputs, params, output):
         if point is None:
             return None
         fx, fy = point
+        try:
+            canvas_width, canvas_height = self.vis_preview_canvas.get_width_height(physical=True)
+            tol_x = max(0.006, min(0.025, 10.0 / max(float(canvas_width), 1.0)))
+            tol_y = max(0.006, min(0.025, 10.0 / max(float(canvas_height), 1.0)))
+        except Exception:
+            tol_x = tol_y = 0.012
         axes = list(getattr(fig, '_vis_composer_axes', []))
         for ax in reversed(axes):
             idx = getattr(ax, '_vis_composer_index', None)
             if idx is None:
                 continue
             rect = tuple(ax.get_position().bounds)
-            mode = self._composer_hit_mode(rect, fx, fy)
+            mode = self._composer_hit_mode(rect, fx, fy, tol_x=tol_x, tol_y=tol_y)
             if mode:
                 return idx, mode, rect, (fx, fy), ax
         return None
@@ -40038,28 +40697,13 @@ def custom_plot(inputs, params, output):
         self._update_composer_rect(drag['index'], new_rect, refresh_helpers=False)
         return True
 
-    def _composer_scroll_resize(self, event):
-        hit = self._get_composer_hit(event)
-        if not hit:
-            return False
-        index, _mode, rect, _point, _ax = hit
-        self._set_composer_selected_index(index)
-        scale = 1.06 if event.button == 'up' else 0.94 if event.button == 'down' else None
-        if scale is None:
-            return False
-        left, bottom, width, height = rect
-        cx = left + width / 2
-        cy = bottom + height / 2
-        new_width = self._composer_snap_value(width * scale)
-        new_height = self._composer_snap_value(height * scale)
-        new_rect = (cx - new_width / 2, cy - new_height / 2, new_width, new_height)
-        self._update_composer_rect(index, new_rect)
-        return True
-
     def _on_vis_scroll(self, event):
         if self._is_vis_example_preview():
             return
-        if self._is_current_composer_figure() and self._composer_scroll_resize(event):
+        # Figure Composer uses explicit edge/corner handles for resizing.
+        # Ignore wheel events entirely so an accidental scroll cannot resize a
+        # panel or zoom the source axes inside it.
+        if self._is_current_composer_figure():
             return
         if event.inaxes is None:
             return
@@ -40649,7 +41293,12 @@ def custom_plot(inputs, params, output):
         if event.dblclick:
             self._on_vis_dblclick(event)
             return
-        if self._is_current_composer_figure() and self._start_composer_label_drag(event):
+        if self._is_current_composer_figure():
+            # In composer mode the panel is the primary editable object.  Give
+            # whole-panel move/resize priority over source text, legends,
+            # annotations, and released PDF components so a normal drag always
+            # moves the complete image as one group.
+            self._start_composer_drag(event)
             return
         annotation_drag = self._get_vis_annotation_at_pos(event)
         if annotation_drag:
@@ -40692,8 +41341,6 @@ def custom_plot(inputs, params, output):
             self._start_vis_text_drag(plain_text, text_ax, event)
             return
         if self._start_vis_pdf_component_drag(event):
-            return
-        if self._is_current_composer_figure() and self._start_composer_drag(event):
             return
         edge = self._get_vis_edge_at_pos(event)
         if edge:
@@ -40758,23 +41405,11 @@ def custom_plot(inputs, params, output):
         if self._is_vis_example_preview():
             self.vis_preview_canvas.setCursor(Qt.ArrowCursor)
             return
-        element_dragging = (
-            getattr(self, '_vis_annotation_dragging', None)
-            or getattr(self, '_vis_aux_axis_dragging', None)
-            or getattr(self, '_vis_legend_dragging', None)
-            or getattr(self, '_vis_text_dragging', None)
-            or getattr(self, '_vis_pdf_component_dragging', None)
-            or getattr(self, '_vis_composer_label_dragging', None)
-            or getattr(self, '_vis_canvas_pan_start', None)
-        )
         if getattr(self, '_vis_composer_label_dragging', None) and fig:
             self._update_composer_label_drag(event)
             return
-        if self._is_current_composer_figure() and not element_dragging:
+        if self._is_current_composer_figure():
             if self._update_composer_drag(event):
-                return
-            if self._get_composer_label_at_pos(event) or self._get_vis_annotation_at_pos(event) or self._get_vis_aux_axis_at_pos(event) or self._get_vis_legend_text_at_pos(event) or self._event_hits_vis_legend(event) or self._get_vis_plain_text_at_pos(event) or self._get_vis_pdf_component_at_pos(event):
-                self.vis_preview_canvas.setCursor(Qt.OpenHandCursor)
                 return
             hit = self._get_composer_hit(event)
             if hit:
@@ -44470,6 +45105,7 @@ def custom_plot(inputs, params, output):
         top_n = self.vis_bubble_topn.value()
         fdr_threshold = self.vis_bubble_fdr.value()
         nes_threshold = self.vis_bubble_nes.value()
+        pathway_filter = self.vis_bubble_pathway_filter.text().strip() or None
         
         try:
             # 获取用户选择的颜色
@@ -44505,10 +45141,16 @@ def custom_plot(inputs, params, output):
             fdr_colorbar_fontsize = self.vis_bubble_fdr_colorbar_fontsize_spin.value()
             
             # plot_bubble已包含气泡透明度、图层顺序、图例间距等优化
-            fig = plot_bubble(df, output_path=None, top_n=top_n, pvalue_threshold=fdr_threshold, nes_threshold=nes_threshold, up_color=up_color, down_color=down_color, custom_title=custom_title, show_grid=show_grid, show_pvalue_color=show_pvalue_color, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_color_threshold, min_bubble_size=min_bubble_size, max_bubble_size=max_bubble_size, bubble_edge_width=bubble_edge_width, pathway_label_fontsize=pathway_label_fontsize, title_fontsize=title_fontsize, label_fontsize=label_fontsize, tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize, legend_bubble_size=legend_bubble_size, fdr_colorbar_fontsize=fdr_colorbar_fontsize)
+            fig = plot_bubble(df, output_path=None, top_n=top_n, pvalue_threshold=fdr_threshold, nes_threshold=nes_threshold, up_color=up_color, down_color=down_color, custom_title=custom_title, show_grid=show_grid, show_pvalue_color=show_pvalue_color, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_color_threshold, min_bubble_size=min_bubble_size, max_bubble_size=max_bubble_size, bubble_edge_width=bubble_edge_width, pathway_label_fontsize=pathway_label_fontsize, title_fontsize=title_fontsize, label_fontsize=label_fontsize, tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize, legend_bubble_size=legend_bubble_size, fdr_colorbar_fontsize=fdr_colorbar_fontsize, pathway_filter=pathway_filter)
             if fig:
                 window_title = custom_title if custom_title else 'Bubble Chart - GSEA Enrichment Analysis'
                 self._display_plot_inline(fig, window_title)
+            elif pathway_filter:
+                QMessageBox.warning(
+                    self,
+                    'No Matching Pathway',
+                    f'No pathway matched "{pathway_filter}". Check the Term column or use a shorter pathway name.',
+                )
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_bubble_generation_failed'))
         except Exception as e:
@@ -44562,6 +45204,7 @@ def custom_plot(inputs, params, output):
         top_n = self.vis_bubble_topn.value()
         fdr_threshold = self.vis_bubble_fdr.value()
         nes_threshold = self.vis_bubble_nes.value()
+        pathway_filter = self.vis_bubble_pathway_filter.text().strip() or None
         
         # Size params
         min_bubble_size = self.vis_bubble_min_bubble_size_spin.value()
@@ -44590,11 +45233,18 @@ def custom_plot(inputs, params, output):
                 tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize,
                 legend_bubble_size=legend_bubble_size,
                 fdr_colorbar_fontsize=fdr_colorbar_fontsize,
-                overlap_color=getattr(self, 'vis_bubble_overlap_color', '#C0C0C0')
+                overlap_color=getattr(self, 'vis_bubble_overlap_color', '#C0C0C0'),
+                pathway_filter=pathway_filter,
             )
             if fig:
                 window_title = custom_title if custom_title else 'Multi-Group Bubble Chart - GSEA Enrichment Analysis'
                 self._display_plot_inline(fig, window_title)
+            elif pathway_filter:
+                QMessageBox.warning(
+                    self,
+                    'No Matching Pathway',
+                    f'No pathway matched "{pathway_filter}" in the selected groups.',
+                )
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_multi_group_bubble_failed'))
         except Exception as e:
@@ -44627,6 +45277,7 @@ def custom_plot(inputs, params, output):
 
         try:
             custom_title = self.vis_pathway_custom_title.text().strip() or None
+            pathway_filter = self.vis_pathway_pathway_filter.text().strip() or None
             fig = plot_multi_pathway(
                 gene_pathway_maps,
                 group_names=group_names,
@@ -44642,9 +45293,12 @@ def custom_plot(inputs, params, output):
                 label_fontsize=self.vis_pathway_label_fontsize_spin.value(),
                 tick_fontsize=self.vis_pathway_tick_fontsize_spin.value(),
                 legend_fontsize=self.vis_pathway_legend_fontsize_spin.value(),
+                pathway_filter=pathway_filter,
             )
             if fig:
                 self._display_plot_inline(fig, custom_title or 'Multi-Group Pathway Chart')
+            elif pathway_filter:
+                QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}" in the selected groups.')
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_pathway_chart_failed'))
         except Exception as e:
@@ -44675,6 +45329,7 @@ def custom_plot(inputs, params, output):
 
         try:
             custom_title = self.vis_up_down_pathway_custom_title.text().strip() or None
+            pathway_filter = self.vis_up_down_pathway_pathway_filter.text().strip() or None
             fig = plot_multi_pathway_up_down(
                 gsea_results_list=gsea_results_list,
                 group_names=group_names,
@@ -44690,9 +45345,12 @@ def custom_plot(inputs, params, output):
                 label_fontsize=self.vis_up_down_pathway_label_fontsize_spin.value(),
                 tick_fontsize=self.vis_up_down_pathway_tick_fontsize_spin.value(),
                 legend_fontsize=self.vis_up_down_pathway_legend_fontsize_spin.value(),
+                pathway_filter=pathway_filter,
             )
             if fig:
                 self._display_plot_inline(fig, custom_title or 'Multi-Group Up-Down Pathway Chart')
+            elif pathway_filter:
+                QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}" in the selected groups.')
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_updown_failed'))
         except Exception as e:
@@ -44703,6 +45361,7 @@ def custom_plot(inputs, params, output):
         if not entries:
             return
 
+        pathway_filter = self.vis_chord_pathway_filter.text().strip() or None
         payloads = []
         group_names = []
         for entry in entries:
@@ -44733,6 +45392,12 @@ def custom_plot(inputs, params, output):
         if len(payloads) < 2:
             QMessageBox.warning(self, self._tr('dialog_warning'), self._tr('msg_need_two_valid_chord_groups'))
             return
+        if pathway_filter and not any(
+            filter_gene_pathway_map(payload['gene_pathways_map'], pathway_filter=pathway_filter)
+            for payload in payloads
+        ):
+            QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}" in the selected groups.')
+            return
 
         try:
             custom_title = self.vis_chord_custom_title.text().strip() or None
@@ -44759,9 +45424,12 @@ def custom_plot(inputs, params, output):
                 legend_fontsize=self.vis_chord_diagram_legend_fontsize_spin.value(),
                 legend_marker_size=self.vis_chord_diagram_legend_marker_size_spin.value(),
                 fdr_colorbar_fontsize=self.vis_chord_diagram_fdr_colorbar_fontsize_spin.value(),
+                pathway_filter=pathway_filter,
             )
             if fig:
                 self._display_plot_inline(fig, custom_title or 'Multi-Group Chord Diagram')
+            elif pathway_filter:
+                QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}" in the selected groups.')
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_chord_failed'))
         except Exception as e:
@@ -44772,6 +45440,7 @@ def custom_plot(inputs, params, output):
         if not entries:
             return
 
+        pathway_filter = self.vis_network_pathway_pathway_filter.text().strip() or None
         datasets = []
         group_names = []
         for entry in entries:
@@ -44781,11 +45450,15 @@ def custom_plot(inputs, params, output):
             if 'gene_name' not in df.columns or 'pathway' not in df.columns:
                 QMessageBox.warning(self, '数据格式错误', f"{entry['name']} 的数据必须包含 gene_name 和 pathway 列")
                 continue
+            df = filter_pathway_rows(df, pathway_filter=pathway_filter, term_col='pathway')
             datasets.append(df)
             group_names.append(entry['name'])
 
         if len(datasets) < 2:
             QMessageBox.warning(self, self._tr('dialog_warning'), self._tr('msg_need_two_valid_network_pathway_groups'))
+            return
+        if pathway_filter and not any(not df.empty for df in datasets):
+            QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}" in the selected groups.')
             return
 
         try:
@@ -44795,6 +45468,9 @@ def custom_plot(inputs, params, output):
             top_n = self.vis_network_pathway_topn.value()
             min_genes = self.vis_network_pathway_mingenes.value()
             min_common = self.vis_network_pathway_min_common.value()
+            if pathway_filter:
+                top_n = max(top_n, max((int(df['pathway'].nunique()) for df in datasets), default=0))
+                min_genes = 1
             for idx, (df, group_name) in enumerate(zip(datasets, group_names)):
                 ax = axes[idx // cols][idx % cols]
                 self._draw_network_pathway_facet(ax, df, group_name, top_n, min_genes, min_common)
@@ -44812,6 +45488,7 @@ def custom_plot(inputs, params, output):
         if not entries:
             return
 
+        pathway_filter = self.vis_cc_pathway_filter.text().strip() or None
         payloads = []
         group_names = []
         for entry in entries:
@@ -44827,8 +45504,8 @@ def custom_plot(inputs, params, output):
                 pvalue_data = self._load_pvalue_data_from_file(entry['gsea_path'], value_col=fdr_col)
             payloads.append({
                 'pathway_genes': self._df_to_pathway_genes(
-                    df,
-                    max_pathways=self.vis_cc_pathway_count.value(),
+                    filter_pathway_rows(df, pathway_filter=pathway_filter, term_col='pathway'),
+                    max_pathways=None if pathway_filter else self.vis_cc_pathway_count.value(),
                     max_genes=self.vis_cc_max_genes.value(),
                 ),
                 'pvalue_data': pvalue_data,
@@ -44837,6 +45514,9 @@ def custom_plot(inputs, params, output):
 
         if len(payloads) < 2:
             QMessageBox.warning(self, self._tr('dialog_warning'), self._tr('msg_need_two_valid_chord_chart_groups'))
+            return
+        if pathway_filter and not any(payload['pathway_genes'] for payload in payloads):
+            QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}" in the selected groups.')
             return
 
         try:
@@ -44858,9 +45538,12 @@ def custom_plot(inputs, params, output):
                 title_fontsize=self.vis_chord_chart_title_fontsize_spin.value(),
                 legend_fontsize=self.vis_chord_chart_legend_fontsize_spin.value(),
                 fdr_colorbar_fontsize=self.vis_chord_chart_fdr_colorbar_fontsize_spin.value(),
+                pathway_filter=pathway_filter,
             )
             if fig:
                 self._display_plot_inline(fig, custom_title or 'Multi-Group Chord Chart')
+            elif pathway_filter:
+                QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}" in the selected groups.')
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_chord_chart_failed'))
         except Exception as e:
@@ -45004,9 +45687,21 @@ def custom_plot(inputs, params, output):
             if gene not in gene_pathways_map:
                 gene_pathways_map[gene] = []
             gene_pathways_map[gene].append(pathway)
+
+        pathway_filter = self.vis_pathway_pathway_filter.text().strip() or None
+        gene_pathways_map = filter_gene_pathway_map(
+            gene_pathways_map,
+            pathway_filter=pathway_filter,
+        )
+        if pathway_filter and not gene_pathways_map:
+            QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}".')
+            return
         
         top_n = self.vis_pathway_topn.value()
         min_genes = self.vis_pathway_mingenes.value()
+        if pathway_filter:
+            top_n = max(top_n, len({pathway for pathways in gene_pathways_map.values() for pathway in pathways}))
+            min_genes = 1
         
         # 读取 p-value 数据
         pvalue_data = None
@@ -45074,13 +45769,15 @@ def custom_plot(inputs, params, output):
                     fig = plot_pathway(gene_pathways_map, output_path=None, top_n=top_n, min_genes=min_genes, 
                                       pathway_type='auto', custom_title=custom_title, show_grid=show_grid,
                                       bp_color=bp_color, cc_color=cc_color, mf_color=mf_color, pvalue_data=pvalue_data,
-                                      pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_threshold_pw, **_pw_size_kwargs)
+                                      pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_threshold_pw,
+                                      pathway_filter=pathway_filter, **_pw_size_kwargs)
             else:
                 # go_split + pvalue_data: pass go_split=True to plot_pathway for grouped layout with pvalue colors
                 fig = plot_pathway(gene_pathways_map, output_path=None, top_n=top_n, min_genes=min_genes, 
                                   pathway_type='auto', custom_title=custom_title, show_grid=show_grid,
                                   bp_color=bp_color, cc_color=cc_color, mf_color=mf_color, pvalue_data=pvalue_data,
-                                  go_split=go_split, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_threshold_pw, **_pw_size_kwargs)
+                                  go_split=go_split, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_threshold_pw,
+                                  pathway_filter=pathway_filter, **_pw_size_kwargs)
             if fig:
                 self._display_plot_inline(fig, custom_title if custom_title else 'Pathway Chart')
             else:
@@ -45126,6 +45823,7 @@ def custom_plot(inputs, params, output):
             down_color = self.ridge_down_color_value
             
             custom_title = self.vis_ridge_custom_title.text().strip() or None
+            pathway_filter = self.vis_ridge_pathway_filter.text().strip() or None
             ridge_window_title = custom_title if custom_title else 'Ridge Plot - GSEA Enrichment Analysis'
             
             show_pvalue_color = self.vis_ridge_show_pvalue_color.isChecked()
@@ -45149,9 +45847,22 @@ def custom_plot(inputs, params, output):
             fdr_colorbar_fontsize = self.vis_ridge_fdr_colorbar_fontsize_spin.value()
             _ridge_size_kwargs = dict(ridge_height=ridge_height, ridge_line_width=ridge_line_width, fill_alpha=fill_alpha, pathway_label_fontsize=pathway_label_fontsize, title_fontsize=title_fontsize, label_fontsize=label_fontsize, tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize, fdr_colorbar_fontsize=fdr_colorbar_fontsize)
 
-            fig = plot_ridge_cluster_style(gsea_df, output_path=None, top_n=top_n, up_color=up_color, down_color=down_color, custom_title=custom_title, show_grid=self.vis_ridge_show_grid.isChecked(), show_pvalue_color=show_pvalue_color, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_color_threshold_rd, **_ridge_size_kwargs)
+            fig = plot_ridge_cluster_style(gsea_df, output_path=None, top_n=top_n, up_color=up_color, down_color=down_color, custom_title=custom_title, show_grid=self.vis_ridge_show_grid.isChecked(), show_pvalue_color=show_pvalue_color, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_color_threshold_rd, pathway_filter=pathway_filter, **_ridge_size_kwargs)
             if fig:
                 self._display_plot_inline(fig, ridge_window_title)
+                unmatched_queries = getattr(fig, '_unmatched_pathway_queries', [])
+                if unmatched_queries:
+                    QMessageBox.warning(
+                        self,
+                        'Some Pathways Were Not Found',
+                        'No Term-column match for: ' + '; '.join(unmatched_queries),
+                    )
+            elif pathway_filter:
+                QMessageBox.warning(
+                    self,
+                    'No Matching Pathway',
+                    f'No pathway matched "{pathway_filter}". Check the Term column or use a shorter pathway name.',
+                )
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_ridge_failed'))
         except Exception as e:
@@ -45184,6 +45895,7 @@ def custom_plot(inputs, params, output):
         pvalue_threshold = float(self.vis_ridge_fdr_threshold_edit.text().strip() or '0.05') if hasattr(self, 'vis_ridge_fdr_threshold_edit') else 0.05
         show_grid = self.vis_ridge_show_grid.isChecked() if hasattr(self, 'vis_ridge_show_grid') else True
         custom_title = self.vis_ridge_custom_title.text().strip() if hasattr(self, 'vis_ridge_custom_title') else ''
+        pathway_filter = self.vis_ridge_pathway_filter.text().strip() if hasattr(self, 'vis_ridge_pathway_filter') else ''
 
         # Size params
         title_fontsize = self.vis_ridge_title_fontsize_spin.value() if hasattr(self, 'vis_ridge_title_fontsize_spin') else 14
@@ -45207,9 +45919,19 @@ def custom_plot(inputs, params, output):
                 fill_alpha=fill_alpha, pathway_label_fontsize=pathway_label_fontsize,
                 title_fontsize=title_fontsize, label_fontsize=label_fontsize,
                 tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize,
-                overlap_color=getattr(self, 'vis_ridge_overlap_color', '#C0C0C0')
+                overlap_color=getattr(self, 'vis_ridge_overlap_color', '#C0C0C0'),
+                pathway_filter=pathway_filter or None,
             )
-            self._display_plot_inline(fig)
+            if fig:
+                self._display_plot_inline(fig)
+            elif pathway_filter:
+                QMessageBox.warning(
+                    self,
+                    'No Matching Pathway',
+                    f'No pathway matched "{pathway_filter}" in the selected groups.',
+                )
+            else:
+                QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_multi_group_ridge_error').format(error='No plottable pathway rows'))
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -45262,6 +45984,7 @@ def custom_plot(inputs, params, output):
         
         try:
             custom_title = self.vis_up_down_pathway_custom_title.text().strip() or None
+            pathway_filter = self.vis_up_down_pathway_pathway_filter.text().strip() or None
             pv_min_color = getattr(self, 'vis_up_down_pathway_pv_min_color_value', '#FF6B6B')
             pv_max_color = getattr(self, 'vis_up_down_pathway_pv_max_color_value', '#6B9FFF')
             fdr_threshold_udp = 0.05
@@ -45279,9 +46002,11 @@ def custom_plot(inputs, params, output):
             tick_fontsize = self.vis_up_down_pathway_tick_fontsize_spin.value()
             legend_fontsize = self.vis_up_down_pathway_legend_fontsize_spin.value()
             fdr_colorbar_fontsize = self.vis_up_down_pathway_fdr_colorbar_fontsize_spin.value()
-            fig = plot_pathway_up_down(None, gsea_results=gsea_df, output_path=None, top_n=top_n, up_color=up_color, down_color=down_color, custom_title=custom_title, show_grid=self.vis_up_down_pathway_show_grid.isChecked(), pvalue_data=gsea_pvalue_data, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_threshold_udp, bar_height=bar_height, center_line_width=center_line_width, bar_edge_width=bar_edge_width, pathway_label_fontsize=pathway_label_fontsize, title_fontsize=title_fontsize, label_fontsize=label_fontsize, tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize, fdr_colorbar_fontsize=fdr_colorbar_fontsize)
+            fig = plot_pathway_up_down(None, gsea_results=gsea_df, output_path=None, top_n=top_n, up_color=up_color, down_color=down_color, custom_title=custom_title, show_grid=self.vis_up_down_pathway_show_grid.isChecked(), pvalue_data=gsea_pvalue_data, pv_min_color=pv_min_color, pv_max_color=pv_max_color, fdr_threshold=fdr_threshold_udp, bar_height=bar_height, center_line_width=center_line_width, bar_edge_width=bar_edge_width, pathway_label_fontsize=pathway_label_fontsize, title_fontsize=title_fontsize, label_fontsize=label_fontsize, tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize, fdr_colorbar_fontsize=fdr_colorbar_fontsize, pathway_filter=pathway_filter)
             if fig:
                 self._display_plot_inline(fig, custom_title if custom_title else "Up-Down Pathway Chart")
+            elif pathway_filter:
+                QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}".')
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_updown_failed'))
         except Exception as e:
@@ -45350,6 +46075,7 @@ def custom_plot(inputs, params, output):
             pathway_down_color = self.chord_pathway_down_color_value
             
             custom_title = self.vis_chord_custom_title.text().strip() or None
+            pathway_filter = self.vis_chord_pathway_filter.text().strip() or None
             show_pvalue_colorbar = self.vis_chord_show_pvalue_color.isChecked()
             pv_min_color = getattr(self, 'vis_chord_pv_min_color_value', '#FF6B6B')
             pv_max_color = getattr(self, 'vis_chord_pv_max_color_value', '#6B9FFF')
@@ -45367,9 +46093,12 @@ def custom_plot(inputs, params, output):
                 title_fontsize=self.vis_chord_diagram_title_fontsize_spin.value(),
                 legend_fontsize=self.vis_chord_diagram_legend_fontsize_spin.value(),
                 legend_marker_size=self.vis_chord_diagram_legend_marker_size_spin.value(),
-                fdr_colorbar_fontsize=self.vis_chord_diagram_fdr_colorbar_fontsize_spin.value())
+                fdr_colorbar_fontsize=self.vis_chord_diagram_fdr_colorbar_fontsize_spin.value(),
+                pathway_filter=pathway_filter)
             if fig:
                 self._display_plot_inline(fig, custom_title if custom_title else "Chord Diagram")
+            elif pathway_filter:
+                QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}".')
             else:
                 QMessageBox.warning(self, self._tr('dialog_error'), self._tr('msg_chord_failed'))
         except Exception as e:
@@ -45396,6 +46125,12 @@ def custom_plot(inputs, params, output):
             return
         
         # 读取 GSEA p-value 数据
+        pathway_filter = self.vis_network_pathway_pathway_filter.text().strip() or None
+        df = filter_pathway_rows(df, pathway_filter=pathway_filter, term_col='pathway')
+        if pathway_filter and df.empty:
+            QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}".')
+            return
+
         pvalue_data = None
         if hasattr(self, 'vis_network_pathway_show_pvalue') and self.vis_network_pathway_show_pvalue.isChecked():
             pvalue_file = self.vis_network_pathway_pvalue_file_edit.text().strip()
@@ -45408,6 +46143,9 @@ def custom_plot(inputs, params, output):
             top_n = self.vis_network_pathway_topn.value()
             min_genes = self.vis_network_pathway_mingenes.value()
             min_common = self.vis_network_pathway_min_common.value()
+            if pathway_filter:
+                top_n = max(top_n, int(df['pathway'].nunique()))
+                min_genes = 1
             
             # 处理数据：创建通路到基因的映射
             pathway_genes = {}
@@ -46970,6 +47708,13 @@ def custom_plot(inputs, params, output):
             
             max_pathways = self.vis_cc_pathway_count.value()
             max_genes = self.vis_cc_max_genes.value()
+            pathway_filter = self.vis_cc_pathway_filter.text().strip() or None
+            df = filter_pathway_rows(df, pathway_filter=pathway_filter, term_col='pathway')
+            if pathway_filter and df.empty:
+                QMessageBox.warning(self, 'No Matching Pathway', f'No pathway matched "{pathway_filter}".')
+                return
+            if pathway_filter:
+                max_pathways = int(df['pathway'].nunique())
             
             if 'gene_name' in df.columns and 'pathway' in df.columns:
                 # Build pathway_genes dict
@@ -47029,7 +47774,8 @@ def custom_plot(inputs, params, output):
                                   gene_label_fontsize=self.vis_chord_chart_gene_label_fontsize_spin.value(),
                                   title_fontsize=self.vis_chord_chart_title_fontsize_spin.value(),
                                   legend_fontsize=self.vis_chord_chart_legend_fontsize_spin.value(),
-                                  fdr_colorbar_fontsize=self.vis_chord_chart_fdr_colorbar_fontsize_spin.value())
+                                  fdr_colorbar_fontsize=self.vis_chord_chart_fdr_colorbar_fontsize_spin.value(),
+                                  pathway_filter=pathway_filter)
             if fig:
                 self._display_plot_inline(fig, custom_title or "Chord Chart")
             else:
@@ -47224,13 +47970,13 @@ def custom_plot(inputs, params, output):
 
             guesses = {
                 self.vis_omics_corr_pair_combo: pick('omics_pair', 'pair', 'comparison', 'pair_label'),
-                self.vis_omics_corr_x_combo: pick('log2fc_x', 'x_log2fc', 'logfc_x', 'x'),
-                self.vis_omics_corr_y_combo: pick('log2fc_y', 'y_log2fc', 'logfc_y', 'y'),
-                self.vis_omics_corr_label_combo: pick('feature_name', 'feature_label', 'gene_name', 'gene', 'feature_key'),
+                self.vis_omics_corr_x_combo: pick('log2fc_x', 'evidence_score_x', 'pathway_score_x', 'x_log2fc', 'logfc_x', 'x'),
+                self.vis_omics_corr_y_combo: pick('log2fc_y', 'evidence_score_y', 'pathway_score_y', 'y_log2fc', 'logfc_y', 'y'),
+                self.vis_omics_corr_label_combo: pick('mechanism_name', 'pathway', 'feature_name', 'feature_label', 'gene_name', 'gene', 'mechanism_id', 'feature_key'),
                 self.vis_omics_corr_color_combo: pick('direction_pair', 'both_candidate', 'both_significant', 'direction'),
                 self.vis_omics_corr_omics_combo: pick('omics_type', 'omics', 'layer', 'assay'),
-                self.vis_omics_corr_feature_combo: pick('feature_key', 'feature_name', 'gene_name', 'gene', 'protein', 'metabolite'),
-                self.vis_omics_corr_value_combo: pick('log2fc', 'log2_fold_change', 'logfc', 'fold_change_log2'),
+                self.vis_omics_corr_feature_combo: pick('mechanism_id', 'mechanism_name', 'pathway', 'feature_key', 'feature_name', 'gene_name', 'gene', 'protein', 'metabolite'),
+                self.vis_omics_corr_value_combo: pick('evidence_score', 'pathway_score', 'log2fc', 'log2_fold_change', 'logfc', 'fold_change_log2'),
             }
             for combo, guess in guesses.items():
                 if guess:
@@ -47266,8 +48012,8 @@ def custom_plot(inputs, params, output):
                         return col
                 return ''
 
-            feature_guess = pick('representative_feature', 'feature_name', 'gene_name', 'gene', 'feature_key', 'protein', 'metabolite')
-            label_guess = pick('representative_feature', 'feature_name', 'gene_name', 'gene', 'feature_key', 'protein', 'metabolite')
+            feature_guess = pick('representative_feature', 'mechanism_name', 'pathway', 'feature_name', 'gene_name', 'gene', 'mechanism_id', 'feature_key', 'protein', 'metabolite')
+            label_guess = pick('representative_feature', 'mechanism_name', 'pathway', 'feature_name', 'gene_name', 'gene', 'mechanism_id', 'feature_key', 'protein', 'metabolite')
             if feature_guess:
                 self.vis_multiomics_evidence_feature_combo.setCurrentText(feature_guess)
             if label_guess:
@@ -47308,11 +48054,11 @@ def custom_plot(inputs, params, output):
                 return ''
 
             guesses = {
-                self.vis_multiomics_priority_feature_combo: pick('representative_feature', 'feature_name', 'gene_name', 'gene', 'feature_key', 'protein', 'metabolite'),
-                self.vis_multiomics_priority_score_combo: pick('combined_rank_score', 'rank_score', 'priority_score', 'score', 'mean_abs_log2fc', 'max_abs_log2fc'),
-                self.vis_multiomics_priority_candidate_combo: pick('candidate_omics_count', 'observed_omics_count', 'omics_count', 'support_count'),
+                self.vis_multiomics_priority_feature_combo: pick('representative_feature', 'mechanism_name', 'pathway', 'feature_name', 'gene_name', 'gene', 'mechanism_id', 'feature_key', 'protein', 'metabolite'),
+                self.vis_multiomics_priority_score_combo: pick('candidate_priority_score', 'combined_rank_score', 'mechanism_score', 'rank_score', 'priority_score', 'score', 'mean_abs_log2fc', 'max_abs_log2fc'),
+                self.vis_multiomics_priority_candidate_combo: pick('candidate_omics_count', 'omics_support_count', 'observed_omics_count', 'omics_count', 'support_count'),
                 self.vis_multiomics_priority_significant_combo: pick('significant_omics_count', 'significant_count', 'sig_omics_count'),
-                self.vis_multiomics_priority_priority_combo: pick('priority_class', 'priority_tier', 'class', 'category'),
+                self.vis_multiomics_priority_priority_combo: pick('priority_class', 'mechanism_priority', 'priority_tier', 'class', 'category'),
                 self.vis_multiomics_priority_direction_combo: pick('direction_consistency', 'direction', 'consistency'),
             }
             for combo, guess in guesses.items():
