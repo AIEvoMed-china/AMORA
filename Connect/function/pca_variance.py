@@ -9,6 +9,7 @@ letting the Agent run ad hoc PCA code.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import re
 from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
@@ -200,12 +201,22 @@ def _duplicate_aware_sample_order(columns: Iterable[Any], sample_order: Iterable
     if not sample_order:
         return column_names
 
+    column_name_set = set(column_names)
     by_base: Dict[str, List[str]] = defaultdict(list)
     for col in column_names:
-        base = col.split(".")[0]
+        candidate_base = re.sub(r"(?:\.\d+|_\d+)$", "", col)
+        base = candidate_base if candidate_base in column_name_set else col
         by_base[base].append(col)
     for values in by_base.values():
-        values.sort(key=lambda value: (0 if "." not in value else 1, value))
+        values.sort(
+            key=lambda value: (
+                0 if value in by_base else 1,
+                int(re.search(r"(?:\.|_)(\d+)$", value).group(1))
+                if re.search(r"(?:\.|_)(\d+)$", value)
+                else 0,
+                value,
+            )
+        )
 
     used = Counter()
     ordered: List[str] = []
@@ -323,9 +334,8 @@ def compute_pc1_variance_percent(
         One of ``log10p1``, ``log2p1``, ``lnp1``, or ``raw``/``none``.
     denominator:
         ``all`` uses all available components as the denominator. ``top_n``
-        uses only the first ``top_n`` components; this is included for
-        benchmark compatibility when a task was generated from a truncated PCA
-        workflow.
+        uses only the first ``top_n`` components when the user explicitly asks
+        for a leading-component subtotal.
     top_n:
         Number of leading components for the ``top_n`` denominator.
     sample_order:

@@ -38,8 +38,16 @@ def _load_json_arg(value: str, label: str) -> Dict[str, Any]:
 
 
 def _print(data: Dict[str, Any], pretty: bool) -> None:
-    sys.stdout.write(to_json(data, pretty=pretty))
-    sys.stdout.write("\n")
+    text = to_json(data, pretty=pretty) + "\n"
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        # Windows terminals commonly inherit a GBK stream. Preserve the JSON
+        # and complete the command even when task text contains symbols such
+        # as delta (\u0394) that the active code page cannot encode.
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe_text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        sys.stdout.write(safe_text)
 
 
 def _runner_from_args(args: argparse.Namespace) -> Gene2DiseaseHeadlessRunner:
@@ -91,7 +99,13 @@ def cmd_inspect_table(args: argparse.Namespace) -> int:
     runner = _runner_from_args(args)
     result = runner.call_tool(
         "inspect_table_columns",
-        {"file_path": args.file_path},
+        {
+            "file_path": args.file_path,
+            "sheet_name": args.sheet_name or "",
+            "table_name": args.table_name or "",
+            "table_index": args.table_index,
+            "max_preview_rows": args.max_preview_rows,
+        },
         input_files=[args.file_path],
         user_request=args.user_request or "CLI inspect table",
     )
@@ -125,6 +139,9 @@ def cmd_understand_request(args: argparse.Namespace) -> int:
             "input_files": input_files,
             "task_dir": args.task_dir or "",
             "task_text": args.task_text or "",
+            "include_content_profiles": args.include_content_profiles,
+            "max_profile_files": args.max_profile_files,
+            "max_preview_rows": args.max_preview_rows,
             "force_continue": args.force_continue,
         },
         input_files=input_files + ([args.task_dir] if args.task_dir else []),
@@ -143,6 +160,9 @@ def cmd_inspect_task(args: argparse.Namespace) -> int:
             "max_files": args.max_files,
             "include_text_preview": args.include_text_preview,
             "max_text_chars": args.max_text_chars,
+            "include_table_profiles": args.include_table_profiles,
+            "max_profile_files": args.max_profile_files,
+            "max_preview_rows": args.max_preview_rows,
         },
         input_files=[args.task_dir],
         user_request=args.user_request or "CLI inspect task bundle",
@@ -161,6 +181,9 @@ def cmd_inspect_collection(args: argparse.Namespace) -> int:
             "max_files_per_task": args.max_files_per_task,
             "include_text_preview": args.include_text_preview,
             "max_text_chars": args.max_text_chars,
+            "include_table_profiles": args.include_table_profiles,
+            "max_profile_files_per_task": args.max_profile_files_per_task,
+            "max_preview_rows": args.max_preview_rows,
         },
         input_files=[args.task_root],
         user_request=args.user_request or "CLI inspect task collection",
@@ -211,6 +234,12 @@ def cmd_auto_analyze(args: argparse.Namespace) -> int:
         "log2fc_threshold": args.log2fc_threshold,
         "run_downstream": args.run_downstream,
     }
+    if args.sheet_name:
+        tool_args["sheet_name"] = args.sheet_name
+    if args.table_name:
+        tool_args["table_name"] = args.table_name
+    if args.table_index is not None:
+        tool_args["table_index"] = args.table_index
     if args.data_scale:
         tool_args["data_scale"] = args.data_scale
     if args.force_continue:
@@ -271,7 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     inspect_parser = subparsers.add_parser("inspect-table", help="Convenience command for inspect_table_columns.")
     _add_common_args(inspect_parser)
-    inspect_parser.add_argument("file_path", help="Input CSV/TSV/table-like TXT/XLS/XLSX/GMT file.")
+    inspect_parser.add_argument("file_path", help="Input CSV/TSV/table-like TXT/XLS/XLSX/XLXS/GMT file.")
+    inspect_parser.add_argument("--sheet-name", default="", help="Optional Excel worksheet to select after all worksheets are inspected.")
+    inspect_parser.add_argument("--table-name", default="", help="Optional logical table to select after all tables are inspected.")
+    inspect_parser.add_argument("--table-index", type=int, default=None, help="Optional zero-based logical table index.")
+    inspect_parser.add_argument("--max-preview-rows", type=int, default=8)
     inspect_parser.set_defaults(func=cmd_inspect_table)
 
     understand_parser = subparsers.add_parser("understand-request", help="Understand user requirements before analysis.")
@@ -280,6 +313,9 @@ def build_parser() -> argparse.ArgumentParser:
     understand_parser.add_argument("--input-file", action="append", help="Input file path. Can be used multiple times.")
     understand_parser.add_argument("--task-dir", default="", help="Optional task/data directory.")
     understand_parser.add_argument("--task-text", default="", help="Optional task text already available in the conversation.")
+    understand_parser.add_argument("--include-content-profiles", action=argparse.BooleanOptionalAction, default=True)
+    understand_parser.add_argument("--max-profile-files", type=int, default=100)
+    understand_parser.add_argument("--max-preview-rows", type=int, default=5)
     understand_parser.add_argument("--force-continue", action="store_true", help="Record that the user explicitly asked to continue despite ambiguity.")
     understand_parser.set_defaults(func=cmd_understand_request)
 
@@ -296,6 +332,9 @@ def build_parser() -> argparse.ArgumentParser:
     task_parser.add_argument("--max-files", type=int, default=300)
     task_parser.add_argument("--include-text-preview", action=argparse.BooleanOptionalAction, default=True)
     task_parser.add_argument("--max-text-chars", type=int, default=6000)
+    task_parser.add_argument("--include-table-profiles", action=argparse.BooleanOptionalAction, default=True)
+    task_parser.add_argument("--max-profile-files", type=int, default=100)
+    task_parser.add_argument("--max-preview-rows", type=int, default=5)
     task_parser.set_defaults(func=cmd_inspect_task)
 
     collection_parser = subparsers.add_parser("inspect-collection", help="Inspect a root containing task subfolders in read-only mode.")
@@ -305,6 +344,9 @@ def build_parser() -> argparse.ArgumentParser:
     collection_parser.add_argument("--max-files-per-task", type=int, default=300)
     collection_parser.add_argument("--include-text-preview", action=argparse.BooleanOptionalAction, default=True)
     collection_parser.add_argument("--max-text-chars", type=int, default=2500)
+    collection_parser.add_argument("--include-table-profiles", action=argparse.BooleanOptionalAction, default=True)
+    collection_parser.add_argument("--max-profile-files-per-task", type=int, default=100)
+    collection_parser.add_argument("--max-preview-rows", type=int, default=5)
     collection_parser.set_defaults(func=cmd_inspect_collection)
 
     solve_collection_parser = subparsers.add_parser("solve-collection", help="Solve supported tasks in a task collection and write task_answers files.")
@@ -318,7 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(review_keys_parser)
     review_keys_parser.add_argument("task_root", help="Task collection root directory path.")
     review_keys_parser.add_argument("--answers-file", default="", help="task_answers.csv/xlsx from solve-collection.")
-    review_keys_parser.add_argument("--status-filter", default="answered", help="Only review rows with this status. Default: answered.")
+    review_keys_parser.add_argument("--status-filter", default="answered", help="Only review rows with this status; use 'all' for every result. Default: answered.")
     review_keys_parser.set_defaults(func=cmd_review_answer_keys)
 
     analyze_parser = subparsers.add_parser("auto-analyze", help="Convenience command for auto_analyze_dataset.")
@@ -329,6 +371,9 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_parser.add_argument("--pvalue-threshold", type=float, default=0.05)
     analyze_parser.add_argument("--log2fc-threshold", type=float, default=1.0)
     analyze_parser.add_argument("--data-scale", default="", help="raw_count, log2, or normalized_unlogged.")
+    analyze_parser.add_argument("--sheet-name", default="")
+    analyze_parser.add_argument("--table-name", default="")
+    analyze_parser.add_argument("--table-index", type=int, default=None)
     analyze_parser.add_argument("--run-downstream", action=argparse.BooleanOptionalAction, default=True)
     analyze_parser.add_argument(
         "--force-continue",

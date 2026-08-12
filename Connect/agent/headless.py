@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from .outcomes import build_completion_summary
 from .schemas import AGENT_TOOL_SCHEMAS, list_tool_schemas
 from .task_understanding import (
     assess_task_feasibility,
@@ -39,6 +40,7 @@ SENTINEL_PATHS = {
     "LAST_TEXT_FILE",
     "LAST_PVALUE_RESULT",
     "LAST_ENRICHMENT_RESULT",
+    "LAST_REACTOME_RESULT",
     "LAST_GSEA_RESULT",
     "LAST_TABLE_FILE",
     "LAST_NETWORK_RESULT",
@@ -61,6 +63,7 @@ SENTINEL_PATHS = {
 FILE_ARG_KEYS = {
     "task_root",
     "task_dir",
+    "authorized_roots",
     "file_path",
     "input_file",
     "input_files",
@@ -129,7 +132,9 @@ class Gene2DiseaseHeadlessRunner:
         if name == "run_agent_plan":
             plan = {
                 "summary": arguments.get("summary", "External Agent plan"),
+                "partial_execution_policy": arguments.get("partial_execution_policy", "best_effort"),
                 "steps": arguments.get("steps") or [],
+                "unfulfilled_requirements": arguments.get("unfulfilled_requirements") or [],
             }
         else:
             if name not in AGENT_TOOL_SCHEMAS:
@@ -200,7 +205,8 @@ class Gene2DiseaseHeadlessRunner:
         summary = window._execute_ai_agent_plan(plan, progress, check_cancelled)
         visible_files = window._ai_user_visible_output_files(summary.get("output_files", []))
         return {
-            "status": "ok",
+            "status": summary.get("status", "completed"),
+            "completion": summary.get("completion", {}),
             "task_dir": summary.get("task_dir", ""),
             "output_files": summary.get("output_files", []),
             "visible_output_files": visible_files,
@@ -282,8 +288,17 @@ class Gene2DiseaseHeadlessRunner:
                 input_files=args.get("input_files") or state.get("last_input_files", []),
                 task_dir=args.get("task_dir") or state.get("last_task_dir", ""),
                 task_text=args.get("task_text") or state.get("last_text_content", ""),
+                requirement_spec=args.get("requirement_spec"),
+                authorized_roots=args.get("authorized_roots"),
+                resolve_source_references=bool(args.get("resolve_source_references", True)),
+                max_source_candidates=int(args.get("max_source_candidates") or 1000),
+                include_content_profiles=bool(args.get("include_content_profiles", True)),
+                max_profile_files=int(args.get("max_profile_files") or 100),
+                max_preview_rows=int(args.get("max_preview_rows") or 5),
             )
             state["last_requirement_understanding"] = result
+            state["last_requirement_spec"] = result.get("requirement_spec") or {}
+            state["last_source_resolution"] = result.get("source_resolution") or {}
             collections = (result.get("input_context") or {}).get("task_collections") or []
             if collections:
                 first_collection = collections[0]
@@ -315,6 +330,8 @@ class Gene2DiseaseHeadlessRunner:
                 "files": [],
                 "state_updates": {
                     "last_requirement_understanding": result,
+                    "last_requirement_spec": state.get("last_requirement_spec", {}),
+                    "last_source_resolution": state.get("last_source_resolution", {}),
                     "last_task_dir": state.get("last_task_dir", ""),
                     "last_question_file": state.get("last_question_file", ""),
                     "last_text_content": state.get("last_text_content", ""),
@@ -353,6 +370,10 @@ class Gene2DiseaseHeadlessRunner:
                 max_files=int(args.get("max_files") or 300),
                 include_text_preview=bool(args.get("include_text_preview", True)),
                 max_text_chars=int(args.get("max_text_chars") or 6000),
+                include_table_profiles=bool(args.get("include_table_profiles", True)),
+                max_profile_files=int(args.get("max_profile_files") or 100),
+                max_preview_rows=int(args.get("max_preview_rows") or 5),
+                user_request=state.get("last_user_request", ""),
             )
             state["last_task_dir"] = result.get("task_dir", "")
             state["last_question_file"] = result.get("question_file", "")
@@ -388,6 +409,10 @@ class Gene2DiseaseHeadlessRunner:
                 max_files_per_task=int(args.get("max_files_per_task") or 300),
                 include_text_preview=bool(args.get("include_text_preview", True)),
                 max_text_chars=int(args.get("max_text_chars") or 2500),
+                include_table_profiles=bool(args.get("include_table_profiles", True)),
+                max_profile_files_per_task=int(args.get("max_profile_files_per_task") or 100),
+                max_preview_rows=int(args.get("max_preview_rows") or 5),
+                user_request=state.get("last_user_request", ""),
             )
             state["last_task_collection"] = result
             state["last_task_collection_root"] = result.get("root_dir", "")
@@ -461,23 +486,37 @@ class Gene2DiseaseHeadlessRunner:
             args = self._resolve_read_only_value(step.get("args") or {}, state, input_files or [])
             progress.append(f"[{index}/{len(plan.get('steps') or [])}] {tool}")
             result = self._execute_read_only_step(tool, args, state)
+            result.setdefault("status", "completed")
             state.update(result.get("state_updates", {}))
             progress.append(result.get("message", f"{tool} completed."))
-            results.append({"tool": tool, "result": result})
+            results.append(
+                {
+                    "step_id": str(step.get("id") or f"step_{index}"),
+                    "goal": str(step.get("goal") or tool),
+                    "tool": tool,
+                    "step": step,
+                    "result": result,
+                }
+            )
+        completion = build_completion_summary(plan, results)
+        summary = {
+            "status": completion.get("status", "completed"),
+            "completion": completion,
+            "plan": plan,
+            "results": results,
+            "output_files": [],
+            "task_dir": state.get("last_task_dir", ""),
+            "read_only": True,
+        }
         return {
-            "status": "ok",
+            "status": summary["status"],
+            "completion": completion,
             "task_dir": state.get("last_task_dir", ""),
             "output_files": [],
             "visible_output_files": [],
             "results": results,
             "progress": progress,
-            "summary": {
-                "plan": plan,
-                "results": results,
-                "output_files": [],
-                "task_dir": state.get("last_task_dir", ""),
-                "read_only": True,
-            },
+            "summary": summary,
         }
 
     def _default_ai_settings(
@@ -509,18 +548,46 @@ class Gene2DiseaseHeadlessRunner:
         if not isinstance(plan, dict):
             raise ValueError("Agent plan must be a JSON object.")
         steps = plan.get("steps")
-        if not isinstance(steps, list) or not steps:
-            raise ValueError("Agent plan must include a non-empty steps array.")
+        unfulfilled = plan.get("unfulfilled_requirements") or []
+        if not isinstance(steps, list):
+            raise ValueError("Agent plan steps must be an array.")
+        if not steps and not unfulfilled:
+            raise ValueError("Agent plan must include executable steps or unfulfilled requirements.")
+        if not isinstance(unfulfilled, list):
+            raise ValueError("Agent plan unfulfilled_requirements must be an array.")
+        policy = str(plan.get("partial_execution_policy") or "best_effort")
+        if policy not in {"best_effort", "stop_on_error"}:
+            raise ValueError(f"Unsupported partial_execution_policy: {policy}")
         allowed = set(AGENT_TOOL_SCHEMAS) - {"run_agent_plan"}
+        seen_ids = set()
         for index, step in enumerate(steps, 1):
             if not isinstance(step, dict):
                 raise ValueError(f"Plan step {index} must be an object.")
+            current_id = str(step.get("id") or f"step_{index}").strip()
+            if current_id in seen_ids:
+                raise ValueError(f"Duplicate Agent plan step id: {current_id}")
             tool = str(step.get("tool", "")).strip()
             if tool not in allowed:
                 raise ValueError(f"Unsupported Agent tool in step {index}: {tool}")
             args = step.get("args", {})
             if args is not None and not isinstance(args, dict):
                 raise ValueError(f"Plan step {index} args must be an object.")
+            depends_on = step.get("depends_on") or []
+            if isinstance(depends_on, str):
+                depends_on = [depends_on]
+            if not isinstance(depends_on, list):
+                raise ValueError(f"Plan step {index} depends_on must be an array.")
+            missing_dependencies = [str(item) for item in depends_on if str(item) not in seen_ids]
+            if missing_dependencies:
+                raise ValueError(
+                    f"Plan step {index} depends on missing or later step(s): {', '.join(missing_dependencies)}"
+                )
+            seen_ids.add(current_id)
+        for index, item in enumerate(unfulfilled, 1):
+            if not isinstance(item, dict) or not str(item.get("goal") or "").strip():
+                raise ValueError(f"Unfulfilled requirement {index} must include a goal.")
+            if not str(item.get("reason") or "").strip():
+                raise ValueError(f"Unfulfilled requirement {index} must include a reason.")
 
     def _validate_runtime_paths(
         self,

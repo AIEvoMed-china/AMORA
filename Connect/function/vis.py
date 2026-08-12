@@ -796,6 +796,270 @@ def _volcano_display_label(row, fallback=''):
     return text
 
 
+def _normalize_top_rank_metric(rank_by):
+    """Return the canonical metric used for Top N feature ranking."""
+    value = str(rank_by or 'log2fc').strip().lower().replace(' ', '').replace('_', '')
+    if value in {'padj', 'adjustedp', 'adjustedpvalue', 'fdr', 'qvalue'}:
+        return 'padj'
+    return 'log2fc'
+
+
+def _normalize_both_top_mode(both_top_mode):
+    """Return the canonical selection mode used when regulation_type is Both."""
+    value = str(both_top_mode or 'overall').strip().lower().replace('-', '_').replace(' ', '_')
+    if value in {
+        'per_direction', 'each_direction', 'by_direction', 'separate',
+        'up_down_separate', 'top_n_per_direction',
+    }:
+        return 'per_direction'
+    return 'overall'
+
+
+def _select_top_ranked_rows(
+        df, top_n, regulation_type='Both', rank_by='log2fc',
+        both_top_mode='overall'):
+    """Select Top N rows by effect size or adjusted p-value.
+
+    ``overall`` keeps the historical Both behavior: N rows total across both
+    directions. ``per_direction`` returns up to N positive and N negative rows.
+    """
+    if df is None or getattr(df, 'empty', True) or top_n is None:
+        return df.copy() if df is not None else pd.DataFrame()
+
+    try:
+        top_n = max(0, int(top_n))
+    except (TypeError, ValueError):
+        top_n = 0
+    if top_n == 0 or 'log2fc' not in df.columns:
+        return df.iloc[0:0].copy()
+
+    metric = _normalize_top_rank_metric(rank_by)
+    if metric == 'padj' and 'padj' not in df.columns:
+        metric = 'log2fc'
+
+    work = df.copy()
+    work['_top_position'] = np.arange(len(work))
+    work['_top_log2fc'] = pd.to_numeric(work['log2fc'], errors='coerce')
+    work['_top_effect'] = work['_top_log2fc'].abs()
+    work['_top_padj'] = (
+        pd.to_numeric(work['padj'], errors='coerce')
+        if 'padj' in work.columns else np.nan
+    )
+    work = work[np.isfinite(work['_top_log2fc'])]
+    if metric == 'padj':
+        work = work[np.isfinite(work['_top_padj'])]
+    if work.empty:
+        return df.iloc[0:0].copy()
+
+    def ranked_positions(subset):
+        if subset.empty:
+            return []
+        if metric == 'padj':
+            ranked = subset.sort_values(
+                ['_top_padj', '_top_effect', '_top_position'],
+                ascending=[True, False, True],
+                kind='mergesort',
+            )
+        else:
+            ranked = subset.sort_values(
+                ['_top_effect', '_top_padj', '_top_position'],
+                ascending=[False, True, True],
+                na_position='last',
+                kind='mergesort',
+            )
+        return ranked.head(top_n)['_top_position'].astype(int).tolist()
+
+    regulation = str(regulation_type or 'Both')
+    if regulation == 'Up-regulated':
+        positions = ranked_positions(work[work['_top_log2fc'] > 0])
+    elif regulation == 'Down-regulated':
+        positions = ranked_positions(work[work['_top_log2fc'] < 0])
+    elif _normalize_both_top_mode(both_top_mode) == 'per_direction':
+        positions = (
+            ranked_positions(work[work['_top_log2fc'] > 0])
+            + ranked_positions(work[work['_top_log2fc'] < 0])
+        )
+    else:
+        positions = ranked_positions(work)
+
+    return df.iloc[positions].copy()
+
+
+def _benjamini_hochberg_adjust(pvalues):
+    """Adjust p-values with the Benjamini-Hochberg procedure."""
+    values = np.asarray(pvalues, dtype=float)
+    adjusted = np.ones(values.shape, dtype=float)
+    finite_mask = np.isfinite(values)
+    if not finite_mask.any():
+        return adjusted
+
+    finite_values = np.clip(values[finite_mask], 0.0, 1.0)
+    order = np.argsort(finite_values, kind='mergesort')
+    ranked = finite_values[order]
+    count = len(ranked)
+    ranked_adjusted = ranked * count / np.arange(1, count + 1, dtype=float)
+    ranked_adjusted = np.minimum.accumulate(ranked_adjusted[::-1])[::-1]
+    ranked_adjusted = np.clip(ranked_adjusted, 0.0, 1.0)
+    restored = np.empty(count, dtype=float)
+    restored[order] = ranked_adjusted
+    adjusted[finite_mask] = restored
+    return adjusted
+
+
+def _normalized_plot_column_name(value):
+    return re.sub(r'[^a-z0-9]+', '', str(value or '').strip().lower())
+
+
+def _resolve_gene_padj(
+        dataframe, gene_name, conditions=None, gene_identifier=None,
+        gene_column=None, calculate_if_missing=True):
+    """Resolve a selected gene's adjusted p-value from metadata or expression.
+
+    Existing adjusted-p/FDR columns take precedence. When they are unavailable,
+    two groups use a Welch t-test and three or more groups use one-way ANOVA,
+    followed by BH correction across all rows in the supplied matrix.
+    """
+    if dataframe is None or getattr(dataframe, 'empty', True):
+        return None
+
+    frame = dataframe
+    targets = {
+        str(value).strip().casefold()
+        for value in (gene_name, gene_identifier)
+        if value is not None and str(value).strip()
+    }
+
+    label_aliases = {
+        'genename', 'gene', 'genesymbol', 'symbol', 'geneid', 'feature',
+        'featurename', 'featureid', 'id',
+    }
+    label_columns = []
+    if gene_column in frame.columns:
+        label_columns.append(gene_column)
+    for column in frame.columns:
+        if column not in label_columns and _normalized_plot_column_name(column) in label_aliases:
+            label_columns.append(column)
+
+    row_mask = np.zeros(len(frame), dtype=bool)
+    if targets:
+        for column in label_columns:
+            values = frame[column].astype(str).str.strip().str.casefold()
+            row_mask |= values.isin(targets).to_numpy()
+        index_values = pd.Series(frame.index, index=frame.index).astype(str).str.strip().str.casefold()
+        row_mask |= index_values.isin(targets).to_numpy()
+    if not row_mask.any() and len(frame) == 1:
+        row_mask[0] = True
+    if not row_mask.any():
+        return None
+    row_position = int(np.flatnonzero(row_mask)[0])
+
+    adjusted_aliases = {
+        'padj', 'adjustedp', 'adjustedpvalue', 'adjp', 'adjpval',
+        'adjpvalue', 'fdr', 'fdrqval', 'fdrqvalue', 'qvalue', 'qval',
+        'anovapadj', 'omnibuspadj',
+    }
+    adjusted_columns = [
+        column for column in frame.columns
+        if _normalized_plot_column_name(column) in adjusted_aliases
+    ]
+    for column in adjusted_columns:
+        value = pd.to_numeric(pd.Series([frame.iloc[row_position][column]]), errors='coerce').iloc[0]
+        if pd.notna(value) and np.isfinite(float(value)):
+            return float(np.clip(value, 0.0, 1.0))
+
+    if not calculate_if_missing:
+        return None
+
+    if conditions:
+        grouped_columns = []
+        for columns in conditions.values():
+            valid_columns = [column for column in columns if column in frame.columns]
+            if valid_columns:
+                grouped_columns.append(valid_columns)
+    else:
+        sample_columns = _select_heatmap_expression_columns(frame)
+        inferred_groups = {}
+        for column in sample_columns:
+            text = str(column)
+            group_name = text.split('_', 1)[0] if '_' in text else 'Sample'
+            inferred_groups.setdefault(group_name, []).append(column)
+        grouped_columns = list(inferred_groups.values())
+
+    if len(grouped_columns) < 2:
+        return None
+
+    from scipy import stats
+
+    pvalues = np.full(len(frame), np.nan, dtype=float)
+    for row_index in range(len(frame)):
+        group_values = []
+        for columns in grouped_columns:
+            values = pd.to_numeric(frame.iloc[row_index][columns], errors='coerce').to_numpy(dtype=float)
+            values = values[np.isfinite(values)]
+            group_values.append(values)
+        if any(len(values) < 2 for values in group_values):
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            if len(group_values) == 2:
+                _, pvalue = stats.ttest_ind(
+                    group_values[1],
+                    group_values[0],
+                    equal_var=False,
+                    nan_policy='omit',
+                )
+            else:
+                _, pvalue = stats.f_oneway(*group_values)
+        if np.isfinite(pvalue):
+            pvalues[row_index] = float(pvalue)
+
+    if not np.isfinite(pvalues[row_position]):
+        return None
+    adjusted = _benjamini_hochberg_adjust(pvalues)
+    return float(adjusted[row_position])
+
+
+def _format_gene_padj(padj):
+    try:
+        value = float(padj)
+    except (TypeError, ValueError):
+        return 'padj = N/A'
+    if not np.isfinite(value):
+        return 'padj = N/A'
+    if value <= 0:
+        return 'padj < 1e-300'
+    if value < 0.001:
+        return f'padj = {value:.2e}'
+    return f'padj = {value:.4g}'
+
+
+def _annotate_gene_padj(ax, padj, fontsize=10):
+    """Write a gene-level adjusted p-value inside a Box/Violin Plot."""
+    label = _format_gene_padj(padj)
+    text = ax.text(
+        0.02,
+        0.98,
+        label,
+        transform=ax.transAxes,
+        ha='left',
+        va='top',
+        fontsize=fontsize,
+        fontfamily='Arial',
+        fontweight='bold',
+        color='#333333',
+        bbox=dict(
+            boxstyle='round,pad=0.28',
+            facecolor='white',
+            edgecolor='#B8B8B8',
+            alpha=0.9,
+        ),
+        zorder=20,
+    )
+    text._vis_gene_padj_label = True
+    ax._vis_gene_padj_value = padj
+    return text
+
+
 def _volcano_category_for_row(row, pvalue_threshold, log2fc_threshold):
     """Classify one volcano point by adjusted p-value and log2FC thresholds."""
     try:
@@ -1720,7 +1984,8 @@ def plot_two_group_comparison_heatmap(
         xtick_fontsize=10, ytick_fontsize=10, colorbar_label_fontsize=10,
         colorbar_tick_fontsize=8, group1_name='Control', group2_name='Treatment',
         group_colors=None, show_group_bar=True,
-        fast_render_cell_limit=HEATMAP_FAST_RENDER_CELL_LIMIT):
+        fast_render_cell_limit=HEATMAP_FAST_RENDER_CELL_LIMIT,
+        rank_by='log2fc', both_top_mode='overall'):
     """
     Plot Two-Group Comparison Heatmap - Z-score Normalized (R script equivalent)
     
@@ -1740,6 +2005,8 @@ def plot_two_group_comparison_heatmap(
     top_n: int - Number of top differential genes to display
     use_seaborn_clustering: bool - Whether to use seaborn's built-in clustering
     regulation_type: str - Regulation type filter: 'Up-regulated', 'Down-regulated', 'Both', or None
+    rank_by: str - Top N ranking metric: 'log2fc' or 'padj'
+    both_top_mode: str - Both selection: 'overall' or 'per_direction'
     col_cluster_mode: str - Column clustering mode: 'none', 'all', or 'within_group'
     
     Returns:
@@ -1758,6 +2025,13 @@ def plot_two_group_comparison_heatmap(
     if numeric_df.empty:
         
         return None
+
+    numeric_group1_cols = [col for col in group1_cols if col in numeric_df.columns]
+    numeric_group2_cols = [col for col in group2_cols if col in numeric_df.columns]
+    if not numeric_group1_cols or not numeric_group2_cols:
+        return None
+    all_selected_cols = numeric_group1_cols + numeric_group2_cols
+    numeric_df = numeric_df[all_selected_cols]
     
     # Import required libraries
     from scipy import stats
@@ -1788,46 +2062,54 @@ def plot_two_group_comparison_heatmap(
     all_gene_names = _heatmap_gene_labels(df, numeric_df)
     
     # =========================================================
-    # 筛选 top N 差异基因（基于组间平均 Z-score 差异）
+    # 筛选 top N 差异基因（基于组间平均表达差异或 Welch 检验 padj）
     # =========================================================
-    n_group1 = len(group1_cols)
-    group1_zscores = z_scores_all[:, :n_group1]
-    group2_zscores = z_scores_all[:, n_group1:]
-    
-    # 计算每组内的平均 Z-score
-    group1_mean_z = np.nanmean(group1_zscores, axis=1)
-    group2_mean_z = np.nanmean(group2_zscores, axis=1)
-    
-    # 计算差异分数和方向
-    diff_scores = np.abs(group2_mean_z - group1_mean_z)
-    diff_direction = group2_mean_z - group1_mean_z  # 正值表示上调，负值表示下调
-    
-    # 根据调控类型筛选基因
-    if regulation_type is not None and regulation_type != 'Both':
-        if regulation_type == 'Up-regulated':
-            # 只保留上调基因（group2 > group1）
-            up_mask = diff_direction > 0
-            sort_order = np.argsort(-diff_scores[up_mask])
-            # 转换回原始索引
-            sort_order = np.where(up_mask)[0][sort_order]
-        elif regulation_type == 'Down-regulated':
-            # 只保留下调基因（group2 < group1）
-            down_mask = diff_direction < 0
-            sort_order = np.argsort(-diff_scores[down_mask])
-            # 转换回原始索引
-            sort_order = np.where(down_mask)[0][sort_order]
+    n_group1 = len(numeric_group1_cols)
+
+    # 排名使用原始输入尺度的组均值差；输入为 log2 表达时即为 log2FC。
+    group1_mean_values = np.nanmean(data_values[:, :n_group1], axis=1)
+    group2_mean_values = np.nanmean(data_values[:, n_group1:], axis=1)
+    diff_direction = group2_mean_values - group1_mean_values
+    diff_scores = np.abs(diff_direction)
+
+    # Welch t-test + BH correction supplies padj ranking for expression matrices.
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        _, raw_pvalues = stats.ttest_ind(
+            data_values[:, n_group1:],
+            data_values[:, :n_group1],
+            axis=1,
+            equal_var=False,
+            nan_policy='omit',
+        )
+    adjusted_pvalues = _benjamini_hochberg_adjust(raw_pvalues)
+
+    ranking_df = pd.DataFrame({
+        'log2fc': diff_direction,
+        'padj': adjusted_pvalues,
+    })
+    regulation = regulation_type or 'Both'
+    if regulation == 'Up-regulated':
+        original_row_count = int((ranking_df['log2fc'] > 0).sum())
+    elif regulation == 'Down-regulated':
+        original_row_count = int((ranking_df['log2fc'] < 0).sum())
     else:
-        # Both 或 None：按差异绝对值排序
+        original_row_count = len(ranking_df)
+    if top_n is not None:
+        ranked_df = _select_top_ranked_rows(
+            ranking_df,
+            top_n=top_n,
+            regulation_type=regulation,
+            rank_by=rank_by,
+            both_top_mode=both_top_mode,
+        )
+        sort_order = ranked_df.index.to_numpy(dtype=int)
+    else:
         sort_order = np.argsort(-diff_scores)
+        original_row_count = len(sort_order)
     
     auto_limited_rows = False
-    original_row_count = len(sort_order)
 
-    # Apply gene count limit if top_n is specified
-    if top_n is not None:
-        max_genes = min(top_n, len(sort_order))
-        sort_order = sort_order[:max_genes]
-    
     # Reorder data based on differential scores
     data_zscore_sorted = z_scores_all[sort_order, :]
     gene_names_sorted = [all_gene_names[i] for i in sort_order]
@@ -8239,11 +8521,35 @@ if __name__ == '__main__':
     print('Circular chord diagram test completed')
 
 
+def _infer_expression_conditions_from_columns(columns):
+    """Infer replicate groups from common wide expression-matrix column names."""
+
+    groups = {}
+    technical_suffix = re.compile(
+        r'(?:[._\-\s]+(?:normalized|normalised|norm|counts?|expression|expr|tpm|fpkm|rpkm|cpm|rpm))+$',
+        flags=re.IGNORECASE,
+    )
+    replicate_suffix = re.compile(
+        r'(?:[._\-\s]*(?:rep(?:licate)?|sample|s)?[._\-\s]*\d+)$',
+        flags=re.IGNORECASE,
+    )
+    for column in columns:
+        text = str(column).strip()
+        base = technical_suffix.sub('', text).strip(' ._-')
+        base = replicate_suffix.sub('', base).strip(' ._-')
+        if not base and '_' in text:
+            base = text.split('_', 1)[0].strip()
+        group_name = base or 'Sample'
+        groups.setdefault(group_name, []).append(column)
+    return groups
+
+
 def plot_violin(normalized_data, gene_name, conditions=None, output_path=None,
                 colors=None, custom_title=None, show_grid=True,
                 violin_width=0.8, violin_edge_width=1.0, inner_line_width=1.0,
                 title_fontsize=14, label_fontsize=12, tick_fontsize=10,
-                legend_fontsize=9):
+                legend_fontsize=9, padj=None, padj_fontsize=10,
+                show_padj=True):
     """
     Plot Gene Expression Violin Plot (seaborn style with stripplot overlay)
     
@@ -8255,6 +8561,8 @@ def plot_violin(normalized_data, gene_name, conditions=None, output_path=None,
     colors: list - Color per group
     custom_title: str - Custom title
     show_grid: bool - Whether to show y-axis grid lines
+    padj: float - Adjusted p-value for the selected gene
+    show_padj: bool - Whether to write the selected gene's padj in the plot
     
     Returns:
     matplotlib.figure.Figure - Violin plot figure object
@@ -8289,16 +8597,9 @@ def plot_violin(normalized_data, gene_name, conditions=None, output_path=None,
                     group_names.append(group_name)
                     group_colors.append(colors[idx % len(colors)])
     else:
-        # Auto-infer groups from column name prefixes
-        col_groups = {}
-        for col in normalized_data.columns:
-            if '_' in str(col):
-                prefix = str(col).split('_')[0]
-            else:
-                prefix = 'Sample'
-            if prefix not in col_groups:
-                col_groups[prefix] = []
-            col_groups[prefix].append(col)
+        # Auto-infer groups from common replicate names such as tumor1,
+        # normal20, Ctrl_1, and tumor1_normalized.
+        col_groups = _infer_expression_conditions_from_columns(normalized_data.columns)
         
         for idx, (group_name, columns) in enumerate(col_groups.items()):
             values = normalized_data.loc[gene_name, columns].values.astype(float)
@@ -8331,6 +8632,13 @@ def plot_violin(normalized_data, gene_name, conditions=None, output_path=None,
     ax.set_xlabel('', fontsize=label_fontsize)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
+
+    if show_padj:
+        resolved_padj = (
+            padj if padj is not None else
+            _resolve_gene_padj(normalized_data, gene_name, conditions=conditions)
+        )
+        _annotate_gene_padj(ax, resolved_padj, fontsize=padj_fontsize)
     
     if show_grid:
         ax.grid(True, alpha=0.3, axis='y')
@@ -8881,8 +9189,9 @@ def plot_go_classification(gene_go_annotations, output_path=None, top_n=10, min_
     return fig
 
 
-def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_path=None, pvalue_threshold=0.05, 
+def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_path=None, pvalue_threshold=0.05,
                                      log2fc_threshold=1.0, plot_method='Default', top_n=10, regulation_type='Both',
+                                     rank_by='log2fc', both_top_mode='overall',
                                      selected_genes=None, up_color='#F4B8C1', down_color='#A8D0E6', 
                                      ns_color='#CCCCCC', show_grid=True, include_padj_zero=False, custom_title=None,
                                      point_size=30, highlight_point_size=50, threshold_line_width=1,
@@ -8900,6 +9209,8 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
     plot_method: str - Plotting method: 'Default', 'Specific Genes Volcano', 'Top N Genes'
     top_n: int - Number of top genes to show (for 'Top N Genes' method)
     regulation_type: str - Regulation type: 'Up-regulated', 'Down-regulated', 'Both'
+    rank_by: str - Top N ranking metric: 'log2fc' or 'padj'
+    both_top_mode: str - Both selection: 'overall' or 'per_direction'
     selected_genes: list - List of user-selected genes (for 'Specific Genes Volcano' method)
     up_color: str - Up-regulated gene color, default red
     down_color: str - Down-regulated gene color, default blue
@@ -8968,7 +9279,9 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
     elif plot_method == 'Top N Genes':
         # Method 3: Show top N genes by regulation type
         return _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshold, 
-                                         top_n, regulation_type, up_color, down_color, custom_title, show_grid=show_grid, padj_zero_df=padj_zero_df, ns_color=ns_color,
+                                         top_n, regulation_type, up_color, down_color, custom_title,
+                                         rank_by=rank_by, both_top_mode=both_top_mode,
+                                         show_grid=show_grid, padj_zero_df=padj_zero_df, ns_color=ns_color,
                                          point_size=point_size, highlight_point_size=highlight_point_size,
                                          threshold_line_width=threshold_line_width,
                                          gene_label_fontsize=gene_label_fontsize,
@@ -9260,7 +9573,8 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
                                threshold_line_width=1, gene_label_fontsize=9,
                                title_fontsize=14, label_fontsize=12,
                                tick_fontsize=10, legend_fontsize=10,
-                               legend_marker_size=1.0):
+                               legend_marker_size=1.0, rank_by='log2fc',
+                               both_top_mode='overall'):
     """Plot volcano highlighting top N genes by regulation type"""
     fig, ax = plt.subplots(figsize=(8.27, 11.69))
     
@@ -9289,18 +9603,13 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
         ax.set_title(custom_title if custom_title else f'Volcano Plot - Top {top_n} Genes (No Significant Genes Found)',
                     fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     else:
-        # Sort by absolute log2fc
-        sig_df['abs_log2fc'] = abs(sig_df['log2fc'])
-        
-        # Filter by regulation type
-        if regulation_type == 'Up-regulated':
-            sig_df = sig_df[sig_df['log2fc'] > 0]
-        elif regulation_type == 'Down-regulated':
-            sig_df = sig_df[sig_df['log2fc'] < 0]
-        # 'Both' keeps all significant genes
-        
-        # Select top N
-        sig_df = sig_df.nlargest(top_n, 'abs_log2fc')
+        sig_df = _select_top_ranked_rows(
+            sig_df,
+            top_n=top_n,
+            regulation_type=regulation_type,
+            rank_by=rank_by,
+            both_top_mode=both_top_mode,
+        )
         
         # Color by regulation direction
         up_genes = sig_df[sig_df['log2fc'] > 0]
@@ -9347,7 +9656,10 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
     ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
     reg_label = f'{regulation_type}' if regulation_type != 'Both' else 'Up/Down'
-    ax.set_title(custom_title if custom_title else f'Volcano Plot - Top {top_n} {reg_label} Genes',
+    if regulation_type == 'Both' and _normalize_both_top_mode(both_top_mode) == 'per_direction':
+        reg_label = f'{reg_label} per Direction'
+    rank_label = 'padj' if _normalize_top_rank_metric(rank_by) == 'padj' else '|log2FC|'
+    ax.set_title(custom_title if custom_title else f'Volcano Plot - Top {top_n} {reg_label} Genes by {rank_label}',
                 fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     
     # Threshold text
@@ -9378,7 +9690,8 @@ def plot_box(normalized_data, gene_name, conditions=None, output_path=None,
              colors=None, custom_title=None, show_grid=True, ax=None,
              box_width=0.5, box_line_width=2, median_line_width=2.5,
              point_size=30, point_edge_width=0.5, title_fontsize=14,
-             label_fontsize=12, tick_fontsize=10, legend_fontsize=9):
+             label_fontsize=12, tick_fontsize=10, legend_fontsize=9,
+             padj=None, padj_fontsize=10, show_padj=True):
     """
     Plot box plot for gene expression data, styled similar to R ggboxplot.
     
@@ -9389,6 +9702,8 @@ def plot_box(normalized_data, gene_name, conditions=None, output_path=None,
     - output_path: str, save path
     - colors: list of colors for each group, default ['#e04d39', '#5bbad6', '#1e9f86', '#f0a500', '#7b68ee']
     - custom_title: str, custom title
+    - padj: float, adjusted p-value for the selected gene
+    - show_padj: bool, write the selected gene's padj in the plot
     
     Returns:
     matplotlib.figure.Figure - Box plot figure object
@@ -9431,16 +9746,8 @@ def plot_box(normalized_data, gene_name, conditions=None, output_path=None,
                 group_names.append(group_name)
                 group_colors.append(colors[idx % len(colors)])
     else:
-        # If no conditions provided, try to detect from column names
-        detected_groups = {}
-        for col in normalized_data.columns:
-            if '_' in str(col):
-                condition = str(col).split('_')[0]
-            else:
-                condition = 'Sample'
-            if condition not in detected_groups:
-                detected_groups[condition] = []
-            detected_groups[condition].append(col)
+        # If no conditions are provided, infer them from common replicate names.
+        detected_groups = _infer_expression_conditions_from_columns(normalized_data.columns)
         
         for idx, (gname, cols) in enumerate(detected_groups.items()):
             values = normalized_data.loc[gene_name, cols].values.astype(float)
@@ -9508,6 +9815,13 @@ def plot_box(normalized_data, gene_name, conditions=None, output_path=None,
     ax.set_ylabel('Expression Value', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_title(custom_title or f'Box Plot - {gene_name}',
                  fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
+
+    if show_padj:
+        resolved_padj = (
+            padj if padj is not None else
+            _resolve_gene_padj(normalized_data, gene_name, conditions=conditions)
+        )
+        _annotate_gene_padj(ax, resolved_padj, fontsize=padj_fontsize)
     
     # Remove top/right spines, lighten left/bottom
     ax.spines['top'].set_visible(False)
@@ -9559,6 +9873,12 @@ def _wrap_chord_chart_label(value, max_chars=30):
             best_left = left
             best_right = right
     return '\n'.join((best_left, best_right))
+
+
+def _full_chord_chart_pathway_label(value, max_chars=36):
+    """Return the complete original pathway text, wrapped without dropping content."""
+    full_text = _clean_pathway_display_text(value)
+    return _wrap_chord_chart_label(full_text, max_chars=max_chars)
 
 
 def _chord_chart_label_rotation_alignment(angle_deg):
@@ -9817,7 +10137,7 @@ def plot_chord_chart(pathway_genes, output_path=None, pathway_colors=None,
         mid_rad = np.radians(mid_deg)
         lx = pathway_label_radius * np.cos(mid_rad)
         ly = pathway_label_radius * np.sin(mid_rad)
-        label = _wrap_pathway_display_label(pw, pathway_type='auto', max_chars=24)
+        label = _full_chord_chart_pathway_label(pw, max_chars=28)
         ha, rotation = _chord_chart_label_rotation_alignment(mid_deg)
         pathway_text = ax.text(lx, ly, label, ha=ha, va='center', fontsize=pathway_display_fontsize, fontfamily='Arial',
                 rotation=rotation, rotation_mode='anchor', multialignment=ha, linespacing=1.08,
@@ -9902,33 +10222,35 @@ def plot_chord_chart(pathway_genes, output_path=None, pathway_colors=None,
     title = custom_title if custom_title else 'Chord Chart'
     ax.set_title(title, fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', pad=20)
 
-    # Show the actual pathway colors when discrete pathway coloring is used.
-    if pvalue_data is None:
-        legend_handles = []
-        legend_labels = []
-        max_legend_items = 12
-        for pi, pw in enumerate(pathways[:max_legend_items]):
-            legend_handles.append(mpatches.Patch(facecolor=pw_colors[pi], edgecolor='white',
-                                                linewidth=0.5, alpha=0.9))
-            legend_labels.append(_wrap_pathway_display_label(pw, pathway_type='auto', max_chars=34))
-        if len(pathways) > max_legend_items:
-            legend_handles.append(mpatches.Patch(facecolor='white', edgecolor='white', linewidth=0.5))
-            legend_labels.append(f'{len(pathways) - max_legend_items} more pathways')
-        if legend_handles:
-            pathway_legend = ax.legend(
-                legend_handles,
-                legend_labels,
-                loc='center left',
-                bbox_to_anchor=(1.02, 0.5),
-                fontsize=legend_fontsize,
-                title='Pathway Colors',
-                title_fontsize=legend_fontsize,
-                frameon=True,
-                framealpha=0.9,
-                borderaxespad=0.0
-            )
-            pathway_legend.set_draggable(True)
-            chord_export_artists.append(pathway_legend)
+    # List every pathway with its complete original text. This legend is also
+    # retained in FDR-color mode so long radial labels can be read unambiguously.
+    legend_handles = []
+    legend_labels = []
+    for pi, pw in enumerate(pathways):
+        legend_handles.append(mpatches.Patch(
+            facecolor=pw_colors[pi],
+            edgecolor='white',
+            linewidth=0.5,
+            alpha=0.9,
+        ))
+        legend_labels.append(_full_chord_chart_pathway_label(pw, max_chars=42))
+    pathway_legend_columns = max(1, int(np.ceil(len(pathways) / 16.0)))
+    if legend_handles:
+        pathway_legend = ax.legend(
+            legend_handles,
+            legend_labels,
+            loc='center left',
+            bbox_to_anchor=(1.02, 0.5),
+            fontsize=legend_fontsize,
+            title='Pathways (full names)',
+            title_fontsize=legend_fontsize,
+            frameon=True,
+            framealpha=0.9,
+            borderaxespad=0.0,
+            ncol=pathway_legend_columns,
+        )
+        pathway_legend.set_draggable(True)
+        chord_export_artists.append(pathway_legend)
 
     # Add FDR draggable colorbar if pvalue_data is provided
     if pvalue_data is not None:
@@ -9957,10 +10279,7 @@ def plot_chord_chart(pathway_genes, output_path=None, pathway_colors=None,
             norm_cb = TwoSlopeNorm(vmin=vmin_ccb, vcenter=vcenter_ccb, vmax=vmax_ccb)
         _create_draggable_colorbar(fig, cmap, norm_cb, label='FDR', label_fontsize=fdr_colorbar_fontsize, tick_fontsize=fdr_colorbar_fontsize)
 
-    if pvalue_data is None:
-        fig.tight_layout(rect=[0.02, 0.02, 0.80, 0.98])
-    else:
-        fig.tight_layout(rect=[0.02, 0.02, 0.88, 0.98])
+    fig.tight_layout(rect=[0.02, 0.02, 0.80, 0.98])
     fig._chord_chart_label_fontsize = shared_label_fontsize
     fig._chord_chart_gene_label_fontsize = gene_display_fontsize
     fig._chord_chart_pathway_label_radius = pathway_label_radius
@@ -9977,6 +10296,11 @@ def plot_chord_chart(pathway_genes, output_path=None, pathway_colors=None,
     fig._chord_chart_pdf_export_size_inches = (fig_size, fig_size)
     fig._chord_chart_export_all_text_artists = True
     fig._chord_chart_export_extra_artists = tuple(chord_export_artists)
+    fig._chord_chart_full_pathway_labels = tuple(
+        _clean_pathway_display_text(pathway) for pathway in pathways
+    )
+    fig._chord_chart_pathway_legend_count = len(legend_labels)
+    fig._chord_chart_all_pathway_names_visible = True
     fig._vis_keep_artist_sizes_on_scroll = True
     fig._vis_skip_auto_layout = True
     fig._pathway_filter_queries = pathway_queries
@@ -13357,7 +13681,8 @@ def plot_multi_heatmap_sidebyside(datasets, group_configs=None, labels=None,
                                    row_cluster=True, col_cluster=False,
                                    col_cluster_mode='within_group',
                                    custom_cmap=None, top_n=None,
-                                   regulation_type=None):
+                                   regulation_type=None, rank_by='log2fc',
+                                   both_top_mode='overall'):
     """
     并排显示多个热图
     
@@ -13384,6 +13709,10 @@ def plot_multi_heatmap_sidebyside(datasets, group_configs=None, labels=None,
         显示 Top N 差异基因
     regulation_type : str or None
         调控类型筛选
+    rank_by : str
+        Top N 排名指标：log2fc 或 padj
+    both_top_mode : str
+        Both 模式：overall 或 per_direction
     
     Returns:
     --------
@@ -13446,15 +13775,20 @@ def plot_multi_heatmap_sidebyside(datasets, group_configs=None, labels=None,
             ax.set_title(labels[i], fontsize=11, fontweight='bold')
             continue
         
-        # Top N 筛选（如果有 log2fc 和 padj 列）
-        if top_n and 'log2fc' in df.columns and 'padj' in df.columns:
-            if regulation_type == 'Up-regulated':
-                filtered = df[df['log2fc'] > 0].nlargest(top_n, 'log2fc')
-            elif regulation_type == 'Down-regulated':
-                filtered = df[df['log2fc'] < 0].nsmallest(top_n, 'log2fc')
-            else:
-                filtered = df.reindex(df['log2fc'].abs().nlargest(top_n).index)
+        # Top N 筛选（优先使用差异统计列）
+        if top_n and 'log2fc' in df.columns:
+            filtered = _select_top_ranked_rows(
+                df,
+                top_n=top_n,
+                regulation_type=regulation_type or 'Both',
+                rank_by=rank_by,
+                both_top_mode=both_top_mode,
+            )
             plot_df = plot_df.loc[plot_df.index.intersection(filtered.index)]
+            if plot_df.empty:
+                ax.text(0.5, 0.5, f'{labels[i]}\nNo ranked genes found', ha='center', va='center')
+                ax.set_title(labels[i], fontsize=11, fontweight='bold')
+                continue
         
         # Z-score 标准化（按行）
         row_means = plot_df.mean(axis=1)
@@ -13516,7 +13850,8 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
                                group_colors=None, figsize=(9.5, 7.2),
                                zscore_range=2.0, row_cluster=True, col_cluster=True,
                                col_cluster_mode='within_group',
-                               custom_cmap=None, top_n=None, regulation_type=None):
+                               custom_cmap=None, top_n=None, regulation_type=None,
+                               rank_by='log2fc', both_top_mode='overall'):
     """
     合并多组数据为一个热图，用顶部色条标注样本来源组
     
@@ -13540,6 +13875,10 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
         列聚类
     custom_cmap : colormap or None
         自定义热图色条
+    rank_by : str
+        Top N 排名指标：log2fc 或 padj
+    both_top_mode : str
+        Both 模式：overall 或 per_direction
     
     Returns:
     --------
@@ -13584,6 +13923,7 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
     merged_dfs = []
     merged_column_groups = []
     has_configured_subgroups = False
+    ranking_frames = []
     
     for i, df in enumerate(datasets):
         # 获取分组列
@@ -13616,6 +13956,13 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
                 selected_cols = _select_heatmap_expression_columns(df)
         else:
             selected_cols = _select_heatmap_expression_columns(df)
+
+        if 'log2fc' in df.columns:
+            rank_frame = pd.DataFrame(index=df.index)
+            rank_frame['log2fc'] = pd.to_numeric(df['log2fc'], errors='coerce')
+            if 'padj' in df.columns:
+                rank_frame['padj'] = pd.to_numeric(df['padj'], errors='coerce')
+            ranking_frames.append(rank_frame)
         
         # 为避免列名冲突，如果有重复则添加后缀
         renamed_cols = {}
@@ -13669,11 +14016,36 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
         ax.text(0.5, 0.5, 'No overlapping genes found', ha='center', va='center')
         return fig
     
-    # Top N 筛选
-    if top_n and len(merged_df) > top_n:
-        # 按方差取 top N
-        variances = merged_df.var(axis=1)
-        merged_df = merged_df.loc[variances.nlargest(top_n).index]
+    # Top N 筛选：多数据集使用平均 log2FC 与最小 padj 聚合排名。
+    if top_n:
+        aggregated_rank = None
+        if ranking_frames:
+            combined_rank = pd.concat(ranking_frames, axis=0)
+            rank_aggregation = {'log2fc': 'mean'}
+            if 'padj' in combined_rank.columns:
+                rank_aggregation['padj'] = 'min'
+            aggregated_rank = combined_rank.groupby(level=0, sort=False).agg(rank_aggregation)
+            aggregated_rank = aggregated_rank.loc[
+                aggregated_rank.index.intersection(merged_df.index)
+            ]
+
+        if aggregated_rank is not None and not aggregated_rank.empty:
+            ranked = _select_top_ranked_rows(
+                aggregated_rank,
+                top_n=top_n,
+                regulation_type=regulation_type or 'Both',
+                rank_by=rank_by,
+                both_top_mode=both_top_mode,
+            )
+            merged_df = merged_df.loc[merged_df.index.intersection(ranked.index)]
+        elif len(merged_df) > top_n:
+            variances = merged_df.var(axis=1)
+            merged_df = merged_df.loc[variances.nlargest(top_n).index]
+
+    if merged_df.empty:
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ax.text(0.5, 0.5, 'No ranked genes found', ha='center', va='center')
+        return fig
     
     # Z-score 标准化（按行）
     row_means = merged_df.mean(axis=1)

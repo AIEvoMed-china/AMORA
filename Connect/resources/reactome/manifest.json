@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "resource": "Reactome Pathways Gene Set",
+  "release": 97,
+  "release_date": "2026-06-30",
+  "species": "Homo sapiens",
+  "file": "ReactomePathways.gmt",
+  "hierarchy_file": "ReactomePathwaysRelation.txt",
+  "hierarchy_source_url": "https://reactome.org/download/current/ReactomePathwaysRelation.txt",
+  "hierarchy_sha256": "fd49a624d80c14eb37ae57a02e141d574d5ede3f60022bb99edbd909448a3f1e",
+  "hierarchy_size_bytes": 634259,
+  "hierarchy_relation_count": 23717,
+  "source_url": "https://reactome.org/download/current/ReactomePathways.gmt.zip",
+  "license": "CC0 1.0 Universal",
+  "sha256": "89983d5c1f0af11c52edfeee7323eb425580ac6281d387a528562ab1787ce56b",
+  "size_bytes": 1032186,
+  "pathway_count": 2868,
+  "unique_gene_member_count": 11990,
+  "stable_id_prefix": "R-HSA-",
+  "validated_at": "2026-08-07",
+  "validation": {
+    "invalid_rows": 0,
+    "duplicate_pathway_names": 0,
+    "duplicate_stable_ids": 0,
+    "duplicate_members_within_pathways": 0,
+    "minimum_pathway_size": 1,
+    "median_pathway_size": 16,
+    "maximum_pathway_size": 2622
+  }
+}

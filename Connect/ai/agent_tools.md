@@ -9,16 +9,25 @@ Return only JSON when asked to build an Agent plan from the chat:
 ```json
 {
   "summary": "Short human-readable plan summary.",
+  "partial_execution_policy": "best_effort",
   "steps": [
     {
+      "id": "inspect_input",
+      "goal": "Inspect the supplied data table",
       "tool": "inspect_table_columns",
       "args": {
         "file_path": "ATTACHED_FILE"
-      }
+      },
+      "depends_on": [],
+      "expected_outputs": ["table inspection record"],
+      "on_error": "continue_independent"
     }
-  ]
+  ],
+  "unfulfilled_requirements": []
 }
 ```
+
+Decompose each user request into the smallest meaningful operations and deliverables. If only part of one task is supported, keep every supported operation in `steps` and list every unsupported or input-blocked requested operation in `unfulfilled_requirements`; never reject the useful supported part and never silently drop the unsupported part. For example, if differential significance can be calculated but requested significance ranking cannot be executed, run the significance calculation, return its unranked result, and list ranking plus the ranked output as unfulfilled. Give every executable step a stable `id`; use `depends_on` so a failed prerequisite blocks only its dependents while independent steps continue. Use `partial_execution_policy: "best_effort"` unless the user explicitly requires all-or-nothing execution.
 
 Use `ATTACHED_FILE` when the user has dragged one or more input files into the chat input or pasted one or more file paths. When multiple raw expression tables are attached, the Agent uses the same merge behavior as Data Matrix Analysis: first column as gene identifier, filename prefix added to every sample column, horizontal merge by gene, and missing values filled with -1. Use `last_pvalue_result` when a plot should use the p-value result produced by an earlier step.
 Use `last_enrichment_result` when a plot should use the pathway/GSEA plotting table produced by an earlier enrichment step.
@@ -30,7 +39,7 @@ If a white-listed tool can perform the requested software operation, plan that t
 
 Execution tools must delegate to the same application functions/workers used by the GUI pages wherever those functions exist. Do not plan a parallel algorithm with different defaults for an existing software feature.
 
-PCA boundaries: PCA Plot can display PC coordinate columns and variance columns from software-generated PCA plot tables such as `pca_plot_data.csv` or `raw_analysis_pca_scores.csv`. The Agent may read `PC1_variance_percent`/`PC2_variance_percent` from those files. When a task explicitly asks for PCA explained variance and no plot table exists, the Agent may use the built-in Gene2DiseaseTools PCA variance utility only; record the transform, denominator, sample/feature counts, and any benchmark-compatibility mode. Do not compute PCA variance with any separate ad hoc PCA/SVD path.
+PCA boundaries: PCA Plot can display PC coordinate columns and variance columns from software-generated PCA plot tables such as `pca_plot_data.csv` or `raw_analysis_pca_scores.csv`. The Agent may read `PC1_variance_percent`/`PC2_variance_percent` from those files. When a task explicitly asks for PCA explained variance and no plot table exists, the Agent may use the built-in Gene2DiseaseTools PCA variance utility only; record the transform, denominator, and sample/feature counts. Do not compute PCA variance with any separate ad hoc PCA/SVD path.
 
 Log-transform preflight: for PCA, p-value, fold-change, and other numeric tasks that mention log/log2/log10/transformed/pseudocount, first decide whether the wording describes the current input state or requests a new transform. Then inspect the data scale when files are available. Record value range, q95/q99, integer-like fraction, inferred log state, requested transform, resolved transform, and any wording/data conflict. Do not silently apply a second log transform to data that already looks log-transformed. If the task says the matrix is already log-transformed, use the stored values directly while recording whether the numeric profile agrees or conflicts.
 
@@ -40,12 +49,14 @@ When a tool has adjustable parameters, include concrete values in `args` instead
 
 ### understand_user_request
 
-Purpose: understand the user's goal before any data processing. Use this for ordinary user requests, not only benchmark tasks.
+Purpose: understand the user's goal before any data processing. Use this for every ordinary user request, including batch task folders.
 
 This read-only layer extracts:
 
 - primary intent and secondary intents
+- a versioned `requirement_spec`: action, target entities, requested metrics, comparison direction, filters, transformations, aggregation, rounding, output type, explicit source hints, constraints, ambiguities, and confidence
 - structured task intent: requested metric/output, target gene/protein/entity, contrast/context, modality, metric candidates, and interpretation warnings
+- a permission-aware `source_resolution`: direct inputs, directory-discovered files, manifest/instruction references, resolved paths, detected formats, missing/remote/out-of-scope status, and excluded answer-key status
 - requested outputs such as tables, figures, annotations, reports, or short answers
 - missing information that may affect downstream analysis, such as sample grouping, expression scale, contrast direction, enrichment gene sets, or output format
 - constraints and assumptions
@@ -58,17 +69,23 @@ Args:
   "user_request": "Original user message",
   "input_files": "ATTACHED_FILE",
   "task_dir": "",
-  "task_text": ""
+  "task_text": "",
+  "requirement_spec": {},
+  "resolve_source_references": true,
+  "max_source_candidates": 1000,
+  "include_content_profiles": true,
+  "max_profile_files": 100,
+  "max_preview_rows": 5
 }
 ```
 
-This tool must not process data, calculate statistics, generate figures, execute arbitrary code, or read answer keys. Analysis and plotting after this step must stay inside the Gene2DiseaseTools tool space.
+This tool reads bounded content previews so requirement understanding is based on the actual files rather than filenames alone. Table profiles include every Excel worksheet and every detected logical delimited-table block, plus useful-column and likely-table-role analysis. Source resolution can follow relative paths declared in JSON/TOML/INI/YAML-like manifests or instruction text, but it stays inside roots derived from user-selected inputs, never downloads remote references, and never reads answer-key contents. At this stage formats such as RDS/RData/HDF5/archives are identified as sources only; they are not deserialized or extracted. The tool must not calculate downstream statistics, generate figures, execute arbitrary code, or read answer keys. Analysis and plotting after this step must stay inside the Gene2DiseaseTools tool space.
 
 ### read_text_file
 
 Purpose: read task-instruction text such as `question.txt`, `question.md`, `README.txt`, `README.md`, or `task.json` in read-only mode.
 
-Use this for BixBench-style task questions and task descriptions. Do not use `inspect_table_columns` for question or README text files.
+Use this for task questions and task descriptions in any collection layout. Do not use `inspect_table_columns` for question or README text files.
 
 Args:
 
@@ -86,7 +103,7 @@ This tool does not run analysis, generate plots, modify files, execute code, or 
 
 Purpose: inspect a task folder in read-only mode, locate `question.txt`/`question.md`, list supported data files, and note excluded answer-key files without reading them.
 
-Use this first when the user provides a task directory such as a BixBench task folder.
+Use this first when the user provides a directory containing instructions and local inputs.
 
 Args:
 
@@ -95,7 +112,10 @@ Args:
   "task_dir": "ATTACHED_FILE",
   "max_files": 300,
   "include_text_preview": true,
-  "max_text_chars": 6000
+  "max_text_chars": 6000,
+  "include_table_profiles": true,
+  "max_profile_files": 100,
+  "max_preview_rows": 5
 }
 ```
 
@@ -103,7 +123,7 @@ Args:
 
 Purpose: inspect a root directory containing one or many task subfolders in read-only mode. It automatically discovers child folders with `question.txt`, `question.md`, `task.txt`, or `task.md`, previews each task question, lists each task's data files, and notes excluded answer-key files without reading them.
 
-Use this when the user provides a benchmark root directory, asks to process every subfolder, or asks why the Agent cannot identify files by itself. If a root path is supplied, do not ask the user to manually list child task folders.
+Use this when the user provides a batch root directory, asks to process every subfolder, or asks why the Agent cannot identify files by itself. If a root path is supplied, do not ask the user to manually list child task folders.
 
 Args:
 
@@ -113,7 +133,10 @@ Args:
   "max_tasks": 300,
   "max_files_per_task": 300,
   "include_text_preview": true,
-  "max_text_chars": 2500
+  "max_text_chars": 2500,
+  "include_table_profiles": true,
+  "max_profile_files_per_task": 100,
+  "max_preview_rows": 5
 }
 ```
 
@@ -121,7 +144,7 @@ This tool does not run calculations, generate figures, modify files, execute cod
 
 ### solve_task_collection
 
-Purpose: solve supported tasks in a user-provided task collection after the general task-understanding scan. This tool is not tied to BixBench or `question.txt`; it uses discovered task instruction text, explicit user request text, and local supported data tables. It writes per-task answer/status files and never reads answer-key or solution files.
+Purpose: solve supported tasks in a user-provided task collection after the general task-understanding scan. It is independent of any named collection or required instruction filename; it uses discovered task instruction text, explicit user request text, and local supported data tables. It writes per-task answer/status files and never reads answer-key or solution files.
 
 Use this when the user asks to complete, run, solve, answer, or process every task/subfolder. Do not use it for inventory-only requests such as "just list tasks" or "scan only".
 
@@ -135,7 +158,9 @@ Args:
 }
 ```
 
-Outputs include `task_answers.csv`, `task_answers.xlsx` when Excel export is available, `task_answers.txt`, and `task_answers.json`. Each row contains task id, status (`answered`, `unsupported`, or `error`), answer, method, evidence, files used, and limitations. `unsupported` is an honest final status for tasks requiring unavailable external gene-set libraries, ID mappings, unsupported statistical workflows, or additional user rules.
+Only the strict general-solver registry is reachable from this tool. Routing may use request semantics, table columns, worksheet structure, cross-table identifiers, and declared format semantics; it must not use task IDs, known outputs, or fixed dataset filenames. Thresholds, sample exclusions, transforms, group references, model formulas, and comparison directions must be traceable to the request, the input schema/data, or an explicitly declared standard. A material unresolved choice produces `needs_clarification` with no final answer.
+
+Outputs include `task_answers.csv`, `task_answers.xlsx` when Excel export is available, `task_answers.txt`, and `task_answers.json`. Each row contains task id, solver policy, status (`answered`, `needs_clarification`, `unsupported`, or `error`), answer, method, evidence, files used, and limitations. `unsupported` is an honest final status for workflows that have not yet been implemented in a fully parameterized, collection-independent form.
 
 ### inspect_answer_keys_for_solved_tasks
 
@@ -169,7 +194,9 @@ This tool does not run calculations or visualizations. It only recommends possib
 
 ### inspect_table_columns
 
-Purpose: read one CSV, TSV, table-like TXT, XLS, XLSX, or GMT data table, or merge multiple raw expression tables with the Data Matrix Analysis method, then report shape, columns, dtypes, and a small preview.
+Purpose: read one CSV, TSV, table-like TXT, XLS, XLSX (including the common `.xlxs` filename typo), or GMT file, or merge multiple raw expression tables with the Data Matrix Analysis method. It inspects every Excel worksheet and every detected logical table region, then reports per-table shape, columns, dtypes, first/tail previews, missingness, inferred table role, useful fields, and a request-aware recommended table.
+
+CSV files do not formally contain worksheets. When a CSV/TSV/TXT file contains separate table blocks divided by blank rows or blank columns, each block is exposed as a logical table and inspected separately. Preview files are written per logical table. Reading all tables does not mean every row is copied into model context; previews are bounded while full shapes and structural summaries are retained.
 
 Do not use this for `question.txt`, `README.txt`, Markdown instructions, or task-description text. Use `read_text_file` instead.
 
@@ -177,9 +204,15 @@ Args:
 
 ```json
 {
-  "file_path": "ATTACHED_FILE"
+  "file_path": "ATTACHED_FILE",
+  "sheet_name": "optional worksheet selected for downstream use",
+  "table_name": "optional logical table selected for downstream use",
+  "table_index": 0,
+  "max_preview_rows": 8
 }
 ```
+
+Do not silently use the first worksheet when another sheet is more relevant. Inspect all first; pass `sheet_name`, `table_name`, or zero-based `table_index` to a later analysis step when the intended table is clear from the user request and content profile.
 
 ### auto_analyze_dataset
 
@@ -334,7 +367,50 @@ Outputs:
 - `multiomics_mapping_issues.csv`: soft warnings for missing p/FDR/log2FC/omics columns.
 - `multiomics_summary.txt`, `multiomics_method_notes.txt`, and `multiomics_integration_parameters.txt`.
 
+### query_reactome
+
+Purpose: query the current official Reactome Content Service or Analysis Service without adding a third-party Reactome wrapper dependency.
+
+Modes:
+
+- `version`: return the live Reactome database version.
+- `pathway`: retrieve one `R-HSA-*` stable pathway record; set `include_participants=true` to export its physical entities.
+- `search`: search current pathway records by keyword and species.
+- `analyze`: submit genes or identifiers, or a gene-list file, to the Reactome Analysis Service.
+- `token`: retrieve a prior Analysis Service result by token.
+- `auto`: infer the mode from `stable_id`, `token`, identifiers/file input, or `query`.
+
+Args:
+
+```json
+{
+  "mode": "analyze",
+  "identifiers": ["TP53", "PTEN", "MYC"],
+  "species": "Homo sapiens",
+  "project_to_human": true,
+  "include_disease": true,
+  "include_interactors": false,
+  "page_size": 100,
+  "pvalue": 1.0,
+  "timeout": 30,
+  "fallback_local": true
+}
+```
+
+For a file, use `file_path`, optional `sheet_name`/`table_name`/`table_index`, and optional `gene_col`. The tool writes the raw official response, a flat CSV result, and a readable query summary. The Analysis Service token is retained in the result and summary so a later `mode=token` call can continue the query. If the API is unavailable and `fallback_local=true`, only the bundled Homo sapiens Reactome GMT can be used. The fallback reports stable IDs and exact gene-membership overlaps and deliberately leaves p-value/FDR empty.
+
+Outputs:
+
+- `reactome_<mode>_raw.json`
+- `reactome_<mode>_results.csv`
+- `reactome_pathway_participants.csv`, when requested and available
+- `reactome_query_summary.json/txt`
+
+Use `run_pathway_enrichment`, not `query_reactome`, for local GSEA/ORA from a differential-expression result or for a fixed historical Reactome release.
+
 ### query_gene_list
+
+Use this only for an explicit gene annotation, gene-disease association, or gene-to-pathway mapping request. Do not append it automatically after differential expression, GSEA, or ORA.
 
 Purpose: run Gene Set Annotation-style disease association lookup for a list of genes, optionally also exporting KEGG pathway mapping files. Disease querying uses the same Open Targets access path and score threshold used by the Gene Set Annotation worker. Related genes use the same local `gn.txt` lookup.
 
@@ -348,11 +424,15 @@ Args:
   "species": "Human",
   "disease_filter": "",
   "include_pathways": true,
-  "include_go": false
+  "include_go": false,
+  "include_reactome": false,
+  "reactome_page_size": 100
 }
 ```
 
 Use `genes` for a short typed list, or `file_path` for a CSV/TSV/TXT/XLSX gene list. If `gene_col` is omitted, the first column is used. For GO, Gene Ontology, GO annotation, GO enrichment, biological process, molecular function, or cellular component requests, keep `include_go: true`; the executor writes `gene_go_mapping.csv` plus `gene_go_mapping.gmt` from the bundled local GO GMT when available and falls back to the built-in GO query if needed.
+
+Set `include_reactome: true` only for an explicit current Reactome annotation request. This submits the same genes to `query_reactome` in analyze mode and adds the Reactome result files to the gene-query outputs.
 
 Outputs:
 
@@ -362,6 +442,7 @@ Outputs:
 - gene_pathway_mapping.csv, when pathway export is enabled
 - gene_pathway_mapping.gmt, when pathway export is enabled
 - gene_go_mapping.csv/gmt, when `include_go` is true and GO lookup succeeds
+- reactome_analyze_results.csv and the raw/query-summary files, when `include_reactome` is true
 - gene_query_summary.txt
 
 ### search_single_gene
@@ -397,9 +478,17 @@ Args:
   "down_color": "#4575b4",
   "ns_color": "#bdbdbd",
   "mark_method": "Mark TOPN",
-  "top_n": 10
+  "top_n": 10,
+  "regulation_type": "Both",
+  "rank_by": "padj",
+  "both_top_mode": "per_direction"
 }
 ```
+
+For Volcano Plot and two-group expression Heatmap Top N modes, `rank_by` can be
+`log2fc` or `padj`. With `regulation_type="Both"`, `both_top_mode="overall"`
+selects N features total, while `"per_direction"` selects up to N up-regulated
+and N down-regulated features.
 
 For `plot_type=upset`, common arguments are `mode`, `set_cols`, `item_col`, `group_col`, `signature_col`, `size_col`, `label_col`, `top_n`, `max_sets`, `sort_by`, `show_counts`, and colors. Prefer `last_multiomics_upset`, Data Matrix Analysis `_analysis_upset_intersections.csv`, or AI `multiomics_upset_intersections.csv` when available.
 
@@ -439,7 +528,7 @@ Supported `plot_type` values:
 - line
 - bar
 
-For PCA Plot, use Data Matrix Analysis `Visualization_Plotting/Expression_QC/PCA_Plot/pca_plot_data.csv` when available and include `pc_x`, `pc_y`, `group_col`, and `sample_col` only when the defaults (`PC1`, `PC2`, `group`, `sample`) are not correct. For Omics Correlation Plot, use pair tables with `log2fc_x`, `log2fc_y`, and `omics_pair`, or standardized rows with `feature_key`, `omics_type`, and `log2fc`; it saves `omics_correlation_summary.csv` when generated by the Agent. For line and bar charts, include `x_col`, `y_col`, and optionally `group_col`. For pie charts, use the first two columns unless the user names category and value columns. For expression heatmap, box, and violin plots, include `conditions` when group assignments are needed. For pathway, up_down_pathway, chord_diagram, network_pathway, and chord_chart, use a GMT file or a `gene_name,pathway` mapping table.
+For PCA Plot, use Data Matrix Analysis `Visualization_Plotting/Expression_QC/PCA_Plot/pca_plot_data.csv` when available and include `pc_x`, `pc_y`, `group_col`, and `sample_col` only when the defaults (`PC1`, `PC2`, `group`, `sample`) are not correct. For Omics Correlation Plot, use pair tables with `log2fc_x`, `log2fc_y`, and `omics_pair`, or standardized rows with `feature_key`, `omics_type`, and `log2fc`; it saves `omics_correlation_summary.csv` when generated by the Agent. For line and bar charts, include `x_col`, `y_col`, and optionally `group_col`. For pie charts, use the first two columns unless the user names category and value columns. For expression heatmap, box, and violin plots, include `conditions` when group assignments are needed. Box and violin plots write the selected gene's padj inside the figure: they prefer an existing padj/FDR value, then a sibling ranked-features cache file, and otherwise calculate a grouped test followed by BH correction; `padj_fontsize` controls that annotation. For pathway, up_down_pathway, chord_diagram, network_pathway, and chord_chart, use a GMT file or a `gene_name,pathway` mapping table.
 
 Outputs:
 
@@ -478,12 +567,22 @@ Args:
 {
   "file_path": "ATTACHED_FILE",
   "gmt_file": "optional full path to a GMT file",
-  "gene_set_source": "KEGG or GO",
+  "gene_set_source": "KEGG, GO, or Reactome",
   "include_go": false,
   "method": "gsea",
+  "input_role": "full_de_result",
   "gene_col": "optional gene column name",
+  "rank_col": "log2fc",
   "log2fc_col": "optional log2fc column name",
-  "fdr_threshold": 0.25,
+  "padj_col": "padj",
+  "pvalue_col": "pvalue",
+  "permutation_num": 1000,
+  "weight": 1.0,
+  "min_size": 15,
+  "max_size": 500,
+  "seed": 42,
+  "threads": 1,
+  "fdr_threshold": 0.05,
   "threshold_metric": "fdr_le",
   "top_n": 20,
   "target_pathways": ["cell cycle"],
@@ -498,10 +597,13 @@ Args:
 Input rules:
 
 - The differential expression table must contain gene names and a numeric `log2fc` column. If `gene_col` is omitted, the first column is used, matching the Gene Set Enrichment page behavior.
+- GSEA always uses every valid gene in the complete unfiltered differential-expression table. Do not pass a significant/DEG/downstream-filtered table. If `file_path` is filtered, also provide `full_de_file`; the executor otherwise looks for the current `last_pvalue_result` or a sibling `pvalue_result.csv`/all-genes table and stops with an error when no complete table is available.
 - If `gmt_file` is provided, it is parsed as a GMT pathway set file.
-- If `gmt_file` is not provided, the Agent uses the bundled human KEGG gene sets by default and writes the exact GMT used into the output folder so the user can inspect or reuse it. For GO/Gene Ontology requests, set `gene_set_source: "GO"` or `include_go: true`; the executor prefers the bundled local GO GMT, writes `gene_go_mapping.gmt`, then runs the same Gene Set Enrichment implementation on that GO GMT. If the local GO GMT is unavailable, it falls back to the built-in GO query.
+- If `gmt_file` is not provided, the Agent uses the bundled human KEGG gene sets by default and writes the exact GMT used into the output folder so the user can inspect or reuse it. Set `gene_set_source: "Reactome"` to use the bundled human Reactome V97 GMT; Reactome stable IDs (`R-HSA-*`) are retained in result tables. For GO/Gene Ontology requests, set `gene_set_source: "GO"` or `include_go: true`; the executor prefers the bundled local GO GMT and writes the complete GO GMT plus gene-pathway mapping CSV. It does not append an arbitrary 80-gene annotation query. If the local GO GMT is unavailable, it falls back to the built-in GO query.
 - Use `output_subdir` when running KEGG and GO enrichment in the same task; otherwise both analyses use the same standard GSEA filenames.
-- `method` can be `gsea` or `gsva`; `gsva` runs the page's `run_gsva_analysis` implementation with ssGSEA mode.
+- Run GSEA and ORA as separate `run_pathway_enrichment` steps rather than `method: "both"` when the user requests separate result folders or exact method-specific thresholds. `gsva` runs the page's `run_gsva_analysis` implementation with ssGSEA mode.
+- GSEA parameters are explicit: `permutation_num`, `weight`, `min_size`, `max_size`, `seed`, and `threads`. GO-BP, GO-CC, GO-MF, and KEGG each run in a disposable process, while all GSEApy reports, rankings, GMT files, aliases, and the requested running-score figures remain on disk.
+- ORA uses all valid genes from the complete statistical table as its default background. Set `padj_threshold`, `abs_log2fc_threshold`, `direction`, `min_size`, `max_size`, and `fdr_threshold`; use `direction: "separate"` for independent up/down results.
 - `threshold_metric` controls the filtered/significant subset. GSEA supports `fdr_le`, `pval_le`, `fwerp_le`, `abs_nes_ge`, `nes_ge`, `nes_le`, and `hits_ge`; GSVA supports `fdr_le`, `pval_le`, `abs_gsva_score_ge`, `gsva_score_ge`, `gsva_score_le`, and `hits_ge`.
 - When the user names a pathway such as `cell cycle`, pass it in `target_pathways` and select `bubble`, `ridge`, or both in `plot_types`. The default `contains` match is case-insensitive and also matches labels such as `KEGG_CELL_CYCLE` and `Mitotic cell cycle`; use `exact` only when requested.
 - Targeted plots retain explicitly requested pathway rows by default even when they exceed the FDR display threshold. The original FDR remains in the matched table and figure color scale; set `include_nonsignificant_targets=false` to require the threshold.
@@ -510,6 +612,7 @@ Outputs:
 
 - pathway_analysis_input.csv
 - gene_sets_used_builtin_human_kegg.gmt, when no GMT is supplied
+- gene_sets_used_builtin_reactome_v97.gmt, when `gene_set_source` is `Reactome`
 - gsea_analysis_results.csv
 - gsea_analysis_results.xlsx
 - gsea_significant_pathways.csv
@@ -520,6 +623,9 @@ Outputs:
 - gsea_target_pathway_matches.csv or gsva_target_pathway_matches.csv when `target_pathways` is used
 - gsea_target_pathways_bubble.png and/or gsea_target_pathways_ridge.png for targeted GSEA figures
 - gsea_bubble.png, when plotting succeeds
+- ora_all_results.csv and ora_all_results.xlsx for ORA
+- ora_background_genes.csv plus separate foreground files for ORA
+- per-collection `*_worker_status.json`, stdout, and stderr logs for process diagnostics
 
 Only software-supported chart outputs, such as the Agent-created PCA/Omics Correlation/Multi-Omics Evidence Heatmap/Venn/UpSet/bubble/ridge/volcano plots, should be returned as image results. Native pathway running-score images written internally by the GSEA engine are not Scientific Visualization chart types and should not be listed or previewed as Agent figure outputs.
 
@@ -621,6 +727,7 @@ outputs/ai_tasks/<timestamp>/
 Each run should include:
 
 - README.txt at the task-folder root
+- completion_report.txt, completion_report.csv, and completion_report.json with completed and unfinished requested deliverables
 - ai_reproducibility.txt
 - ai_manual_reproduction_guide.md
 - internal task_summary.json for audit
@@ -628,6 +735,8 @@ Each run should include:
 - generated result tables
 - generated images
 - custom code/params files when relevant
+
+The overall run status is `completed` only when every requested deliverable is complete. If at least one meaningful deliverable was produced and another requested item is unsupported, failed, input-blocked, or dependency-blocked, return `partially_completed` and preserve the completed outputs.
 
 The chat should return output folder, result file paths, and image paths so users can extract result files and images. Generated image files should be previewed inline in the conversation when possible. For plots and result tables, include practical explanations of why the output was produced and what it is useful for. The reproducibility files should include AI model/API Base/output folder settings and per-step effective parameters, but never the API key. Users can ask the chat to open the output folder or copy the output path.
 

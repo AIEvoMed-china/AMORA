@@ -14,12 +14,23 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from .requirement_parser import parse_requirement_spec, requirement_spec_to_legacy_intent
+from .source_resolver import resolve_input_sources
+from .table_inspection import inspect_tabular_file, read_tabular_tables, select_tabular_table
+
 
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".rst", ".json", ".jsonl",
     ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".log",
 }
-TABLE_EXTENSIONS = {".csv", ".tsv", ".xlsx", ".xls", ".gmt"}
+TABLE_EXTENSIONS = {".csv", ".tsv", ".xlsx", ".xls", ".xlxs", ".gmt"}
+STRUCTURED_DATA_EXTENSIONS = {
+    ".zip", ".gz", ".bz2", ".xz", ".tar",
+    ".fa", ".faa", ".fna", ".fasta", ".fastq", ".fq",
+    ".bam", ".sam", ".vcf", ".bcf", ".bed", ".gff", ".gff3", ".gtf",
+    ".rds", ".rda", ".rdata", ".parquet", ".feather", ".h5", ".hdf5", ".h5ad",
+    ".tree", ".treefile", ".nwk", ".newick",
+}
 TASK_TEXT_NAMES = {
     "question.txt",
     "question.md",
@@ -56,12 +67,20 @@ TASK_TEXT_NAMES = {
     "brief.txt",
     "brief.md",
 }
+TASK_TEXT_STEM_PRIORITY = (
+    "question", "questions", "prompt", "prompts", "task", "tasks",
+    "instruction", "instructions", "request", "requirements", "objective",
+    "problem", "description", "readme", "brief", "analysis", "notes",
+)
 TASK_TEXT_HINTS = {
     "question", "prompt", "task", "instruction", "description", "objective",
     "request", "requirement", "problem", "analysis", "readme", "note", "brief",
     "todo", "goal", "spec",
 }
-ANSWER_KEY_NAMES = {"answer_key.json", "answers.json", "solution.json", "target.json"}
+ANSWER_KEY_NAMES = {
+    "answer.md", "answer.txt", "answer.json",
+    "answer_key.json", "answers.json", "solution.json", "target.json",
+}
 ANSWER_KEY_HINTS = {
     "answer_key", "answer-key", "answers", "solution", "solutions",
     "target", "gold", "ground_truth", "ground-truth", "expected",
@@ -69,16 +88,20 @@ ANSWER_KEY_HINTS = {
 OUTPUT_DIR_NAMES = {
     "01_inputs", "02_results", "03_figures", "04_parameters",
     "05_reports", "06_logs", "99_other", "__pycache__",
+    ".git", ".idea", ".vscode", ".pytest_cache", ".mypy_cache",
+    "node_modules", "_biomedagent_runs",
 }
 DEFAULT_MAX_TEXT_CHARS = 20000
 DEFAULT_MAX_BUNDLE_FILES = 300
 DEFAULT_MAX_COLLECTION_TASKS = 300
+DEFAULT_MAX_PROFILE_FILES = 100
 GENE2DISEASE_EXECUTION_TOOLS = {
     "inspect_table_columns",
     "auto_analyze_dataset",
     "run_pvalue_analysis",
     "integrate_multiomics_results",
     "run_pathway_enrichment",
+    "query_reactome",
     "query_gene_list",
     "search_single_gene",
     "generate_visualization_plot",
@@ -132,7 +155,12 @@ def _is_answer_key_name(name: str) -> bool:
     stem = Path(lower).stem
     if lower in ANSWER_KEY_NAMES:
         return True
-    if any(hint in stem for hint in ANSWER_KEY_HINTS):
+    if stem in {"answer", "reference_answer", "reference-answer", "gold_answer", "gold-answer"}:
+        return True
+    strong_hints = ANSWER_KEY_HINTS - {"target"}
+    if any(hint in stem for hint in strong_hints):
+        return True
+    if re.fullmatch(r"target(?:[-_ ]?(?:answer|answers|value|values|output|outputs))?", stem):
         return True
     return False
 
@@ -182,6 +210,18 @@ def _looks_like_delimited_text_table(path: Path, *, max_lines: int = 8) -> bool:
         counts = [len(line.split(delim)) for line in lines if delim in line]
         if len(counts) >= 2 and min(counts) >= 2 and max(counts) - min(counts) <= 1:
             return True
+    # Some count matrices are exported as fixed-width/aligned text with two
+    # or more spaces between fields instead of tabs.  Treat them as tables
+    # only when several rows have a stable field count, which avoids
+    # classifying ordinary prose as a matrix.
+    if any(re.search(r"\s{2,}", line) for line in lines):
+        whitespace_counts = [len(re.split(r"\s+", line.strip())) for line in lines]
+        if (
+            len(whitespace_counts) >= 2
+            and min(whitespace_counts) >= 2
+            and max(whitespace_counts) - min(whitespace_counts) <= 1
+        ):
+            return True
     return False
 
 
@@ -195,6 +235,8 @@ def is_task_text_path(path: Any) -> bool:
         return False
     if p.suffix.lower() in TEXT_EXTENSIONS and _is_instruction_like_name(p.name):
         return True
+    if p.suffix.lower() in TEXT_EXTENSIONS and any(parent.name.casefold() == "data" for parent in p.parents):
+        return False
     if p.suffix.lower() in TEXT_EXTENSIONS and not _looks_like_delimited_text_table(p):
         return True
     return False
@@ -278,6 +320,12 @@ def classify_input_file(path: Any) -> Dict[str, Any]:
         kind = "table_data"
         readable_by = ["inspect_table_columns", "auto_analyze_dataset"]
         role = "data_table"
+    elif ext in STRUCTURED_DATA_EXTENSIONS or (
+        ext in TEXT_EXTENSIONS and any(parent.name.casefold() == "data" for parent in p.parents)
+    ):
+        kind = "structured_data"
+        readable_by = ["format_specific_read_only_adapter"]
+        role = "non_tabular_scientific_data"
     elif ext in TEXT_EXTENSIONS or _looks_like_decodable_text(p):
         kind = "task_text"
         readable_by = ["read_text_file"]
@@ -298,6 +346,166 @@ def classify_input_file(path: Any) -> Dict[str, Any]:
         "kind": kind,
         "role": role,
         "readable_by": readable_by,
+    }
+
+
+def _file_info_key(item: Dict[str, Any]) -> str:
+    path = str(item.get("path") or "")
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
+def _dedupe_file_infos(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    output: List[Dict[str, Any]] = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = _file_info_key(item) or f"anonymous:{len(output)}"
+        if key in seen:
+            continue
+        seen.add(key)
+        output.append(item)
+    return output
+
+
+def _profile_text_file_info(item: Dict[str, Any], *, max_chars: int = 4000) -> Dict[str, Any]:
+    enriched = dict(item)
+    try:
+        result = read_text_file(enriched.get("path"), max_chars=max_chars)
+        content = result.get("content", "")
+        headings = []
+        for line in content.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#") or stripped.endswith(":") or stripped.endswith("："):
+                headings.append(stripped[:200])
+            if len(headings) >= 20:
+                break
+        enriched["content_profile"] = {
+            "encoding": result.get("encoding", ""),
+            "line_count_total": result.get("line_count_total", 0),
+            "total_chars": result.get("total_chars", 0),
+            "returned_chars": result.get("returned_chars", 0),
+            "truncated": bool(result.get("truncated")),
+            "content_preview": content,
+            "headings": headings,
+            "task_signals": _question_terms(content),
+            "useful_information": (
+                "Instruction text can define the analysis goal, expected output, "
+                "filters, grouping, identifiers, and method constraints."
+            ),
+            "read_only": True,
+        }
+    except Exception as exc:
+        enriched["content_profile_error"] = str(exc)
+    return enriched
+
+
+def _profile_table_file_infos(
+    items: Iterable[Dict[str, Any]],
+    *,
+    user_request: str = "",
+    max_files: int = DEFAULT_MAX_PROFILE_FILES,
+    max_preview_rows: int = 5,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Attach bounded but all-table content profiles to table file metadata."""
+
+    max_files = max(1, min(int(max_files or DEFAULT_MAX_PROFILE_FILES), 2000))
+    profiles: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    cache: Dict[str, Dict[str, Any]] = {}
+    table_items = [dict(item) for item in _dedupe_file_infos(items)]
+    truncated = len(table_items) > max_files
+    for index, item in enumerate(table_items):
+        if index >= max_files:
+            item["content_profile_skipped"] = "profile_file_limit_reached"
+            profiles.append(item)
+            continue
+        path = item.get("path", "")
+        key = _file_info_key(item)
+        try:
+            profile = item.get("content_profile") or cache.get(key)
+            if profile is None:
+                profile = inspect_tabular_file(
+                    path,
+                    user_request=user_request,
+                    max_preview_rows=max_preview_rows,
+                )
+                cache[key] = profile
+            item["content_profile"] = profile
+            item["table_count"] = profile.get("table_count", 0)
+            item["worksheet_count"] = profile.get("worksheet_count", 0)
+            item["worksheet_names"] = profile.get("worksheet_names") or []
+            item["recommended_table"] = profile.get("recommended_table") or {}
+            item["useful_information"] = profile.get("useful_information") or []
+        except Exception as exc:
+            error = {"path": str(path), "error": str(exc)}
+            item["content_profile_error"] = str(exc)
+            errors.append(error)
+        profiles.append(item)
+    return profiles, errors, truncated
+
+
+def _summarize_content_understanding(
+    table_files: Iterable[Dict[str, Any]],
+    task_text_files: Iterable[Dict[str, Any]],
+) -> Dict[str, Any]:
+    unique_table_files = _dedupe_file_infos(table_files)
+    table_count = 0
+    worksheet_count = 0
+    inferred_types: Dict[str, int] = {}
+    useful: List[Dict[str, Any]] = []
+    recommended_tables: List[Dict[str, Any]] = []
+    profile_errors: List[Dict[str, Any]] = []
+    for item in unique_table_files:
+        profile = item.get("content_profile") or {}
+        table_count += int(profile.get("table_count") or 0)
+        worksheet_count += int(profile.get("worksheet_count") or 0)
+        if item.get("content_profile_error"):
+            profile_errors.append({"path": item.get("path", ""), "error": item.get("content_profile_error")})
+        if profile.get("recommended_table"):
+            recommended_tables.append({
+                "file_path": item.get("path", ""),
+                **profile.get("recommended_table", {}),
+            })
+        for table in profile.get("tables") or []:
+            for table_type in table.get("inferred_table_types") or []:
+                inferred_types[table_type] = inferred_types.get(table_type, 0) + 1
+            if table.get("useful_columns") or table.get("leading_notes"):
+                useful.append({
+                    "file_path": item.get("path", ""),
+                    "table_name": table.get("table_name", ""),
+                    "sheet_name": table.get("sheet_name", ""),
+                    "inferred_table_types": table.get("inferred_table_types") or [],
+                    "useful_columns": table.get("useful_columns") or [],
+                    "leading_notes": table.get("leading_notes") or [],
+                })
+    text_profiles = [
+        {
+            "file_path": item.get("path", ""),
+            "headings": (item.get("content_profile") or {}).get("headings") or [],
+            "task_signals": (item.get("content_profile") or {}).get("task_signals") or {},
+        }
+        for item in _dedupe_file_infos(task_text_files)
+        if item.get("content_profile")
+    ]
+    return {
+        "profiled_file_count": sum(
+            1 for item in unique_table_files if item.get("content_profile")
+        ) + len(text_profiles),
+        "table_count": table_count,
+        "worksheet_count": worksheet_count,
+        "inferred_table_type_counts": inferred_types,
+        "recommended_tables": recommended_tables,
+        "useful_information": useful,
+        "text_file_insights": text_profiles,
+        "profile_errors": profile_errors,
+        "all_detected_tables_profiled": (
+            not profile_errors
+            and not any(item.get("content_profile_skipped") for item in unique_table_files)
+            and all(bool(item.get("content_profile")) for item in unique_table_files)
+        ),
     }
 
 
@@ -333,7 +541,7 @@ def _find_answer_key_file(root: Path) -> Optional[Path]:
 
 
 def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
-    """Find likely task/user-instruction files without assuming BixBench names."""
+    """Find likely task/user-instruction files without assuming collection-specific names."""
 
     path = _as_path(root)
     if path.is_file():
@@ -356,8 +564,18 @@ def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
         seen.add(key)
         candidates.append((priority, candidate))
 
-    exact_names = tuple(TASK_TEXT_NAMES)
+    stem_priority = {name: index for index, name in enumerate(TASK_TEXT_STEM_PRIORITY)}
+    extension_priority = {".txt": 0, ".md": 1}
+    exact_names = tuple(sorted(
+        TASK_TEXT_NAMES,
+        key=lambda name: (
+            stem_priority.get(Path(name).stem.casefold(), len(stem_priority)),
+            extension_priority.get(Path(name).suffix.casefold(), len(extension_priority)),
+            name.casefold(),
+        ),
+    ))
     first = _find_first_existing(path, exact_names)
+    has_named_primary = bool(first)
     if first:
         add(first, 0)
 
@@ -367,6 +585,8 @@ def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
         direct_files = []
 
     for child in direct_files:
+        if has_named_primary and not _is_instruction_like_name(child.name):
+            continue
         priority = 1 if _is_instruction_like_name(child.name) else 3
         add(child, priority)
 
@@ -378,6 +598,8 @@ def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
                 if not child.is_file():
                     continue
                 if any(part.lower() in OUTPUT_DIR_NAMES for part in child.relative_to(path).parts[:-1]):
+                    continue
+                if has_named_primary and not _is_instruction_like_name(child.name):
                     continue
                 priority = 2 if _is_instruction_like_name(child.name) else 4
                 add(child, priority)
@@ -457,6 +679,8 @@ def _natural_sort_key(value: Any) -> List[Any]:
 def _is_task_directory(path: Path) -> bool:
     if not path.exists() or not path.is_dir():
         return False
+    if path.name.casefold() in OUTPUT_DIR_NAMES:
+        return False
     return has_task_instruction_file(path)
 
 
@@ -479,7 +703,7 @@ def _directory_has_supported_data(path: Path, *, max_scan_files: int = 80) -> bo
                 rel_parts = ()
             if any(str(part).lower() in OUTPUT_DIR_NAMES for part in rel_parts):
                 continue
-            if classify_input_file(child).get("kind") == "table_data":
+            if classify_input_file(child).get("kind") in {"table_data", "structured_data"}:
                 return True
     except OSError:
         return False
@@ -507,7 +731,13 @@ def _find_task_directories(root: Path, max_tasks: int) -> tuple[List[Path], bool
         return True
 
     try:
-        children = sorted((child for child in root.iterdir() if child.is_dir()), key=lambda item: _natural_sort_key(item.name))
+        children = sorted(
+            (
+                child for child in root.iterdir()
+                if child.is_dir() and child.name.casefold() not in OUTPUT_DIR_NAMES
+            ),
+            key=lambda item: _natural_sort_key(item.name),
+        )
     except OSError:
         return task_dirs, truncated
 
@@ -526,6 +756,8 @@ def _find_task_directories(root: Path, max_tasks: int) -> tuple[List[Path], bool
         for child in sorted(root.rglob("*"), key=lambda item: _natural_sort_key(item)):
             if not child.is_file() or _is_answer_key_name(child.name) or not is_task_text_path(child):
                 continue
+            if any(part.casefold() in OUTPUT_DIR_NAMES for part in child.relative_to(root).parts[:-1]):
+                continue
             if not add(child.parent):
                 break
     except OSError:
@@ -534,7 +766,13 @@ def _find_task_directories(root: Path, max_tasks: int) -> tuple[List[Path], bool
         return task_dirs, truncated
 
     try:
-        children = sorted((child for child in root.iterdir() if child.is_dir()), key=lambda item: _natural_sort_key(item.name))
+        children = sorted(
+            (
+                child for child in root.iterdir()
+                if child.is_dir() and child.name.casefold() not in OUTPUT_DIR_NAMES
+            ),
+            key=lambda item: _natural_sort_key(item.name),
+        )
     except OSError:
         children = []
     for child in children:
@@ -549,6 +787,10 @@ def inspect_task_bundle(
     max_files: int = DEFAULT_MAX_BUNDLE_FILES,
     include_text_preview: bool = True,
     max_text_chars: int = 6000,
+    include_table_profiles: bool = True,
+    max_profile_files: int = DEFAULT_MAX_PROFILE_FILES,
+    max_preview_rows: int = 5,
+    user_request: str = "",
 ) -> Dict[str, Any]:
     root = _as_path(task_dir)
     if root.is_file():
@@ -572,8 +814,24 @@ def inspect_task_bundle(
     if include_text_preview and instruction_files:
         question_preview = _preview_instruction_files(instruction_files, max_text_chars=max_text_chars)
 
-    data_files = [item for item in files if item["kind"] == "table_data"]
+    data_files = [item for item in files if item["kind"] in {"table_data", "structured_data"}]
+    table_data_files = [item for item in data_files if item["kind"] == "table_data"]
     task_text_files = [item for item in files if item["kind"] == "task_text"]
+    task_text_files = [
+        _profile_text_file_info(item, max_chars=min(max_text_chars, 4000))
+        for item in task_text_files
+    ]
+    profile_errors: List[Dict[str, Any]] = []
+    table_profiles_truncated = False
+    if include_table_profiles and table_data_files:
+        profiled_tables, profile_errors, table_profiles_truncated = _profile_table_file_infos(
+            table_data_files,
+            user_request="\n".join(part for part in (user_request, question_preview) if part),
+            max_files=max_profile_files,
+            max_preview_rows=max_preview_rows,
+        )
+        profiled_by_path = {str(item.get("path", "")).casefold(): item for item in profiled_tables}
+        data_files = [profiled_by_path.get(str(item.get("path", "")).casefold(), item) for item in data_files]
     unsupported_files = [item for item in files if item["kind"] == "unsupported"]
     extensions: Dict[str, int] = {}
     for item in files:
@@ -603,6 +861,10 @@ def inspect_task_bundle(
         "data_files": data_files,
         "task_text_files": task_text_files,
         "unsupported_files": unsupported_files,
+        "content_understanding": _summarize_content_understanding(data_files, task_text_files),
+        "table_profile_errors": profile_errors,
+        "table_profiles_truncated": table_profiles_truncated,
+        "include_table_profiles": bool(include_table_profiles),
         "extension_counts": extensions,
         "file_count": len(files),
         "truncated": truncated,
@@ -619,6 +881,8 @@ def _task_recommended_tools(question_text: str, data_files: List[Dict[str, Any]]
         tools.append("auto_analyze_dataset")
     if terms["mentions_pathway_enrichment"] and data_files:
         tools.append("run_pathway_enrichment")
+    if _mentions_reactome_query(question_text):
+        tools.append("query_reactome")
     if terms["mentions_gene_list"] and data_files:
         tools.append("query_gene_list")
     if terms["mentions_visualization"] and data_files:
@@ -633,6 +897,10 @@ def inspect_task_collection(
     max_files_per_task: int = DEFAULT_MAX_BUNDLE_FILES,
     include_text_preview: bool = True,
     max_text_chars: int = 2500,
+    include_table_profiles: bool = True,
+    max_profile_files_per_task: int = DEFAULT_MAX_PROFILE_FILES,
+    max_preview_rows: int = 5,
+    user_request: str = "",
 ) -> Dict[str, Any]:
     """Inspect a root containing one or many task folders in read-only mode."""
 
@@ -660,6 +928,10 @@ def inspect_task_collection(
                 max_files=max_files_per_task,
                 include_text_preview=include_text_preview,
                 max_text_chars=max_text_chars,
+                include_table_profiles=include_table_profiles,
+                max_profile_files=max_profile_files_per_task,
+                max_preview_rows=max_preview_rows,
+                user_request=user_request,
             )
         except Exception as exc:  # keep collection inspection useful when one task is malformed
             errors.append({"task_dir": str(task_dir), "error": str(exc)})
@@ -687,6 +959,7 @@ def inspect_task_collection(
             "question_preview": task_text,
             "task_text_preview": task_text,
             "question_signals": _question_terms(task_text),
+            "files": bundle.get("files") or [],
             "data_files": data_files,
             "task_text_files": bundle.get("task_text_files") or [],
             "supported_data_count": len(data_files),
@@ -698,6 +971,9 @@ def inspect_task_collection(
             "file_count": bundle.get("file_count", 0),
             "truncated": bool(bundle.get("truncated")),
             "recommended_tools": _task_recommended_tools(task_text, data_files),
+            "content_understanding": bundle.get("content_understanding") or {},
+            "table_profile_errors": bundle.get("table_profile_errors") or [],
+            "table_profiles_truncated": bool(bundle.get("table_profiles_truncated")),
         }
         tasks.append(task_info)
 
@@ -724,6 +1000,11 @@ def inspect_task_collection(
         "unsupported_file_count": unsupported_file_count,
         "answer_key_task_count": answer_key_task_count,
         "extension_counts": extension_counts,
+        "content_understanding": _summarize_content_understanding(
+            [item for task in tasks for item in (task.get("data_files") or [])],
+            [item for task in tasks for item in (task.get("task_text_files") or [])],
+        ),
+        "include_table_profiles": bool(include_table_profiles),
         "limitations": limitations,
         "recommended_sequence": [
             "understand_user_request",
@@ -743,8 +1024,8 @@ def _question_terms(text: str) -> Dict[str, bool]:
     return {
         "mentions_pca": "pca" in lower or "principal component" in lower,
         "mentions_differential_expression": any(term in lower for term in ("differential", "log2fc", "deg", "degs", "fold change", "\u5dee\u5f02", "\u8868\u8fbe")),
-        "mentions_pathway_enrichment": any(term in lower for term in ("enrichment", "gsea", "gsva", "kegg", "reactome", "pathway", "\u5bcc\u96c6", "\u901a\u8def")),
-        "mentions_gene_list": any(term in lower for term in ("gene list", "genes contributing", "candidate genes", "\u57fa\u56e0", "\u57fa\u56e0\u5217\u8868")),
+        "mentions_pathway_enrichment": any(term in lower for term in ("enrichment", "gsea", "gsva", "kegg", "pathway", "\u5bcc\u96c6", "\u901a\u8def")),
+        "mentions_gene_list": any(term in lower for term in ("gene list", "genes contributing", "candidate genes", "\u57fa\u56e0\u5217\u8868")),
         "mentions_visualization": any(term in lower for term in ("plot", "figure", "visualization", "heatmap", "volcano", "bubble", "\u753b\u56fe", "\u51fa\u56fe", "\u53ef\u89c6\u5316", "\u56fe")),
         "mentions_exact_answer": any(term in lower for term in ("how many", "what proportion", "which", "what percent", "fold change", "\u591a\u5c11", "\u54ea\u4e9b", "\u6bd4\u4f8b", "\u767e\u5206\u6bd4")),
     }
@@ -753,6 +1034,24 @@ def _question_terms(text: str) -> Dict[str, bool]:
 def _contains_any(text: str, terms: Iterable[str]) -> bool:
     lower = (text or "").lower()
     return any(term.lower() in lower for term in terms)
+
+
+def _mentions_reactome_query(text: str) -> bool:
+    """Distinguish a current Reactome lookup/API request from local enrichment."""
+
+    lower = str(text or "").lower()
+    if "reactome" not in lower:
+        return False
+    if re.search(r"\br-[a-z]{3}-\d+", lower):
+        return True
+    return _contains_any(
+        lower,
+        (
+            "reactome api", "content service", "analysis service", "stable id",
+            "query", "search", "lookup", "retrieve", "current release", "database version",
+            "\u67e5\u8be2", "\u641c\u7d22", "\u68c0\u7d22", "\u67e5\u627e", "\u63a5\u5165", "\u7248\u672c",
+        ),
+    )
 
 
 def user_request_wants_task_collection_handling(user_request: str = "") -> bool:
@@ -831,12 +1130,14 @@ def _extract_pca_semantics(text: str) -> Dict[str, Any]:
     pseudocount = float(pseudocount_match.group(1)) if pseudocount_match else None
 
     pretransformed_log10 = bool(
-        re.search(r"\b(?:already\s+)?log\s*10[-\s]?transformed\b", lower)
+        re.search(r"\b(?:already|previously|pre)[-\s]+log\s*10[-\s]?transformed\b", lower)
+        or re.search(r"\b(?:input|supplied|provided|stored)\s+(?:matrix|data|values?)\s+(?:is|are|was|were)\s+log\s*10[-\s]?transformed\b", lower)
         or re.search(r"\blog[-\s]?transformed\b[^.?!;]{0,40}\bbase\s*10\b", lower)
         or re.search(r"\blog\s*10\s*(?:转换|轉換|转化|轉化)后", lower)
     )
     pretransformed_log2 = bool(
-        re.search(r"\b(?:already\s+)?log\s*2[-\s]?transformed\b", lower)
+        re.search(r"\b(?:already|previously|pre)[-\s]+log\s*2[-\s]?transformed\b", lower)
+        or re.search(r"\b(?:input|supplied|provided|stored)\s+(?:matrix|data|values?)\s+(?:is|are|was|were)\s+log\s*2[-\s]?transformed\b", lower)
         or re.search(r"\blog[-\s]?transformed\b[^.?!;]{0,40}\bbase\s*2\b", lower)
         or re.search(r"\blog\s*2\s*(?:转换|轉換|转化|轉化)后", lower)
     )
@@ -848,12 +1149,14 @@ def _extract_pca_semantics(text: str) -> Dict[str, Any]:
     explicit_log10_action = bool(
         re.search(r"\b(?:apply|perform|run|use)\b[^.?!;]{0,60}\blog\s*10\b", lower)
         or re.search(r"\blog\s*10[-\s]?transform(?:ing)?\b", lower)
+        or re.search(r"\b(?:pca|principal\s+component\s+analysis)\b[^.?!;]{0,80}\bon\s+(?:the\s+)?log\s*10[-\s]?transformed\b", lower)
         or re.search(r"\btransform\b[^.?!;]{0,60}\b(?:using|with)\s+log\s*10\b", lower)
         or re.search(r"(?:进行|執行|执行|应用|套用|apply).{0,20}\blog\s*10", lower)
     )
     explicit_log2_action = bool(
         re.search(r"\b(?:apply|perform|run|use)\b[^.?!;]{0,60}\blog\s*2\b", lower)
         or re.search(r"\blog\s*2[-\s]?transform(?:ing)?\b", lower)
+        or re.search(r"\b(?:pca|principal\s+component\s+analysis)\b[^.?!;]{0,80}\bon\s+(?:the\s+)?log\s*2[-\s]?transformed\b", lower)
         or re.search(r"\btransform\b[^.?!;]{0,60}\b(?:using|with)\s+log\s*2\b", lower)
         or re.search(r"(?:进行|執行|执行|应用|套用|apply).{0,20}\blog\s*2", lower)
     )
@@ -957,7 +1260,7 @@ def _extract_pca_semantics(text: str) -> Dict[str, Any]:
     return {"preprocessing": preprocessing, "variance_denominator": denominator}
 
 
-def extract_task_intent(question_text: str = "", user_request: str = "") -> Dict[str, Any]:
+def _extract_task_intent_legacy(question_text: str = "", user_request: str = "") -> Dict[str, Any]:
     """Read the full request into a structured intent before choosing columns."""
     text = "\n".join(part.strip() for part in (question_text or "", user_request or "") if part and str(part).strip())
     lower = text.lower()
@@ -1009,6 +1312,24 @@ def extract_task_intent(question_text: str = "", user_request: str = "") -> Dict
     }
 
 
+def extract_task_intent(
+    question_text: str = "",
+    user_request: str = "",
+    requirement_spec: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return the normalized requirement while preserving legacy intent keys."""
+
+    spec = parse_requirement_spec(
+        user_request,
+        task_text=question_text,
+        model_spec=requirement_spec,
+    )
+    intent = requirement_spec_to_legacy_intent(spec)
+    if (intent.get("primary_metric") or {}).get("name") == "pca_pc1_variance_percent":
+        intent["pca"] = _extract_pca_semantics(spec.raw_request)
+    return intent
+
+
 def _dedupe(values: Iterable[str]) -> List[str]:
     seen = set()
     output = []
@@ -1036,6 +1357,11 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         "Do not execute arbitrary Python/R/shell code.",
         "Do not read answer-key, solution, or target-answer files while solving tasks.",
     ]
+    reactome_query = _mentions_reactome_query(text)
+    if reactome_query:
+        intents.append("reactome_query")
+        requested_outputs.append("current Reactome query result table")
+        recommended_tools.append("query_reactome")
 
     if _contains_any(lower, ("batch", "each subfolder", "all subfolders", "all tasks", "\u6279\u91cf", "\u6bcf\u4e2a\u5b50\u6587\u4ef6\u5939", "\u5168\u90e8\u4efb\u52a1", "\u6240\u6709\u4efb\u52a1")):
         intents.append("batch_task_collection")
@@ -1056,7 +1382,7 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         intents.append("pathway_enrichment")
         requested_outputs.extend(["pathway enrichment table", "pathway plot-ready table"])
         recommended_tools.append("run_pathway_enrichment")
-    if _contains_any(lower, ("\u57fa\u56e0\u5217\u8868", "\u5355\u57fa\u56e0", "\u57fa\u56e0", "\u75be\u75c5", "\u6ce8\u91ca")):
+    if _contains_any(lower, ("\u57fa\u56e0\u5217\u8868", "\u5355\u57fa\u56e0", "\u75be\u75c5", "\u6ce8\u91ca")):
         intents.append("gene_or_disease_annotation")
         requested_outputs.extend(["gene-disease association table", "pathway mapping table"])
         recommended_tools.append("query_gene_list")
@@ -1085,7 +1411,7 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
             missing_info.append("sample grouping/contrast may be needed before differential analysis")
         if not _contains_any(lower, ("data_scale=", "raw_count", "log2", "normalized", "is_log2", "原始count", "标准化")):
             missing_info.append("expression scale may be needed before p-value analysis")
-    if _contains_any(lower, ("pathway", "enrichment", "gsea", "gsva", "kegg", "reactome", "通路", "富集")):
+    if _contains_any(lower, ("pathway", "enrichment", "gsea", "gsva", "kegg", "通路", "富集")):
         intents.append("pathway_enrichment")
         requested_outputs.extend(["pathway enrichment table", "pathway plot-ready table"])
         recommended_tools.append("run_pathway_enrichment")
@@ -1135,6 +1461,9 @@ def _collect_input_context(
     *,
     user_request: str = "",
     scan_task_context: Optional[bool] = None,
+    include_content_profiles: bool = True,
+    max_profile_files: int = DEFAULT_MAX_PROFILE_FILES,
+    max_preview_rows: int = 5,
 ) -> Dict[str, Any]:
     files = []
     bundles = []
@@ -1152,14 +1481,28 @@ def _collect_input_context(
         if info["kind"] == "directory":
             if scan_task_context:
                 try:
-                    collection = inspect_task_collection(path, include_text_preview=True)
+                    collection = inspect_task_collection(
+                        path,
+                        include_text_preview=True,
+                        include_table_profiles=include_content_profiles,
+                        max_profile_files_per_task=max_profile_files,
+                        max_preview_rows=max_preview_rows,
+                        user_request=user_request,
+                    )
                     if collection.get("task_count"):
                         collections.append(collection)
                         for task in collection.get("tasks") or []:
                             bundles.append(task)
                             unsupported.extend(task.get("unsupported_files") or [])
                     else:
-                        bundle = inspect_task_bundle(path, include_text_preview=True)
+                        bundle = inspect_task_bundle(
+                            path,
+                            include_text_preview=True,
+                            include_table_profiles=include_content_profiles,
+                            max_profile_files=max_profile_files,
+                            max_preview_rows=max_preview_rows,
+                            user_request=user_request,
+                        )
                         bundles.append(bundle)
                         unsupported.extend(bundle.get("unsupported_files") or [])
                 except Exception as exc:  # keep requirement understanding non-blocking
@@ -1181,6 +1524,23 @@ def _collect_input_context(
         table_files.extend(bundle.get("data_files") or [])
         task_text_files.extend(bundle.get("task_text_files") or [])
 
+    table_files = _dedupe_file_infos(table_files)
+    task_text_files = _dedupe_file_infos(task_text_files)
+    profile_errors: List[Dict[str, Any]] = []
+    table_profiles_truncated = False
+    if include_content_profiles and table_files:
+        table_files, profile_errors, table_profiles_truncated = _profile_table_file_infos(
+            table_files,
+            user_request=user_request,
+            max_files=max_profile_files,
+            max_preview_rows=max_preview_rows,
+        )
+    if include_content_profiles:
+        task_text_files = [
+            item if item.get("content_profile") else _profile_text_file_info(item)
+            for item in task_text_files
+        ]
+
     return {
         "input_files": files,
         "task_bundles": bundles,
@@ -1189,6 +1549,10 @@ def _collect_input_context(
         "task_text_files": task_text_files,
         "answer_key_files_excluded": answer_key_files,
         "unsupported_files": unsupported,
+        "content_understanding": _summarize_content_understanding(table_files, task_text_files),
+        "table_profile_errors": profile_errors,
+        "table_profiles_truncated": table_profiles_truncated,
+        "include_content_profiles": bool(include_content_profiles),
     }
 
 
@@ -1198,6 +1562,13 @@ def understand_user_request(
     input_files: Optional[Iterable[Any]] = None,
     task_dir: Any = "",
     task_text: str = "",
+    requirement_spec: Optional[Dict[str, Any]] = None,
+    authorized_roots: Optional[Iterable[Any]] = None,
+    resolve_source_references: bool = True,
+    max_source_candidates: int = 1000,
+    include_content_profiles: bool = True,
+    max_profile_files: int = DEFAULT_MAX_PROFILE_FILES,
+    max_preview_rows: int = 5,
 ) -> Dict[str, Any]:
     """Understand user intent and tool boundaries before any data processing."""
 
@@ -1207,6 +1578,9 @@ def understand_user_request(
         task_dir=task_dir,
         user_request=user_request,
         scan_task_context=wants_task_context,
+        include_content_profiles=include_content_profiles,
+        max_profile_files=max_profile_files,
+        max_preview_rows=max_preview_rows,
     )
     if not task_text:
         collections = input_context.get("task_collections") or []
@@ -1233,8 +1607,34 @@ def understand_user_request(
         ]
         if text_file_paths:
             task_text = _preview_instruction_files(text_file_paths, max_text_chars=4000)
+    if not task_text:
+        for item in input_context.get("task_text_files") or []:
+            preview = (item.get("content_profile") or {}).get("content_preview") or ""
+            if preview:
+                task_text = preview
+                break
 
+    normalized_requirement = parse_requirement_spec(
+        user_request,
+        task_text=task_text,
+        model_spec=requirement_spec,
+    )
     request = _classify_user_request(user_request=user_request, task_text=task_text)
+    structured_task_intent = requirement_spec_to_legacy_intent(normalized_requirement)
+    if (structured_task_intent.get("primary_metric") or {}).get("name") == "pca_pc1_variance_percent":
+        structured_task_intent["pca"] = _extract_pca_semantics(normalized_requirement.raw_request)
+    request["structured_task_intent"] = structured_task_intent
+    request["requirement_spec"] = normalized_requirement.to_dict()
+
+    source_resolution = resolve_input_sources(
+        input_files=input_files,
+        task_dir=task_dir,
+        task_text=task_text,
+        authorized_roots=authorized_roots,
+        inspect_references=bool(resolve_source_references),
+        max_candidates=max_source_candidates,
+    )
+    input_context["source_resolution_summary"] = source_resolution.get("summary") or {}
     table_files = input_context.get("table_files") or []
     unsupported_files = input_context.get("unsupported_files") or []
     answer_key_files = input_context.get("answer_key_files_excluded") or []
@@ -1243,10 +1643,19 @@ def understand_user_request(
     limitations = []
     if unsupported_files:
         limitations.append(f"{len(unsupported_files)} input file(s) are outside current table/visualization support.")
+    if input_context.get("table_profile_errors"):
+        limitations.append(
+            f"{len(input_context.get('table_profile_errors') or [])} table file(s) could not be content-profiled."
+        )
+    if input_context.get("table_profiles_truncated"):
+        limitations.append(
+            f"Content profiling stopped at the configured limit of {max_profile_files} table file(s); all files remain inventoried."
+        )
     if answer_key_files:
         limitations.append("Answer-key/solution files were excluded from understanding and execution.")
     if any((collection.get("answer_key_task_count") or 0) for collection in task_collections):
         limitations.append("Answer-key/solution files were detected inside task folders and intentionally not read.")
+    limitations.extend(source_resolution.get("limitations") or [])
     if not table_files and any(
         intent in request["intents"]
         for intent in ("data_analysis", "differential_expression", "pathway_enrichment", "visualization", "multiomics_integration")
@@ -1267,15 +1676,52 @@ def understand_user_request(
     if table_files:
         recommended_sequence.extend(request["recommended_tools"] or ["inspect_table_columns"])
 
+    content_understanding = input_context.get("content_understanding") or {}
+    directly_matching_tables = []
+    for item in content_understanding.get("useful_information") or []:
+        matched_columns = [
+            column
+            for column in item.get("useful_columns") or []
+            if column.get("matches_user_request")
+        ]
+        if matched_columns:
+            directly_matching_tables.append({
+                "file_path": item.get("file_path", ""),
+                "table_name": item.get("table_name", ""),
+                "sheet_name": item.get("sheet_name", ""),
+                "matched_columns": matched_columns,
+                "inferred_table_types": item.get("inferred_table_types") or [],
+            })
+    multi_table_files = [
+        item.get("path", "")
+        for item in table_files
+        if int((item.get("content_profile") or {}).get("table_count") or 0) > 1
+    ]
+    requirement_data_alignment = {
+        "directly_matching_tables": directly_matching_tables,
+        "recommended_tables": content_understanding.get("recommended_tables") or [],
+        "multi_table_files": multi_table_files,
+        "explicit_table_selection_may_be_needed": bool(multi_table_files),
+        "selection_guidance": (
+            "Use sheet_name, table_name, or zero-based table_index for downstream analysis after reviewing all table profiles."
+            if multi_table_files else
+            "Each profiled file has at most one detected logical table."
+        ),
+    }
+
     return {
+        "schema_version": normalized_requirement.schema_version,
         "user_request": user_request or "",
         "task_text_excerpt": task_text[:4000] if task_text else "",
         "intent_summary": request,
-        "structured_task_intent": request.get("structured_task_intent", {}),
+        "requirement_spec": normalized_requirement.to_dict(),
+        "structured_task_intent": structured_task_intent,
+        "source_resolution": source_resolution,
         "input_context": input_context,
+        "requirement_data_alignment": requirement_data_alignment,
         "recommended_sequence": _dedupe(recommended_sequence),
         "needs_user_confirmation": needs_user_confirmation,
-        "limitations": limitations,
+        "limitations": _dedupe(limitations),
         "execution_boundary": (
             "This layer only understands requirements and routes work. It does not process data, "
             "run statistics, generate plots, execute arbitrary code, or read answer keys. "
@@ -1293,7 +1739,11 @@ def assess_task_feasibility(
 ) -> Dict[str, Any]:
     bundle: Dict[str, Any] = {}
     if task_dir:
-        collection = inspect_task_collection(task_dir, include_text_preview=False)
+        collection = inspect_task_collection(
+            task_dir,
+            include_text_preview=False,
+            include_table_profiles=False,
+        )
         if (collection.get("task_count") or 0) > 1:
             return {
                 "can_run": False,
@@ -1325,7 +1775,11 @@ def assess_task_feasibility(
                 ),
                 "read_only": True,
             }
-        bundle = inspect_task_bundle(task_dir, include_text_preview=not bool(question_text))
+        bundle = inspect_task_bundle(
+            task_dir,
+            include_text_preview=not bool(question_text),
+            include_table_profiles=False,
+        )
         if not question_text:
             question_text = bundle.get("question_preview", "")
 
@@ -1357,6 +1811,9 @@ def assess_task_feasibility(
         recommended_tools.append("auto_analyze_dataset")
     if terms["mentions_pathway_enrichment"] and table_files:
         recommended_tools.append("run_pathway_enrichment")
+    reactome_query = _mentions_reactome_query(question_text)
+    if reactome_query:
+        recommended_tools.append("query_reactome")
     if terms["mentions_visualization"] and table_files:
         recommended_tools.append("generate_visualization_plot")
     if terms["mentions_gene_list"] and table_files:
@@ -1368,7 +1825,7 @@ def assess_task_feasibility(
         )
     if not question_text:
         limitations.append("No task instruction text was available; provide or read a text instruction file such as question, prompt, task, README, description, or request text.")
-    if not table_files:
+    if not table_files and not reactome_query:
         limitations.append("No supported table/spreadsheet data files were found for analysis tools.")
 
     deduped_tools: List[str] = []
@@ -1376,10 +1833,11 @@ def assess_task_feasibility(
         if tool not in deduped_tools:
             deduped_tools.append(tool)
 
-    can_run = bool(question_text and table_files and not unsupported_files)
-    if question_text and table_files and unsupported_files:
+    can_run_any = bool(question_text and (table_files or reactome_query))
+    can_complete_all = bool(can_run_any and not unsupported_files)
+    if can_run_any and unsupported_files:
         status = "partial"
-    elif can_run:
+    elif can_complete_all:
         status = "yes"
     elif question_text or table_files:
         status = "needs_more_information"
@@ -1387,7 +1845,12 @@ def assess_task_feasibility(
         status = "no"
 
     return {
-        "can_run": can_run,
+        # ``can_run`` remains as a compatibility alias, but now truthfully
+        # means that at least one useful local operation can run.  Callers that
+        # need all-or-nothing behavior should use ``can_complete_all``.
+        "can_run": can_run_any,
+        "can_run_any": can_run_any,
+        "can_complete_all": can_complete_all,
         "status": status,
         "question_signals": terms,
         "structured_task_intent": task_intent,

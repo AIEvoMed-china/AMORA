@@ -186,6 +186,7 @@ TRANSLATIONS = {
         'page2_separator_parametric': '── Parametric ──',
         'page2_separator_nonparametric': '── Non-parametric ──',
         'page2_method_deseq2': 'DESeq2 (Recommended for raw counts)',
+        'page2_method_limma': 'Limma-style (Recommended for normalized data)',
         'page2_method_ttest_ind': 'Independent samples T-test',
         'page2_method_ttest_paired': 'Paired samples T-test',
         'page2_method_anova': 'One-way ANOVA',
@@ -446,7 +447,7 @@ TRANSLATIONS = {
         'vis_np_btn_draw': 'Generate Pathway Network',
 
         # Box Plot
-        'vis_box_info': 'Input: expression or intensity matrix plus group design.\nRequired format: first column = feature ID; remaining columns = sample values.',
+        'vis_box_info': 'Input: expression or intensity matrix plus group design.\nRequired format: first column = feature ID; remaining columns = sample values. The selected gene padj is read or calculated and written in the plot.',
         'vis_box_placeholder': 'Feature-by-sample matrix...',
         'vis_box_label_groups': 'Number of Groups:',
         'vis_box_label_import_config': 'Import Group Config:',
@@ -456,7 +457,7 @@ TRANSLATIONS = {
         'vis_box_btn_draw': 'Generate Box Plot',
 
         # Violin Plot
-        'vis_violin_info': 'Input: expression or intensity matrix plus group design.\nRequired format: first column = feature ID; remaining columns = sample values.',
+        'vis_violin_info': 'Input: expression or intensity matrix plus group design.\nRequired format: first column = feature ID; remaining columns = sample values. The selected gene padj is read or calculated and written in the plot.',
         'vis_violin_placeholder': 'Feature-by-sample matrix...',
         'vis_violin_label_groups': 'Number of Groups:',
         'vis_violin_label_import_config': 'Import Group Config:',
@@ -922,6 +923,12 @@ TRANSLATIONS = {
         'vis_heatmap_regulation_up': 'Up-regulated',
         'vis_heatmap_regulation_down': 'Down-regulated',
         'vis_heatmap_regulation_both': 'Both',
+        'vis_top_rank_label_metric': 'Rank Top N By:',
+        'vis_top_rank_metric_log2fc': 'Log2FC',
+        'vis_top_rank_metric_padj': 'Adjusted P-value (padj)',
+        'vis_top_rank_label_both_mode': 'Both Selection:',
+        'vis_top_rank_both_overall': 'Overall Top N',
+        'vis_top_rank_both_each_direction': 'Top N per Direction',
         'vis_heatmap_col_mode_within_group': 'Within Group',
         'vis_heatmap_col_mode_none': 'None',
         'vis_heatmap_col_mode_all': 'All Samples',
@@ -1254,10 +1261,11 @@ Sample4,treatment</pre></td></tr>
 <li><b>Two-group:</b> Select one Test Group and one Control Group from the dropdowns.</li>
 <li><b>Multi-group:</b> Select multiple Test Groups and one Control Group for pairwise comparisons.</li>
 </ul>
-<p><b>Two-group test methods — 7 options:</b></p>
+<p><b>Two-group test methods — 8 options:</b></p>
 <table style="border-collapse: collapse; width: 100%; margin: 10px 0;">
 <tr style="background: #ecf0f1;"><th style="padding: 6px; border: 1px solid #bdc3c7;">Category</th><th style="padding: 6px; border: 1px solid #bdc3c7;">Method</th><th style="padding: 6px; border: 1px solid #bdc3c7;">Best For</th></tr>
-<tr><td style="padding: 6px; border: 1px solid #bdc3c7;" rowspan="4">Parametric</td><td style="padding: 6px; border: 1px solid #bdc3c7;"><b>DESeq2</b> (Recommended)</td><td style="padding: 6px; border: 1px solid #bdc3c7;">Raw counts from RNA-seq. Uses negative binomial model with size factor normalization.</td></tr>
+<tr><td style="padding: 6px; border: 1px solid #bdc3c7;" rowspan="5">Parametric</td><td style="padding: 6px; border: 1px solid #bdc3c7;"><b>DESeq2</b> (raw-count default)</td><td style="padding: 6px; border: 1px solid #bdc3c7;">Raw counts from RNA-seq. Uses negative binomial model with size factor normalization.</td></tr>
+<tr><td style="padding: 6px; border: 1px solid #bdc3c7;"><b>Limma-style</b> (normalized-data default)</td><td style="padding: 6px; border: 1px solid #bdc3c7;">Normalized/log2 expression. Uses a linear model with empirical Bayes variance moderation.</td></tr>
 <tr><td style="padding: 6px; border: 1px solid #bdc3c7;">Independent samples T-test</td><td style="padding: 6px; border: 1px solid #bdc3c7;">Normally distributed continuous data with two independent groups.</td></tr>
 <tr><td style="padding: 6px; border: 1px solid #bdc3c7;">Paired samples T-test</td><td style="padding: 6px; border: 1px solid #bdc3c7;">Paired experimental design (e.g., before/after treatment on same subjects).</td></tr>
 <tr><td style="padding: 6px; border: 1px solid #bdc3c7;">One-way ANOVA</td><td style="padding: 6px; border: 1px solid #bdc3c7;">Parametric test for comparing two or more groups.</td></tr>
@@ -1546,7 +1554,8 @@ EGFR         0.45      0.25      0.48
 <p>Visualizes differential expression results as a scatter plot of -log10(padj) vs. log2 fold change (log2FC).</p>
 <ul>
 <li><b>Data:</b> CSV/Excel with columns: gene_name, padj, log2fc</li>
-<li><b>Modes:</b> Default (all genes), Specific Genes (highlight selected genes), Top N Genes (label the top N most significant)</li>
+<li><b>Modes:</b> Default (all genes), Specific Genes (highlight selected genes), Top N Genes (rank by |log2FC| or padj)</li>
+<li><b>Top N selection:</b> Up, Down, or Both. Both can use N genes total or N Up plus N Down genes.</li>
 <li><b>Parameters:</b> p-value threshold, log2 fold-change threshold, custom colors for Up/Down/NS genes, grid lines toggle, include padj=0 genes option</li>
 </ul>
 
@@ -1555,7 +1564,7 @@ EGFR         0.45      0.25      0.48
 <ul>
 <li><b>Data:</b> Expression matrix (rows=genes, columns=samples) plus an optional differential expression/abundance result table for Top N filtering</li>
 <li><b>Modes:</b> All Genes, Specific Genes, Top N Differential Genes</li>
-<li><b>Parameters:</b> Row/column clustering toggle, group config file import, custom 10-color editable colorbar, gene name display</li>
+<li><b>Parameters:</b> Top N ranking by effect size or BH-adjusted Welch-test padj, total/per-direction Both selection, row/column clustering, group config file import, custom 10-color editable colorbar, gene name display</li>
 </ul>
 
 <h4 style="color: #27ae60;">3. Principal Component Analysis (PCA) Plot</h4>
@@ -1664,15 +1673,15 @@ EGFR         0.45      0.25      0.48
 <h4 style="color: #27ae60;">12. Box Plot</h4>
 <p>Box-and-whisker plot comparing gene expression distributions across sample groups.</p>
 <ul>
-<li><b>Data:</b> Raw expression matrix + group configuration file (CSV: sample_name, group_name)</li>
-<li><b>Parameters:</b> Select a specific gene from dropdown, custom colors per group (dynamic color buttons)</li>
+<li><b>Data:</b> Expression matrix + group configuration file (CSV: sample_name, group_name); optional padj/FDR column or sibling ranked-features file</li>
+<li><b>Parameters:</b> Select a specific gene from dropdown, custom colors per group (dynamic color buttons). The gene padj is written in the plot; when absent it is calculated from the grouped matrix and BH-adjusted.</li>
 </ul>
 
 <h4 style="color: #27ae60;">13. Violin Plot</h4>
 <p>Violin-shaped density plot showing expression distribution across groups, combining box plot and kernel density estimation.</p>
 <ul>
-<li><b>Data:</b> Raw expression matrix + group configuration file (same format as Box Plot)</li>
-<li><b>Parameters:</b> Select a specific gene, custom colors per group</li>
+<li><b>Data:</b> Expression matrix + group configuration file (same format as Box Plot)</li>
+<li><b>Parameters:</b> Select a specific gene and custom colors per group; the gene padj is read or calculated and written in the plot.</li>
 </ul>
 
 <h4 style="color: #27ae60;">14. Chord Chart</h4>
@@ -1970,6 +1979,7 @@ EGFR         0.45      0.25      0.48
         'page2_separator_parametric': '── 参数检验 ──',
         'page2_separator_nonparametric': '── 非参数检验 ──',
         'page2_method_deseq2': 'DESeq2（推荐用于原始计数数据）',
+        'page2_method_limma': 'Limma-style（推荐用于标准化数据）',
         'page2_method_ttest_ind': '独立样本T检验',
         'page2_method_ttest_paired': '配对样本T检验',
         'page2_method_anova': '单因素方差分析',
@@ -2232,7 +2242,7 @@ EGFR         0.45      0.25      0.48
         'vis_np_btn_draw': '绘制网络通路图',
 
         # 箱线图
-        'vis_box_info': '数据来源：原始数据文件\n格式要求：第一行第一列为表头，后跟样本名；后续行第一列为基因名，后跟基因表达值',
+        'vis_box_info': '数据来源：表达量/丰度矩阵和分组设计\n格式要求：第一列为基因/特征名，其余列为样本值；程序会读取或计算所选基因的padj并写在图中。',
         'vis_box_placeholder': '原始数据文件（第一列为基因名称，后跟样本）...',
         'vis_box_label_groups': '组数量：',
         'vis_box_label_import_config': '导入分组配置：',
@@ -2242,7 +2252,7 @@ EGFR         0.45      0.25      0.48
         'vis_box_btn_draw': '绘制箱线图',
 
         # 小提琴图
-        'vis_violin_info': '数据来源：原始数据文件\n格式要求：第一行第一列为表头，后跟样本名；后续行第一列为基因名，后跟基因表达值',
+        'vis_violin_info': '数据来源：表达量/丰度矩阵和分组设计\n格式要求：第一列为基因/特征名，其余列为样本值；程序会读取或计算所选基因的padj并写在图中。',
         'vis_violin_placeholder': '原始数据文件...',
         'vis_violin_label_groups': '组数量：',
         'vis_violin_label_import_config': '导入分组配置：',
@@ -2708,6 +2718,12 @@ EGFR         0.45      0.25      0.48
         'vis_heatmap_regulation_up': '上调',
         'vis_heatmap_regulation_down': '下调',
         'vis_heatmap_regulation_both': '全部',
+        'vis_top_rank_label_metric': 'TOP N排序依据：',
+        'vis_top_rank_metric_log2fc': 'Log2FC',
+        'vis_top_rank_metric_padj': '校正P值（padj）',
+        'vis_top_rank_label_both_mode': '上下调选择方式：',
+        'vis_top_rank_both_overall': '上下调合计TOP N',
+        'vis_top_rank_both_each_direction': '上下调各TOP N',
         'vis_heatmap_col_mode_within_group': '组内聚类',
         'vis_heatmap_col_mode_none': '不聚类',
         'vis_heatmap_col_mode_all': '全部样本聚类',
@@ -3034,10 +3050,11 @@ EGFR         5600       4900       3200       3500
 <li><b>两组对比：</b>从下拉菜单选择一个实验组和一个对照组。</li>
 <li><b>多组对比：</b>选择多个实验组和一个对照组，进行成对比较。</li>
 </ul>
-<p><b>两组对比检验方法：共7种</b></p>
+<p><b>两组对比检验方法：共8种</b></p>
 <table style="border-collapse: collapse; width: 100%; margin: 10px 0;">
 <tr style="background: #ecf0f1;"><th style="padding: 6px; border: 1px solid #bdc3c7;">类别</th><th style="padding: 6px; border: 1px solid #bdc3c7;">方法</th><th style="padding: 6px; border: 1px solid #bdc3c7;">适用场景</th></tr>
-<tr><td style="padding: 6px; border: 1px solid #bdc3c7;" rowspan="4">参数检验</td><td style="padding: 6px; border: 1px solid #bdc3c7;"><b>DESeq2</b>（推荐）</td><td style="padding: 6px; border: 1px solid #bdc3c7;">RNA-seq原始计数数据，使用负二项分布模型和大小因子标准化。</td></tr>
+<tr><td style="padding: 6px; border: 1px solid #bdc3c7;" rowspan="5">参数检验</td><td style="padding: 6px; border: 1px solid #bdc3c7;"><b>DESeq2</b>（原始计数默认）</td><td style="padding: 6px; border: 1px solid #bdc3c7;">RNA-seq原始计数数据，使用负二项分布模型和大小因子标准化。</td></tr>
+<tr><td style="padding: 6px; border: 1px solid #bdc3c7;"><b>Limma-style</b>（标准化数据默认）</td><td style="padding: 6px; border: 1px solid #bdc3c7;">标准化或log2表达矩阵，使用线性模型和经验贝叶斯方差调节。</td></tr>
 <tr><td style="padding: 6px; border: 1px solid #bdc3c7;">独立样本T检验</td><td style="padding: 6px; border: 1px solid #bdc3c7;">正态分布的连续数据，两个独立组。</td></tr>
 <tr><td style="padding: 6px; border: 1px solid #bdc3c7;">配对样本T检验</td><td style="padding: 6px; border: 1px solid #bdc3c7;">配对实验设计（如同一受试者治疗前/后）。</td></tr>
 <tr><td style="padding: 6px; border: 1px solid #bdc3c7;">单因素方差分析(ANOVA)</td><td style="padding: 6px; border: 1px solid #bdc3c7;">两组或多组的参数检验。</td></tr>
@@ -3444,15 +3461,15 @@ EGFR         0.45      0.25      0.48
 <h4 style="color: #27ae60;">12. 箱线图（Box Plot）</h4>
 <p>展示不同样本分组中特定基因的表达量分布。</p>
 <ul>
-<li><b>数据：</b>原始表达矩阵 + 分组配置文件（CSV：样本名, 组名）</li>
-<li><b>参数：</b>从下拉菜单选择特定基因、各分组颜色自定义（动态颜色按钮）</li>
+<li><b>数据：</b>表达矩阵 + 分组配置文件（CSV：样本名, 组名）；可选padj/FDR列或同目录ranked-features文件</li>
+<li><b>参数：</b>从下拉菜单选择特定基因、各分组颜色自定义（动态颜色按钮）。图中显示该基因的padj；缺失时根据分组矩阵检验并进行BH校正。</li>
 </ul>
 
 <h4 style="color: #27ae60;">13. 小提琴图（Violin Plot）</h4>
 <p>结合箱线图和核密度估计，展示各分组表达量分布的形状。</p>
 <ul>
-<li><b>数据：</b>原始表达矩阵 + 分组配置文件（格式同箱线图）</li>
-<li><b>参数：</b>选择特定基因、各分组颜色自定义</li>
+<li><b>数据：</b>表达矩阵 + 分组配置文件（格式同箱线图）</li>
+<li><b>参数：</b>选择特定基因、各分组颜色自定义；图中会读取或计算该基因的padj。</li>
 </ul>
 
 <h4 style="color: #27ae60;">14. 弦图（Chord Chart）</h4>

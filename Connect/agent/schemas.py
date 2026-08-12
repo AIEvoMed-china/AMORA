@@ -38,14 +38,60 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "summary": {"type": "string"},
+                "partial_execution_policy": {
+                    "type": "string",
+                    "enum": ["best_effort", "stop_on_error"],
+                    "default": "best_effort",
+                    "description": "Run useful supported operations even when another requested operation cannot be completed.",
+                },
                 "steps": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "required": ["tool"],
                         "properties": {
+                            "id": {"type": "string"},
+                            "goal": {"type": "string"},
                             "tool": {"type": "string"},
                             "args": JSON_OBJECT_SCHEMA,
+                            "depends_on": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "expected_outputs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "on_error": {
+                                "type": "string",
+                                "enum": ["continue_independent", "block_dependents", "stop"],
+                                "default": "continue_independent",
+                            },
+                        },
+                        "additionalProperties": True,
+                    },
+                },
+                "unfulfilled_requirements": {
+                    "type": "array",
+                    "description": "Requested operations or deliverables with no executable local tool. These remain visible in the final partial-completion report.",
+                    "items": {
+                        "type": "object",
+                        "required": ["goal", "reason"],
+                        "properties": {
+                            "id": {"type": "string"},
+                            "goal": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["unsupported", "needs_input", "not_applicable"],
+                                "default": "unsupported",
+                            },
+                            "reason_code": {"type": "string"},
+                            "reason": {"type": "string"},
+                            "expected_outputs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "next_action": {"type": "string"},
                         },
                         "additionalProperties": True,
                     },
@@ -60,7 +106,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "description": (
             "Understand the user's goal, requested outputs, constraints, missing "
             "information, and suitable Gene2DiseaseTools tool space before any "
-            "data processing. This read-only routing tool does not run analysis, "
+            "data processing. It reads bounded text previews and profiles every "
+            "detected worksheet/logical table so routing is based on content, not "
+            "only filenames. This read-only routing tool does not run analysis, "
             "generate plots, execute code, or read answer keys."
         ),
         "inputSchema": {
@@ -70,6 +118,21 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "input_files": FILE_PATH_SCHEMA,
                 "task_dir": {"type": "string"},
                 "task_text": {"type": "string"},
+                "requirement_spec": {
+                    "type": "object",
+                    "description": "Optional model-produced RequirementSpec proposal; explicit wording in the request remains authoritative.",
+                    "additionalProperties": True,
+                },
+                "authorized_roots": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional bounded roots for resolving referenced paths. Each root is subject to the runner's path policy.",
+                },
+                "resolve_source_references": {"type": "boolean", "default": True},
+                "max_source_candidates": {"type": "integer", "default": 1000},
+                "include_content_profiles": {"type": "boolean", "default": True},
+                "max_profile_files": {"type": "integer", "default": 100},
+                "max_preview_rows": {"type": "integer", "default": 5},
                 "force_continue": {"type": "boolean"},
             },
             "additionalProperties": True,
@@ -98,8 +161,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "name": "inspect_task_bundle",
         "description": (
             "Inspect a task directory in read-only mode: locate question.txt/"
-            "question.md, README, data files, and excluded answer keys. Use "
-            "this before running BixBench-style task folders."
+            "question.md, README, data files, profile every worksheet/logical "
+            "table, and exclude answer keys. Use "
+            "this before running any directory-based task collection."
         ),
         "inputSchema": {
             "type": "object",
@@ -108,6 +172,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "max_files": {"type": "integer", "default": 300},
                 "include_text_preview": {"type": "boolean", "default": True},
                 "max_text_chars": {"type": "integer", "default": 6000},
+                "include_table_profiles": {"type": "boolean", "default": True},
+                "max_profile_files": {"type": "integer", "default": 100},
+                "max_preview_rows": {"type": "integer", "default": 5},
             },
             "required": ["task_dir"],
             "additionalProperties": True,
@@ -120,7 +187,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "in read-only mode. It automatically discovers child folders with "
             "question.txt/question.md/task.txt/task.md, previews each question, "
             "lists per-task data files, and reports excluded answer keys without "
-            "reading them. Use this when the user provides a batch benchmark root "
+            "reading them. Use this when the user provides a batch task root "
             "or asks to handle every subfolder."
         ),
         "inputSchema": {
@@ -132,6 +199,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "max_files_per_task": {"type": "integer", "default": 300},
                 "include_text_preview": {"type": "boolean", "default": True},
                 "max_text_chars": {"type": "integer", "default": 2500},
+                "include_table_profiles": {"type": "boolean", "default": True},
+                "max_profile_files_per_task": {"type": "integer", "default": 100},
+                "max_preview_rows": {"type": "integer", "default": 5},
             },
             "additionalProperties": True,
         },
@@ -160,9 +230,12 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "Gene2DiseaseTools table operations and the built-in PCA variance "
             "utility. It first relies on the "
             "general task-understanding layer, never reads answer keys, writes "
-            "task_answers.csv/xlsx/txt/json, and explicitly marks tasks that "
-            "require external databases, ID mappings, unavailable workflows, "
-            "or extra rules as unsupported."
+            "task_answers.csv/xlsx/txt/json. Material parameters come from the request, input schema, "
+            "a declared standard, or a recorded general inference. Computed values that require a "
+            "transparent default remain in the answer field with answered_with_assumptions status; "
+            "explicit method conflicts still become clarification requests. "
+            "It separates internally verified answers, clarification requests, "
+            "no-significant-result outcomes, unsupported workflows, and errors."
         ),
         "inputSchema": {
             "type": "object",
@@ -183,7 +256,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "tasks that already have rows in task_answers.csv/xlsx. This is "
             "for evaluation and comparison, not for solving. It writes "
             "answer_key_review.csv/xlsx/txt/json with predicted and official "
-            "answers."
+            "answers plus normalized text/numeric/range comparison results."
         ),
         "inputSchema": {
             "type": "object",
@@ -200,15 +273,23 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "inspect_table_columns": {
         "name": "inspect_table_columns",
         "description": (
-            "Inspect one CSV/TSV/table-like TXT/XLS/XLSX/GMT data table, or "
+            "Inspect one CSV/TSV/table-like TXT/XLS/XLSX/XLXS/GMT data table, or "
             "merge multiple raw expression tables with the same Raw Data "
-            "Analysis merge behavior, then write shape, columns, dtypes, and "
-            "preview files. Do not use this for question.txt, README.txt, or "
+            "Analysis merge behavior. It reads every Excel worksheet and every "
+            "detected logical delimited-table block, then writes per-table shape, "
+            "columns, dtypes, useful-field analysis, and preview files. Do not use this for question.txt, README.txt, or "
             "other task-instruction text; use read_text_file instead."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"file_path": FILE_PATH_SCHEMA},
+            "properties": {
+                "file_path": FILE_PATH_SCHEMA,
+                "sheet_name": {"type": "string", "description": "Optional Excel worksheet name to select for downstream use; inspection still reads every worksheet."},
+                "table_name": {"type": "string", "description": "Optional logical table name to select after all tables are inspected."},
+                "table_index": {"type": "integer", "description": "Optional zero-based logical table index within the selected worksheet/file."},
+                "max_preview_rows": {"type": "integer", "default": 8},
+                "max_profile_columns": {"type": "integer", "default": 250},
+            },
             "required": ["file_path"],
             "additionalProperties": True,
         },
@@ -223,12 +304,26 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "file_path": FILE_PATH_SCHEMA,
+                "sheet_name": {"type": "string"},
+                "table_name": {"type": "string"},
+                "table_index": {"type": "integer", "description": "Zero-based logical table index."},
+                "full_de_file": {
+                    **FILE_PATH_SCHEMA,
+                    "description": "Optional complete unfiltered differential-expression table for automatic GSEA.",
+                },
                 "top_n": {"type": "integer", "default": 20},
-                "fdr_threshold": {"type": "number", "default": 0.25},
+                "fdr_threshold": {"type": "number", "default": 0.05},
                 "pvalue_threshold": {"type": "number", "default": 0.05},
                 "log2fc_threshold": {"type": "number", "default": 1.0},
+                "rank_col": {"type": "string", "description": "Optional continuous rank statistic for complete-list GSEA."},
+                "padj_col": {"type": "string", "description": "Adjusted P/FDR column used to derive the ORA foreground."},
+                "padj_threshold": {"type": "number", "default": 0.05},
+                "abs_log2fc_threshold": {"type": ["number", "null"], "default": 1.0},
+                "ora_direction": {"type": "string", "enum": ["all", "up", "down", "separate"], "default": "separate"},
+                "ora_fdr_threshold": {"type": "number", "default": 0.05},
+                "allow_raw_p_for_ora": {"type": "boolean", "default": False},
                 "run_downstream": {"type": "boolean", "default": True},
-                "include_go": {"type": "boolean", "default": True, "description": "When downstream enrichment runs, also run GO GSEA enrichment. The executor prefers the bundled local GO GMT and falls back to the built-in GO query if needed."},
+                "include_go": {"type": "boolean", "default": True, "description": "When downstream enrichment runs, also run GO GSEA and GO ORA. The executor prefers the bundled local GO GMT and falls back to the built-in GO query if needed."},
                 "allow_inferred_groups": {"type": "boolean"},
                 "force_continue": {"type": "boolean"},
                 "assume_if_ambiguous": {"type": "boolean"},
@@ -249,6 +344,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "file_path": FILE_PATH_SCHEMA,
+                "sheet_name": {"type": "string"},
+                "table_name": {"type": "string"},
+                "table_index": {"type": "integer", "description": "Zero-based logical table index."},
                 "gene_col": {"type": "string"},
                 "conditions": JSON_OBJECT_SCHEMA,
                 "test_group": {"type": "string"},
@@ -287,12 +385,56 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "file_path": FILE_PATH_SCHEMA,
+                "sheet_name": {"type": "string"},
+                "table_name": {"type": "string"},
+                "table_index": {"type": "integer", "description": "Zero-based logical table index."},
                 "gene_col": {"type": "string"},
                 "genes": {"type": "array", "items": {"type": "string"}},
                 "species": {"type": "string", "default": "Human"},
                 "disease_filter": {"type": "string"},
                 "include_pathways": {"type": "boolean", "default": True},
                 "include_go": {"type": "boolean", "default": True, "description": "Also call the software built-in GO annotation query and export gene_go_mapping.csv/gmt."},
+                "include_reactome": {"type": "boolean", "default": False, "description": "Also submit the genes to the official Reactome Analysis Service; falls back to the bundled Reactome GMT when the API is unavailable."},
+                "reactome_page_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
+            },
+            "additionalProperties": True,
+        },
+    },
+    "query_reactome": {
+        "name": "query_reactome",
+        "description": (
+            "Query the current official Reactome Content or Analysis Service. Supports database-version lookup, "
+            "stable pathway IDs, keyword search, gene/identifier-list pathway analysis, and retrieval by analysis token."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "version", "pathway", "search", "analyze", "token"],
+                    "default": "auto",
+                },
+                "query": {"type": "string", "description": "Keyword search text, or a Reactome stable ID in auto mode."},
+                "stable_id": {"type": "string", "description": "Reactome stable ID such as R-HSA-6791312."},
+                "token": {"type": "string", "description": "Previously returned Reactome Analysis Service token."},
+                "identifiers": {"type": "array", "items": {"type": "string"}},
+                "genes": {"type": "array", "items": {"type": "string"}},
+                "file_path": FILE_PATH_SCHEMA,
+                "sheet_name": {"type": "string"},
+                "table_name": {"type": "string"},
+                "table_index": {"type": "integer", "description": "Zero-based logical table index."},
+                "gene_col": {"type": "string"},
+                "species": {"type": "string", "default": "Homo sapiens"},
+                "types": {"type": "array", "items": {"type": "string"}, "default": ["Pathway"]},
+                "include_participants": {"type": "boolean", "default": False},
+                "project_to_human": {"type": "boolean", "default": True},
+                "include_disease": {"type": "boolean", "default": True},
+                "include_interactors": {"type": "boolean", "default": False},
+                "page_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
+                "page": {"type": "integer", "default": 1, "minimum": 1},
+                "pvalue": {"type": "number", "default": 1.0, "minimum": 0.0, "maximum": 1.0},
+                "timeout": {"type": "number", "default": 30.0, "minimum": 5.0, "maximum": 120.0},
+                "fallback_local": {"type": "boolean", "default": True},
             },
             "additionalProperties": True,
         },
@@ -308,6 +450,8 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "disease_filter": {"type": "string"},
                 "include_pathways": {"type": "boolean", "default": True},
                 "include_go": {"type": "boolean", "default": True, "description": "Also call the software built-in GO annotation query."},
+                "include_reactome": {"type": "boolean", "default": False, "description": "Also query the official Reactome Analysis Service."},
+                "reactome_page_size": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
             },
             "required": ["gene"],
             "additionalProperties": True,
@@ -316,28 +460,77 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "run_pathway_enrichment": {
         "name": "run_pathway_enrichment",
         "description": (
-            "Run Pathway Set Analysis GSEA or GSVA/ssGSEA from a differential "
-            "expression table."
+            "Run pathway enrichment from a differential-expression table. GSEA uses the complete ranked table; "
+            "ORA derives a foreground from significance/effect thresholds and uses all valid tested genes as background."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file_path": FILE_PATH_SCHEMA,
+                "sheet_name": {"type": "string"},
+                "table_name": {"type": "string"},
+                "table_index": {"type": "integer", "description": "Zero-based logical table index."},
+                "full_de_file": {
+                    **FILE_PATH_SCHEMA,
+                    "description": (
+                        "Optional complete unfiltered differential-expression table. Supply this when file_path "
+                        "is a significant/filtered table; GSEA will automatically use this full table."
+                    ),
+                },
                 "gmt_file": {"type": "string"},
-                "gene_set_source": {"type": "string", "description": "Use GO/Gene Ontology to build a software-generated GO GMT when no gmt_file is supplied; otherwise defaults to built-in KEGG."},
+                "gene_set_source": {
+                    "type": "string",
+                    "description": (
+                        "Select a built-in collection when no gmt_file is supplied: Reactome uses the "
+                        "bundled human Reactome V97 GMT, GO/Gene Ontology uses the local GO resource, "
+                        "and an omitted value defaults to built-in human KEGG."
+                    ),
+                },
                 "include_go": {"type": "boolean", "default": False, "description": "When true and no gmt_file is supplied, use the bundled local GO GMT for enrichment, falling back to the built-in GO query if needed."},
                 "output_subdir": {"type": "string", "description": "Optional subfolder under the task output directory. Use this when running multiple enrichments in one task so KEGG and GO files do not overwrite each other."},
-                "method": {"type": "string", "enum": ["gsea", "gsva"]},
+                "method": {"type": "string", "enum": ["gsea", "ora", "both", "gsva"], "default": "gsea"},
+                "input_role": {
+                    "type": "string",
+                    "enum": ["full_de_result", "ranked_list", "foreground_list"],
+                    "default": "full_de_result",
+                    "description": (
+                        "Use full_de_result for automatic GSEA ranking and ORA foreground/background derivation. "
+                        "GSEA rejects threshold-filtered foreground_list input unless a complete full_de_file is available."
+                    ),
+                },
                 "gene_col": {"type": "string"},
+                "rank_col": {"type": "string", "description": "Continuous statistic used to rank all valid genes for GSEA."},
                 "log2fc_col": {"type": "string"},
-                "fdr_threshold": {"type": "number", "default": 0.25},
+                "padj_col": {"type": "string"},
+                "pvalue_col": {"type": "string"},
+                "padj_threshold": {"type": "number", "default": 0.05},
+                "abs_log2fc_threshold": {"type": ["number", "null"], "default": 1.0},
+                "direction": {"type": "string", "enum": ["all", "up", "down", "separate"], "default": "separate"},
+                "background_file": FILE_PATH_SCHEMA,
+                "background_gene_col": {"type": "string"},
+                "min_size": {"type": "integer"},
+                "max_size": {"type": "integer", "default": 500},
+                "permutation_num": {"type": "integer", "default": 1000},
+                "weight": {
+                    "type": "number",
+                    "default": 1.0,
+                    "description": "GSEA enrichment-score weighting exponent passed to GSEApy prerank.",
+                },
+                "threads": {
+                    "type": "integer",
+                    "default": 1,
+                    "description": "GSEA worker threads inside the isolated collection process.",
+                },
+                "seed": {"type": "integer", "default": 42},
+                "fdr_threshold": {"type": "number", "default": 0.05},
                 "threshold_metric": {
                     "type": "string",
                     "description": (
                         "Result filter metric. GSEA supports fdr_le, pval_le, "
                         "fwerp_le, abs_nes_ge, nes_ge, nes_le, hits_ge. "
-                        "GSVA supports fdr_le, pval_le, abs_gsva_score_ge, "
-                        "gsva_score_ge, gsva_score_le, hits_ge."
+                        "ORA supports fdr_le, pval_le, fold_enrichment_ge, hits_ge. "
+                        "Single-profile ssGSEA supports abs_gsva_score_ge, gsva_score_ge, "
+                        "gsva_score_le, hits_ge and does not fabricate p-values or FDR."
                     ),
                     "default": "fdr_le",
                 },
@@ -384,6 +577,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "file_path": FILE_PATH_SCHEMA,
+                "sheet_name": {"type": "string"},
+                "table_name": {"type": "string"},
+                "table_index": {"type": "integer", "description": "Zero-based logical table index."},
                 "plot_type": {
                     "type": "string",
                     "description": (
@@ -401,9 +597,30 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "items": {"type": "string", "enum": ["png", "pdf", "svg"]},
                 },
                 "top_n": {"type": "integer"},
+                "regulation_type": {
+                    "type": "string",
+                    "enum": ["Up-regulated", "Down-regulated", "Both"],
+                },
+                "rank_by": {
+                    "type": "string",
+                    "enum": ["log2fc", "padj"],
+                    "description": "Ranking metric for Top N genes/features.",
+                },
+                "both_top_mode": {
+                    "type": "string",
+                    "enum": ["overall", "per_direction"],
+                    "description": (
+                        "For regulation_type=Both, choose N total features or "
+                        "N up-regulated plus N down-regulated features."
+                    ),
+                },
                 "pvalue_threshold": {"type": "number"},
                 "fdr_threshold": {"type": "number"},
                 "log2fc_threshold": {"type": "number"},
+                "padj_fontsize": {
+                    "type": "integer",
+                    "description": "Font size for the gene padj annotation in Box and Violin plots.",
+                },
                 "pathway_filter": {
                     "oneOf": [
                         {"type": "string"},
