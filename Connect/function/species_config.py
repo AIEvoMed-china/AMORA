@@ -36,6 +36,26 @@ SPECIES_CONFIG = {
         'id_mapping_file': 'mouse_id_mapping.csv',  # 需要准备
         'supported': True,  # KEGG通路查询已支持
     },
+    'Rattus norvegicus': {
+        'code': 'rno',
+        'mygene_species': 'rat',
+        'taxid': '10116',
+        'ensembl_prefix': 'ENSRNOG',
+        'kegg_file': 'rno00001.keg',
+        'gene_info_file': None,
+        'id_mapping_file': None,
+        'supported': True,
+    },
+    'rat': {
+        'code': 'rno',
+        'mygene_species': 'rat',
+        'taxid': '10116',
+        'ensembl_prefix': 'ENSRNOG',
+        'kegg_file': 'rno00001.keg',
+        'gene_info_file': None,
+        'id_mapping_file': None,
+        'supported': True,
+    },
     'Microorganism': {
         'code': None,  # 需要用户指定具体物种
         'mygene_species': None,
@@ -61,6 +81,20 @@ SPECIES_CONFIG = {
 
 def get_species_config(species_name):
     """获取指定物种的配置"""
+    try:
+        from .species_support import species_profile
+    except ImportError:
+        try:
+            from function.species_support import species_profile
+        except ImportError:
+            species_profile = None
+    if species_profile is not None:
+        try:
+            canonical = species_profile(species_name).canonical_name
+            lookup_name = 'Human' if canonical == 'Homo sapiens' else canonical
+            return SPECIES_CONFIG.get(lookup_name, SPECIES_CONFIG['Human'])
+        except ValueError:
+            pass
     return SPECIES_CONFIG.get(species_name, SPECIES_CONFIG['Human'])
 
 

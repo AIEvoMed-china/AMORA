@@ -55,6 +55,12 @@ _DEFAULT_SPECIES = [
         "code": "mmu",
         "kegg_file": "mmu00001.keg",
         "builtin": False
+    },
+    {
+        "name": "Rattus norvegicus",
+        "code": "rno",
+        "kegg_file": "rno00001.keg",
+        "builtin": False
     }
 ]
 
@@ -101,12 +107,34 @@ class SpeciesManager:
 
                 species_list = data.get('species', [])
                 if species_list:
-                    return species_list
+                    return self._merge_new_bundled_species(species_list, source_path=path)
 
             except (json.JSONDecodeError, IOError, OSError) as e:
                 print(f"[SpeciesManager] load registry failed: {e}; trying fallback")
 
         return [item.copy() for item in _DEFAULT_SPECIES]
+
+    def _merge_new_bundled_species(self, species_list, *, source_path):
+        """Expose newly shipped resources without overwriting user registry rows."""
+        result = [dict(item) for item in species_list if isinstance(item, dict)]
+        if os.path.normcase(os.path.abspath(source_path)) == os.path.normcase(
+            os.path.abspath(self.bundled_config_path)
+        ):
+            return result
+        try:
+            with open(self.bundled_config_path, 'r', encoding='utf-8') as handle:
+                bundled = json.load(handle).get('species', [])
+        except (json.JSONDecodeError, IOError, OSError, AttributeError):
+            bundled = _DEFAULT_SPECIES
+        existing_codes = {
+            str(item.get('code') or '').strip().casefold() for item in result
+        }
+        for item in bundled:
+            code = str(item.get('code') or '').strip().casefold()
+            if code and code not in existing_codes:
+                result.append(dict(item))
+                existing_codes.add(code)
+        return result
 
     def save_registry(self, species_list):
         """
@@ -317,7 +345,7 @@ class SpeciesManager:
         """
         species_list = self.load_registry()
         for s in species_list:
-            if s['name'].lower() == name.lower():
+            if self._species_names_match(s.get('name', ''), name):
                 kegg_file = s.get('kegg_file', '')
                 if kegg_file:
                     candidates = [
@@ -348,6 +376,17 @@ class SpeciesManager:
         """
         species_list = self.load_registry()
         for s in species_list:
-            if s['name'].lower() == name.lower():
+            if self._species_names_match(s.get('name', ''), name):
                 return s.copy()
         return {}
+
+    @staticmethod
+    def _species_names_match(left, right) -> bool:
+        """Match registry names across canonical and legacy species aliases."""
+        if str(left or '').strip().casefold() == str(right or '').strip().casefold():
+            return True
+        try:
+            from .species_support import species_profile
+            return species_profile(left).taxid == species_profile(right).taxid
+        except (ImportError, ValueError, AttributeError):
+            return False

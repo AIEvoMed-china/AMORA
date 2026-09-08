@@ -11,6 +11,13 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from .resource_versioning import (
+    build_resource_version_audits,
+    parse_resource_requirements,
+    resource_usages_from_execution_contract,
+    resource_version_warning_notices,
+)
+
 
 SPEC_SUFFICIENT = "sufficient"
 SPEC_INCOMPLETE = "incomplete"
@@ -266,6 +273,21 @@ def build_analysis_spec(
     if model_execution is not execution and model_execution.get("engine_capabilities"):
         capabilities["upstream_differential_expression"] = dict(model_execution["engine_capabilities"])
     execution_mismatches = list(trace.get("execution_mismatches") or [])
+    audit_language = "zh" if re.search(r"[\u3400-\u9fff]", str(question or "")) else "en"
+    resource_version_audits = build_resource_version_audits(
+        parse_resource_requirements(question),
+        resource_usages_from_execution_contract(execution),
+        language=audit_language,
+    )
+    resource_version_warnings = resource_version_warning_notices(
+        resource_version_audits,
+        language=audit_language,
+    )
+    # Version fallback is non-blocking by default. Only explicitly strict
+    # wording (for example "no fallback") becomes an execution mismatch.
+    for resource_audit in resource_version_audits:
+        if resource_audit.get("status") != "matched" and resource_audit.get("strict"):
+            execution_mismatches.append(str(resource_audit.get("notice") or ""))
     if requested_shrink == "apeglm" and executed_shrink != "apeglm":
         execution_mismatches.append(
             f"The question requests apeglm shrinkage, but the active Python backend executed {executed_shrink or 'no shrinkage'}."
@@ -333,5 +355,7 @@ def build_analysis_spec(
         "contradictions": contradictions,
         "assumptions": assumptions,
         "execution_mismatches": execution_mismatches,
+        "resource_version_audits": resource_version_audits,
+        "resource_version_warnings": resource_version_warnings,
         "engine_capabilities": capabilities,
     }

@@ -9,12 +9,18 @@ existing Gene2DiseaseTools workflows more reliably.
 from __future__ import annotations
 
 import json
+import hashlib
+import fnmatch
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-from .requirement_parser import parse_requirement_spec, requirement_spec_to_legacy_intent
+from .requirement_parser import (
+    parse_requirement_spec,
+    requirement_spec_to_legacy_intent,
+    strip_optional_companion_references,
+)
 from .source_resolver import resolve_input_sources
 from .table_inspection import inspect_tabular_file, read_tabular_tables, select_tabular_table
 
@@ -89,7 +95,7 @@ OUTPUT_DIR_NAMES = {
     "01_inputs", "02_results", "03_figures", "04_parameters",
     "05_reports", "06_logs", "99_other", "__pycache__",
     ".git", ".idea", ".vscode", ".pytest_cache", ".mypy_cache",
-    "node_modules", "_biomedagent_runs",
+    "node_modules", "_biomedagent_runs", "tests", "test", "__tests__",
 }
 DEFAULT_MAX_TEXT_CHARS = 20000
 DEFAULT_MAX_BUNDLE_FILES = 300
@@ -99,8 +105,16 @@ GENE2DISEASE_EXECUTION_TOOLS = {
     "inspect_table_columns",
     "auto_analyze_dataset",
     "run_pvalue_analysis",
+    "run_gene_cox_analysis",
+    "run_joint_pca_analysis",
+    "run_robust_rank_aggregation",
+    "combine_differential_pvalues",
+    "meta_analyze_differential_results",
+    "run_rna_protein_spearman",
     "integrate_multiomics_results",
     "run_pathway_enrichment",
+    "run_pathway_crosstalk",
+    "run_metabolite_msea",
     "query_reactome",
     "query_gene_list",
     "search_single_gene",
@@ -168,6 +182,11 @@ def _is_answer_key_name(name: str) -> bool:
 def _is_instruction_like_name(name: str) -> bool:
     lower = str(name or "").lower()
     if lower in TASK_TEXT_NAMES:
+        return True
+    if re.fullmatch(
+        r"(?:question|questions|task|tasks|prompt|prompts|request|requests|problem|problems|instruction|instructions)[-_ ]*\d+",
+        Path(lower).stem,
+    ):
         return True
     parts = set(_normalized_name_parts(lower))
     if parts.intersection(TASK_TEXT_HINTS):
@@ -296,6 +315,115 @@ def read_text_file(
         "line_count_total": text.count("\n") + (1 if text else 0),
         "truncated": end < len(text),
         "content": content,
+        "content_hash_sha256": hashlib.sha256(raw).hexdigest(),
+        "full_content_read": True,
+        "read_only": True,
+    }
+
+
+def read_text_files(
+    file_paths: Any,
+    *,
+    pattern: str = "*.txt",
+    recursive: bool = False,
+    per_file_max_chars: int = DEFAULT_MAX_TEXT_CHARS,
+    total_context_budget: int = 80000,
+    source_bindings: Optional[Iterable[Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Read every selected text source and report file-level coverage.
+
+    The complete byte stream is decoded locally for every file.  ``content`` is
+    bounded for model context, while total size, line count, hash, and truncation
+    status make it impossible to confuse a preview with a complete payload.
+    """
+
+    requested_inputs = normalize_path_list(file_paths)
+    candidates: List[Path] = []
+    seen = set()
+
+    def add(path: Path) -> None:
+        try:
+            key = os.path.normcase(os.path.abspath(str(path)))
+        except OSError:
+            key = os.path.normcase(str(path))
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(path)
+
+    for value in requested_inputs:
+        path = _as_path(value)
+        if path.is_dir():
+            iterator = path.rglob(pattern or "*.txt") if recursive else path.glob(pattern or "*.txt")
+            try:
+                for child in iterator:
+                    if not child.is_file():
+                        continue
+                    try:
+                        relative_parts = child.relative_to(path).parts[:-1]
+                    except ValueError:
+                        relative_parts = ()
+                    if any(str(part).casefold() in OUTPUT_DIR_NAMES for part in relative_parts):
+                        continue
+                    add(child)
+            except OSError:
+                continue
+        else:
+            add(path)
+
+    candidates.sort(key=lambda item: _natural_sort_key(str(item)))
+    total_context_budget = max(0, int(total_context_budget or 0))
+    remaining_context = total_context_budget
+    bindings_by_path: Dict[str, List[Dict[str, Any]]] = {}
+    for binding in source_bindings or []:
+        if not isinstance(binding, Mapping):
+            continue
+        bound_path = str(binding.get("resolved_path") or "").strip()
+        if not bound_path:
+            continue
+        key = os.path.normcase(os.path.abspath(os.path.normpath(bound_path)))
+        bindings_by_path.setdefault(key, []).append(dict(binding))
+    documents: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+    consumed_paths: List[str] = []
+    for path in candidates:
+        try:
+            result = read_text_file(path, max_chars=per_file_max_chars)
+            content = str(result.get("content") or "")
+            context_content = content[:remaining_context] if remaining_context else ""
+            remaining_context = max(0, remaining_context - len(context_content))
+            result["content"] = context_content
+            result["content_in_context_chars"] = len(context_content)
+            result["context_truncated"] = len(context_content) < int(result.get("returned_chars") or 0)
+            result["read_status"] = "complete"
+            binding_key = os.path.normcase(os.path.abspath(os.path.normpath(str(path))))
+            result["source_bindings"] = bindings_by_path.get(binding_key, [])
+            result["declared_roles"] = list(dict.fromkeys(
+                str(binding.get("role") or "custom")
+                for binding in result["source_bindings"]
+            ))
+            documents.append(result)
+            consumed_paths.append(str(path))
+        except Exception as exc:
+            failures.append({"file_path": str(path), "status": "failed", "error": str(exc)})
+
+    requested_count = len(candidates)
+    read_count = len(documents)
+    coverage_complete = requested_count == read_count and not failures
+    return {
+        "requested_inputs": requested_inputs,
+        "pattern": pattern or "*.txt",
+        "recursive": bool(recursive),
+        "requested_count": requested_count,
+        "read_count": read_count,
+        "failed_count": len(failures),
+        "coverage_complete": coverage_complete,
+        "consumed_paths": consumed_paths,
+        "documents": documents,
+        "failures": failures,
+        "source_bindings": [dict(binding) for binding in source_bindings or [] if isinstance(binding, Mapping)],
+        "context_budget": total_context_budget,
+        "context_chars_used": total_context_budget - remaining_context,
         "read_only": True,
     }
 
@@ -549,7 +677,7 @@ def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
     if not path.exists() or not path.is_dir():
         return []
 
-    max_files = max(1, min(int(max_files or 20), 200))
+    max_files = max(1, min(int(max_files or 20), 2000))
     candidates: List[tuple[int, Path]] = []
     seen = set()
 
@@ -730,6 +858,24 @@ def _find_task_directories(root: Path, max_tasks: int) -> tuple[List[Path], bool
         seen.add(key)
         return True
 
+    # A canonical instruction directly under the selected root defines a
+    # single folder task. Prefer it before child folders so validation
+    # fixtures such as tests/rubric.txt cannot replace the real task.
+    direct_primary_names = TASK_TEXT_NAMES.difference({
+        "readme.txt", "readme.md", "notes.txt", "notes.md",
+        "analysis.txt", "analysis.md",
+    })
+    try:
+        has_direct_primary = any(
+            child.is_file() and child.name.casefold() in direct_primary_names
+            for child in root.iterdir()
+        )
+    except OSError:
+        has_direct_primary = False
+    if has_direct_primary and _is_task_directory(root):
+        add(root)
+        return task_dirs, truncated
+
     try:
         children = sorted(
             (
@@ -799,7 +945,7 @@ def inspect_task_bundle(
         raise ValueError(f"Task directory does not exist: {root}")
 
     max_files = max(1, min(int(max_files or DEFAULT_MAX_BUNDLE_FILES), 2000))
-    instruction_file_paths = find_task_instruction_files(root, max_files=25)
+    instruction_file_paths = find_task_instruction_files(root, max_files=max_files)
     instruction_files = [Path(path) for path in instruction_file_paths]
     question_file = instruction_files[0] if instruction_files else None
     readme_file = _find_first_existing(root, ("README.txt", "README.md", "readme.txt", "readme.md"))
@@ -872,22 +1018,511 @@ def inspect_task_bundle(
     }
 
 
+def inspect_selected_task_files(
+    selected_files: Iterable[Any],
+    *,
+    include_text_preview: bool = True,
+    max_text_chars: int = 6000,
+    include_table_profiles: bool = True,
+    max_profile_files: int = DEFAULT_MAX_PROFILE_FILES,
+    max_preview_rows: int = 5,
+    user_request: str = "",
+) -> Dict[str, Any]:
+    """Build one task bundle from exactly the user-selected files.
+
+    Unlike :func:`inspect_task_bundle`, this function never expands a selected
+    file to its parent directory.  It therefore cannot accidentally consume a
+    sibling tests/rubric.txt or unrelated downloads.
+    """
+
+    paths = [
+        _as_path(path).resolve(strict=False)
+        for path in normalize_path_list(selected_files)
+    ]
+    paths = list(dict.fromkeys(paths))
+    missing = [str(path) for path in paths if not path.exists() or not path.is_file()]
+    if missing:
+        raise ValueError("Selected task source does not exist or is not a file: " + "; ".join(missing))
+    if not paths:
+        raise ValueError("At least one selected task file is required.")
+
+    file_infos = []
+    for path in paths:
+        info = classify_input_file(path)
+        if info.get("kind") == "answer_key_excluded":
+            continue
+        file_infos.append(info)
+    instruction_paths = [
+        path for path in paths
+        if not _is_answer_key_name(path.name) and is_task_text_path(path)
+    ]
+    stem_priority = {name: index for index, name in enumerate(TASK_TEXT_STEM_PRIORITY)}
+    instruction_paths.sort(key=lambda path: (
+        stem_priority.get(path.stem.casefold(), len(stem_priority)),
+        _natural_sort_key(path.name),
+    ))
+    primary = instruction_paths[0] if instruction_paths else None
+    root = primary.parent if primary is not None else paths[0].parent
+
+    question_preview = ""
+    if include_text_preview and instruction_paths:
+        question_preview = _preview_instruction_files(instruction_paths, max_text_chars=max_text_chars)
+
+    data_files = [
+        info for info in file_infos
+        if info.get("kind") in {"table_data", "structured_data"}
+    ]
+    table_data_files = [info for info in data_files if info.get("kind") == "table_data"]
+    profile_errors: List[Dict[str, Any]] = []
+    table_profiles_truncated = False
+    if include_table_profiles and table_data_files:
+        profiled_tables, profile_errors, table_profiles_truncated = _profile_table_file_infos(
+            table_data_files,
+            user_request="\n".join(part for part in (user_request, question_preview) if part),
+            max_files=max_profile_files,
+            max_preview_rows=max_preview_rows,
+        )
+        profiled_by_path = {str(item.get("path", "")).casefold(): item for item in profiled_tables}
+        data_files = [profiled_by_path.get(str(item.get("path", "")).casefold(), item) for item in data_files]
+
+    task_text_files = [
+        _profile_text_file_info(info, max_chars=min(max_text_chars, 4000))
+        for info in file_infos if info.get("kind") == "task_text"
+    ]
+    unsupported_files = [info for info in file_infos if info.get("kind") == "unsupported"]
+    extensions: Dict[str, int] = {}
+    for info in file_infos:
+        extension = info.get("extension") or "(none)"
+        extensions[extension] = extensions.get(extension, 0) + 1
+
+    task_id = root.name
+    if primary is not None:
+        try:
+            task_id_text = read_text_file(primary, max_chars=2000).get("content", "")
+            task_id_match = re.search(r"TASK_ID\s*:\s*([A-Za-z0-9_.-]+)", task_id_text, flags=re.IGNORECASE)
+            if task_id_match:
+                task_id = task_id_match.group(1)
+        except Exception:
+            pass
+    data_parents = [Path(str(info.get("path"))).parent for info in data_files if info.get("path")]
+    if data_parents:
+        try:
+            data_dir = Path(os.path.commonpath([str(path) for path in data_parents]))
+        except ValueError:
+            data_dir = data_parents[0]
+    else:
+        data_dir = root
+
+    for info in file_infos:
+        if info.get("path"):
+            info["relative_path"] = _relative_to_root(Path(str(info["path"])), root)
+    return {
+        "task_id": task_id,
+        "task_unit_id": task_id,
+        "task_layout": "selected_files_task",
+        "task_dir": str(root),
+        "data_dir": str(data_dir),
+        "question_file": str(primary) if primary else "",
+        "primary_instruction_file": str(primary) if primary else "",
+        "instruction_files": [
+            {
+                "path": str(path),
+                "name": path.name,
+                "relative_path": _relative_to_root(path, root),
+                "extension": path.suffix.lower(),
+            }
+            for path in instruction_paths
+        ],
+        "source_instruction_files": [str(path) for path in instruction_paths],
+        "selected_source_files": [str(path) for path in paths],
+        "explicit_source_scope": True,
+        "readme_file": "",
+        "answer_key_present": False,
+        "answer_key_note": "Answer-key/solution files are excluded from selected task sources.",
+        "question_preview": question_preview,
+        "task_text_preview": question_preview,
+        "files": file_infos,
+        "data_files": data_files,
+        "task_text_files": task_text_files,
+        "unsupported_files": unsupported_files,
+        "content_understanding": _summarize_content_understanding(data_files, task_text_files),
+        "table_profile_errors": profile_errors,
+        "table_profiles_truncated": table_profiles_truncated,
+        "include_table_profiles": bool(include_table_profiles),
+        "extension_counts": extensions,
+        "file_count": len(file_infos),
+        "truncated": False,
+        "read_only": True,
+    }
+
+
+def _numbered_task_instruction(path: Path) -> bool:
+    return bool(re.fullmatch(
+        r"(?:question|questions|task|tasks|prompt|prompts|request|requests|problem|problems|instruction|instructions)[-_ ]*\d+",
+        path.stem,
+        flags=re.IGNORECASE,
+    ))
+
+
+def build_task_units_from_bundle(
+    bundle: Dict[str, Any],
+    *,
+    user_request: str = "",
+    max_text_chars: int = 20000,
+) -> List[Dict[str, Any]]:
+    """Convert one folder bundle into stable file-level work units when requested."""
+
+    root = _as_path(bundle.get("task_dir"))
+    instruction_paths = [
+        _as_path(item.get("path"))
+        for item in bundle.get("instruction_files") or []
+        if isinstance(item, dict) and item.get("path")
+    ]
+    requirement = parse_requirement_spec(user_request)
+    selection = requirement.source_selection or {}
+    work_unit = requirement.work_unit or {}
+    scope = str(selection.get("scope") or "auto")
+    explicit_paths = [str(value).replace("\\", "/").casefold() for value in selection.get("explicit_paths") or []]
+    include_patterns = [str(value).casefold() for value in selection.get("include_patterns") or []]
+    exclude_patterns = [str(value).casefold() for value in selection.get("exclude_patterns") or []]
+
+    selected = list(instruction_paths)
+    if scope == "listed":
+        selected = [
+            path for path in instruction_paths
+            if any(
+                path.name.casefold() == Path(value).name.casefold()
+                or str(path).replace("\\", "/").casefold().endswith("/" + value)
+                for value in explicit_paths
+            )
+        ]
+    elif include_patterns:
+        selected = [
+            path for path in instruction_paths
+            if any(fnmatch.fnmatchcase(path.name.casefold(), pattern) for pattern in include_patterns)
+        ]
+    if exclude_patterns:
+        selected = [
+            path for path in selected
+            if not any(fnmatch.fnmatchcase(path.name.casefold(), pattern) for pattern in exclude_patterns)
+        ]
+    selected = sorted(dict.fromkeys(selected), key=lambda item: _natural_sort_key(_relative_to_root(item, root)))
+
+    selector = selection.get("selector") if isinstance(selection.get("selector"), Mapping) else {}
+    selector_mode = str((selector or {}).get("mode") or "all").casefold()
+    if selector_mode in {"first", "first_n", "count", "range", "index", "indices"}:
+        requested_indices = []
+        for value in (selector or {}).get("indices") or []:
+            try:
+                position = int(value)
+            except (TypeError, ValueError):
+                continue
+            if position >= 1 and position not in requested_indices:
+                requested_indices.append(position)
+        selected = [
+            selected[position - 1]
+            for position in requested_indices
+            if position <= len(selected)
+        ]
+        if not selected:
+            return []
+
+    numbered = [path for path in selected if _numbered_task_instruction(path)]
+    # A flat task export often contains question1.txt ... questionN.txt plus a
+    # README or notes file.  The README remains available to the batch reader,
+    # but it must not become an extra question merely because the user asked to
+    # read all text files.  An explicit listed selection is authoritative.
+    if len(numbered) >= 2 and scope != "listed":
+        selected = numbered
+    has_canonical_folder_instruction = any(path.name.casefold() in TASK_TEXT_NAMES for path in selected)
+    split_per_file = (
+        len(numbered) >= 2
+        or (scope == "listed" and len(selected) >= 2)
+        or (
+            str(work_unit.get("mode") or "auto") == "per_file"
+            and not has_canonical_folder_instruction
+        )
+    )
+    if str(work_unit.get("mode") or "auto") == "combined" and selected:
+        combined = dict(bundle)
+        combined["task_id"] = root.name
+        combined["task_unit_id"] = root.name
+        combined["task_layout"] = "combined_instruction_files"
+        combined["primary_instruction_file"] = ""
+        combined["question_file"] = ""
+        combined["instruction_files"] = [
+            {
+                "path": str(path),
+                "name": path.name,
+                "relative_path": _relative_to_root(path, root),
+                "extension": path.suffix.lower(),
+            }
+            for path in selected
+        ]
+        preview = _preview_instruction_files(selected, max_text_chars=max_text_chars)
+        combined["question_preview"] = preview
+        combined["task_text_preview"] = preview
+        combined["source_instruction_files"] = [str(path) for path in selected]
+        return [combined]
+
+    if not split_per_file or len(selected) <= 1:
+        single = dict(bundle)
+        single.setdefault("task_id", root.name)
+        single.setdefault("task_unit_id", root.name)
+        single.setdefault("task_layout", "folder_task")
+        primary = str(single.get("primary_instruction_file") or single.get("question_file") or "").strip()
+        single["source_instruction_files"] = [primary] if primary else [
+            str(item.get("path")) for item in single.get("instruction_files") or []
+            if isinstance(item, dict) and item.get("path")
+        ][:1]
+        return [single]
+
+    units: List[Dict[str, Any]] = []
+    used_ids = set()
+    for index, path in enumerate(selected, 1):
+        unit = dict(bundle)
+        base_id = path.stem or f"task_{index}"
+        task_id = base_id
+        suffix = 2
+        while task_id.casefold() in used_ids:
+            task_id = f"{base_id}_{suffix}"
+            suffix += 1
+        used_ids.add(task_id.casefold())
+        preview = _preview_instruction_files([path], max_text_chars=max_text_chars)
+        instruction_info = {
+            "path": str(path),
+            "name": path.name,
+            "relative_path": _relative_to_root(path, root),
+            "extension": path.suffix.lower(),
+        }
+        unit.update({
+            "task_id": task_id,
+            "task_unit_id": task_id,
+            "task_layout": "flat_instruction_files",
+            "question_file": str(path),
+            "primary_instruction_file": str(path),
+            "instruction_files": [instruction_info],
+            "source_instruction_files": [str(path)],
+            "question_preview": preview,
+            "task_text_preview": preview,
+            "shared_data_files": list(bundle.get("data_files") or []),
+        })
+        units.append(unit)
+    return units
+
+
+def build_source_resolution_execution_report(source_resolution: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Convert source selection/binding resolution into uniform coverage items."""
+
+    resolution = dict(source_resolution or {})
+    selection = dict(resolution.get("selection_manifest") or {})
+    bindings = dict(resolution.get("binding_manifest") or {})
+    unmet: List[Dict[str, Any]] = []
+
+    for index, missing in enumerate(selection.get("missing_explicit_sources") or [], 1):
+        unmet.append({
+            "id": f"missing_source_{index}",
+            "goal": f"Resolve explicitly requested source {missing}",
+            "status": "failed",
+            "reason_code": "explicit_source_missing",
+            "reason": "The explicitly requested source was not found in the authorized input set.",
+        })
+    for index, ambiguous in enumerate(selection.get("ambiguous_explicit_sources") or [], 1):
+        unmet.append({
+            "id": f"ambiguous_source_{index}",
+            "goal": f"Resolve {ambiguous.get('declared_value', '')}",
+            "status": "needs_input",
+            "reason_code": "explicit_source_ambiguous",
+            "reason": "The explicitly requested source matched more than one authorized file.",
+        })
+    for index, position in enumerate(selection.get("out_of_range_indices") or [], 1):
+        unmet.append({
+            "id": f"file_position_out_of_range_{index}",
+            "goal": f"Resolve file at one-based position {position}",
+            "status": "failed",
+            "reason_code": "source_index_out_of_range",
+            "reason": "The requested file position is outside the naturally sorted candidate set.",
+        })
+    for index, binding in enumerate(bindings.get("missing_bindings") or [], 1):
+        unmet.append({
+            "id": f"missing_binding_{index}",
+            "goal": f"Bind {binding.get('source_hint', '')} as {binding.get('role', 'custom')}",
+            "status": "failed",
+            "reason_code": "source_binding_missing",
+            "reason": "The file named in the user-declared role binding was not found.",
+        })
+    for index, binding in enumerate(bindings.get("ambiguous_bindings") or [], 1):
+        unmet.append({
+            "id": f"ambiguous_binding_{index}",
+            "goal": f"Bind {binding.get('source_hint', '')} as {binding.get('role', 'custom')}",
+            "status": "needs_input",
+            "reason_code": "source_binding_ambiguous",
+            "reason": "The file named in the user-declared role binding matched multiple files.",
+        })
+
+    inventory_truncated = bool(resolution.get("summary", {}).get("inventory_truncated"))
+    if inventory_truncated:
+        unmet.append({
+            "id": "source_discovery_truncated",
+            "goal": "Discover every source in the user-selected scope",
+            "status": "failed",
+            "reason_code": "source_discovery_truncated",
+            "reason": "Source discovery reached its configured candidate limit before the directory inventory was complete.",
+            "next_action": "Raise max_source_candidates or narrow the requested source pattern, then rerun.",
+        })
+
+    selection_required = bool(selection.get("enforce_coverage"))
+    binding_required = bool(bindings.get("binding_count"))
+    inventory_complete = not inventory_truncated
+    selection_complete = bool(selection.get("selection_complete", True)) if selection_required else True
+    binding_complete = bool(bindings.get("binding_complete", True)) if binding_required else True
+    coverage_complete = selection_complete and binding_complete and inventory_complete
+    return {
+        "coverage": {
+            "requested_source_count": int(selection.get("expected_count") or selection.get("selected_count") or 0),
+            "selected_source_count": int(selection.get("selected_count") or 0),
+            "selected_paths": list(selection.get("selected_paths") or []),
+            "selection_scope": str(selection.get("scope") or ""),
+            "selection_assumptions": list(selection.get("selection_assumptions") or []),
+            "selection_complete": selection_complete,
+            "resolved_binding_count": int(bindings.get("resolved_count") or 0),
+            "required_binding_count": int(bindings.get("binding_count") or 0),
+            "binding_complete": binding_complete,
+            "inventory_complete": inventory_complete,
+            "coverage_complete": coverage_complete,
+        },
+        "unmet_items": unmet,
+    }
+
+
 def _task_recommended_tools(question_text: str, data_files: List[Dict[str, Any]]) -> List[str]:
     terms = _question_terms(question_text)
+    lower = str(question_text or "").casefold()
     tools = ["read_text_file"]
     if data_files:
         tools.append("inspect_table_columns")
-    if terms["mentions_differential_expression"] and data_files:
+    if terms["mentions_meta_analysis"] and len(data_files) >= 2:
+        tools.append("meta_analyze_differential_results")
+    elif terms["mentions_fisher_combination"] and len(data_files) >= 2:
+        tools.append("combine_differential_pvalues")
+    if (
+        terms["mentions_differential_expression"]
+        and data_files
+        and not terms["mentions_fisher_combination"]
+        and not terms["mentions_meta_analysis"]
+    ):
         tools.append("auto_analyze_dataset")
+    if (
+        len(data_files) >= 2
+        and _contains_any(lower, ("pca", "principal component", "主成分"))
+        and _contains_any(lower, ("joint", "combined", "together", "same plot", "联合", "合并", "一起", "同一张"))
+    ):
+        tools.append("run_joint_pca_analysis")
     if terms["mentions_pathway_enrichment"] and data_files:
         tools.append("run_pathway_enrichment")
+        if "msea" in question_text.casefold():
+            tools.append("run_metabolite_msea")
     if _mentions_reactome_query(question_text):
         tools.append("query_reactome")
     if terms["mentions_gene_list"] and data_files:
         tools.append("query_gene_list")
     if terms["mentions_visualization"] and data_files:
         tools.append("generate_visualization_plot")
+    if (
+        data_files
+        and "spearman" in lower
+        and _contains_any(lower, ("rna", "mrna", "转录", "transcript"))
+        and _contains_any(lower, ("protein", "proteome", "蛋白"))
+    ):
+        tools.append("run_rna_protein_spearman")
     return _dedupe(tools)
+
+
+def inspect_selected_task_collection(
+    selected_files: Iterable[Any],
+    *,
+    include_text_preview: bool = True,
+    max_text_chars: int = 2500,
+    include_table_profiles: bool = True,
+    max_profile_files_per_task: int = DEFAULT_MAX_PROFILE_FILES,
+    max_preview_rows: int = 5,
+    user_request: str = "",
+) -> Dict[str, Any]:
+    """Inspect exactly selected files as one task collection with one unit."""
+
+    bundle = inspect_selected_task_files(
+        selected_files,
+        include_text_preview=include_text_preview,
+        max_text_chars=max_text_chars,
+        include_table_profiles=include_table_profiles,
+        max_profile_files=max_profile_files_per_task,
+        max_preview_rows=max_preview_rows,
+        user_request=user_request,
+    )
+    task_text = bundle.get("question_preview") or ""
+    task = {
+        "task_id": bundle.get("task_id") or Path(bundle["task_dir"]).name,
+        "task_unit_id": bundle.get("task_unit_id") or bundle.get("task_id") or Path(bundle["task_dir"]).name,
+        "task_layout": "selected_files_task",
+        "task_dir": bundle["task_dir"],
+        "relative_task_dir": ".",
+        "question_file": bundle.get("question_file", ""),
+        "primary_instruction_file": bundle.get("primary_instruction_file", ""),
+        "instruction_files": bundle.get("instruction_files") or [],
+        "source_instruction_files": bundle.get("source_instruction_files") or [],
+        "selected_source_files": bundle.get("selected_source_files") or [],
+        "explicit_source_scope": True,
+        "readme_file": "",
+        "data_dir": bundle.get("data_dir", ""),
+        "question_preview": task_text,
+        "task_text_preview": task_text,
+        "question_signals": _question_terms(task_text),
+        "files": bundle.get("files") or [],
+        "data_files": bundle.get("data_files") or [],
+        "shared_data_files": [],
+        "task_text_files": bundle.get("task_text_files") or [],
+        "supported_data_count": len(bundle.get("data_files") or []),
+        "unsupported_files": bundle.get("unsupported_files") or [],
+        "unsupported_file_count": len(bundle.get("unsupported_files") or []),
+        "answer_key_present": False,
+        "answer_key_note": bundle.get("answer_key_note", ""),
+        "extension_counts": bundle.get("extension_counts") or {},
+        "file_count": bundle.get("file_count", 0),
+        "truncated": False,
+        "recommended_tools": _task_recommended_tools(task_text, bundle.get("data_files") or []),
+        "content_understanding": bundle.get("content_understanding") or {},
+        "table_profile_errors": bundle.get("table_profile_errors") or [],
+        "table_profiles_truncated": bool(bundle.get("table_profiles_truncated")),
+    }
+    return {
+        "root_dir": bundle["task_dir"],
+        "input_type": "single_task",
+        "task_count": 1,
+        "task_unit_count": 1,
+        "task_directory_count": 1,
+        "max_tasks": 1,
+        "task_scan_truncated": False,
+        "tasks": [task],
+        "errors": [],
+        "supported_data_count": len(bundle.get("data_files") or []),
+        "unsupported_file_count": len(bundle.get("unsupported_files") or []),
+        "answer_key_task_count": 0,
+        "extension_counts": bundle.get("extension_counts") or {},
+        "content_understanding": bundle.get("content_understanding") or {},
+        "include_table_profiles": bool(include_table_profiles),
+        "limitations": [],
+        "selected_source_files": bundle.get("selected_source_files") or [],
+        "explicit_source_scope": True,
+        "recommended_sequence": [
+            "understand_user_request",
+            "consume the exact selected instruction and data files",
+            "run only the analysis requested by the selected instruction",
+        ],
+        "execution_boundary": (
+            "This read-only inventory is restricted to the explicitly selected files; "
+            "sibling folders and tests are not scanned."
+        ),
+    }
 
 
 def inspect_task_collection(
@@ -946,41 +1581,58 @@ def inspect_task_collection(
         for ext, count in (bundle.get("extension_counts") or {}).items():
             extension_counts[ext] = extension_counts.get(ext, 0) + int(count or 0)
 
-        task_text = bundle.get("question_preview") or ""
-        task_info = {
-            "task_id": task_dir.name,
-            "task_dir": str(task_dir),
-            "relative_task_dir": _relative_to_root(task_dir, root),
-            "question_file": bundle.get("question_file", ""),
-            "primary_instruction_file": bundle.get("primary_instruction_file", ""),
-            "instruction_files": bundle.get("instruction_files") or [],
-            "readme_file": bundle.get("readme_file", ""),
-            "data_dir": bundle.get("data_dir", ""),
-            "question_preview": task_text,
-            "task_text_preview": task_text,
-            "question_signals": _question_terms(task_text),
-            "files": bundle.get("files") or [],
-            "data_files": data_files,
-            "task_text_files": bundle.get("task_text_files") or [],
-            "supported_data_count": len(data_files),
-            "unsupported_files": unsupported_files,
-            "unsupported_file_count": len(unsupported_files),
-            "answer_key_present": bool(bundle.get("answer_key_present")),
-            "answer_key_note": bundle.get("answer_key_note", ""),
-            "extension_counts": bundle.get("extension_counts") or {},
-            "file_count": bundle.get("file_count", 0),
-            "truncated": bool(bundle.get("truncated")),
-            "recommended_tools": _task_recommended_tools(task_text, data_files),
-            "content_understanding": bundle.get("content_understanding") or {},
-            "table_profile_errors": bundle.get("table_profile_errors") or [],
-            "table_profiles_truncated": bool(bundle.get("table_profiles_truncated")),
-        }
-        tasks.append(task_info)
+        task_units = build_task_units_from_bundle(
+            bundle,
+            user_request=user_request,
+            max_text_chars=max_text_chars,
+        )
+        remaining_task_slots = max(0, max_tasks - len(tasks))
+        if len(task_units) > remaining_task_slots:
+            task_units = task_units[:remaining_task_slots]
+            task_scan_truncated = True
+        for unit in task_units:
+            task_text = unit.get("question_preview") or ""
+            unit_data_files = unit.get("data_files") or data_files
+            task_info = {
+                "task_id": unit.get("task_id") or task_dir.name,
+                "task_unit_id": unit.get("task_unit_id") or unit.get("task_id") or task_dir.name,
+                "task_layout": unit.get("task_layout") or "folder_task",
+                "task_dir": str(task_dir),
+                "relative_task_dir": _relative_to_root(task_dir, root),
+                "question_file": unit.get("question_file", ""),
+                "primary_instruction_file": unit.get("primary_instruction_file", ""),
+                "instruction_files": unit.get("instruction_files") or [],
+                "source_instruction_files": unit.get("source_instruction_files") or [],
+                "readme_file": unit.get("readme_file", ""),
+                "data_dir": unit.get("data_dir", ""),
+                "question_preview": task_text,
+                "task_text_preview": task_text,
+                "question_signals": _question_terms(task_text),
+                "files": unit.get("files") or [],
+                "data_files": unit_data_files,
+                "shared_data_files": unit.get("shared_data_files") or [],
+                "task_text_files": unit.get("task_text_files") or [],
+                "supported_data_count": len(unit_data_files),
+                "unsupported_files": unsupported_files,
+                "unsupported_file_count": len(unsupported_files),
+                "answer_key_present": bool(unit.get("answer_key_present")),
+                "answer_key_note": unit.get("answer_key_note", ""),
+                "extension_counts": unit.get("extension_counts") or {},
+                "file_count": unit.get("file_count", 0),
+                "truncated": bool(unit.get("truncated")),
+                "recommended_tools": _task_recommended_tools(task_text, unit_data_files),
+                "content_understanding": unit.get("content_understanding") or {},
+                "table_profile_errors": unit.get("table_profile_errors") or [],
+                "table_profiles_truncated": bool(unit.get("table_profiles_truncated")),
+            }
+            tasks.append(task_info)
+        if len(tasks) >= max_tasks:
+            break
 
     input_type = "task_collection" if len(tasks) > 1 else ("single_task" if tasks else "directory_without_tasks")
     limitations = []
     if task_scan_truncated:
-        limitations.append(f"Task discovery was truncated at {max_tasks} task folder(s).")
+        limitations.append(f"Task discovery was truncated at {max_tasks} task unit(s).")
     if unsupported_file_count:
         limitations.append(f"{unsupported_file_count} file(s) use formats outside current table/visualization support.")
     if answer_key_task_count:
@@ -992,6 +1644,8 @@ def inspect_task_collection(
         "root_dir": str(root),
         "input_type": input_type,
         "task_count": len(tasks),
+        "task_unit_count": len(tasks),
+        "task_directory_count": len(task_dirs),
         "max_tasks": max_tasks,
         "task_scan_truncated": task_scan_truncated,
         "tasks": tasks,
@@ -1009,7 +1663,7 @@ def inspect_task_collection(
         "recommended_sequence": [
             "understand_user_request",
             "inspect_task_collection",
-            "For each selected task: read_text_file on its primary instruction file, assess_task_feasibility, then only Gene2DiseaseTools white-listed analysis/plotting tools.",
+            "For each selected task unit: consume its exact primary instruction file, assess feasibility, then use only Gene2DiseaseTools white-listed analysis/plotting tools. Use read_text_files when more than one instruction is selected.",
         ],
         "execution_boundary": (
             "This collection scan is read-only. It lists task folders, instruction text, and data files; "
@@ -1020,7 +1674,58 @@ def inspect_task_collection(
 
 
 def _question_terms(text: str) -> Dict[str, bool]:
+    import re
+
     lower = (text or "").lower()
+    explicit_meta_analysis = any(term in lower for term in (
+        "meta-analysis", "meta analysis", "meta分析", "meta 分析", "荟萃分析",
+        "效应量合并", "跨队列合并", "跨研究合并",
+        "same-omics meta", "same omics meta", "同组学meta", "同组学 meta",
+    ))
+    effect_model_mentioned = any(term in lower for term in (
+        "random effect", "random-effect", "fixed effect", "fixed-effect",
+        "随机效应", "固定效应",
+    ))
+    pooling_context = any(term in lower for term in (
+        "合并", "汇总", "combine", "pool", "跨队列", "跨研究",
+        "同组学", "same-omics", "same omics", "差异结果", "differential result",
+    ))
+    mentions_meta_analysis = bool(
+        explicit_meta_analysis or (effect_model_mentioned and pooling_context)
+    )
+    # A treatment phrase such as "combination treatment" is not a request to
+    # combine p-values.  In addition, task folders often contain historical
+    # logs whose text must not override an explicit user prohibition such as
+    # "不要使用 Fisher".  Treat a prohibition as authoritative for routing.
+    fisher_disabled = bool(re.search(
+        r"(?:不要|不使用|不调用|禁止|不得|不允许|不可|无需|不)\s*"
+        r"(?:使用|调用|运行|执行|采用|用)?[\s\S]{0,300}"
+        r"(?:\bfisher\b|费舍尔|\bcombine_differential_pvalues\b)",
+        lower,
+        flags=re.IGNORECASE,
+    ) or re.search(
+        r"(?:do\s+not|don't|never|without)\s*"
+        r"(?:use|call|run|execute)?\s*"
+        r"(?:\bfisher\b|\bcombine_differential_pvalues\b)",
+        lower,
+        flags=re.IGNORECASE,
+    ))
+    explicit_fisher = ("fisher" in lower or "费舍尔" in lower)
+    explicit_combiner = bool(re.search(r"\bcombine_differential_pvalues\b", lower))
+    raw_pvalue_terms = ("p值", "p 值", "p-value", "p value", "pvalue")
+    pooling_terms = ("合并", "汇总", "combine", "pool")
+    mentions_fisher_combination = bool(
+        not mentions_meta_analysis
+        and not fisher_disabled
+        and (
+            explicit_fisher
+            or explicit_combiner
+            or (
+                any(term in lower for term in raw_pvalue_terms)
+                and any(term in lower for term in pooling_terms)
+            )
+        )
+    )
     return {
         "mentions_pca": "pca" in lower or "principal component" in lower,
         "mentions_differential_expression": any(term in lower for term in ("differential", "log2fc", "deg", "degs", "fold change", "\u5dee\u5f02", "\u8868\u8fbe")),
@@ -1028,6 +1733,8 @@ def _question_terms(text: str) -> Dict[str, bool]:
         "mentions_gene_list": any(term in lower for term in ("gene list", "genes contributing", "candidate genes", "\u57fa\u56e0\u5217\u8868")),
         "mentions_visualization": any(term in lower for term in ("plot", "figure", "visualization", "heatmap", "volcano", "bubble", "\u753b\u56fe", "\u51fa\u56fe", "\u53ef\u89c6\u5316", "\u56fe")),
         "mentions_exact_answer": any(term in lower for term in ("how many", "what proportion", "which", "what percent", "fold change", "\u591a\u5c11", "\u54ea\u4e9b", "\u6bd4\u4f8b", "\u767e\u5206\u6bd4")),
+        "mentions_fisher_combination": mentions_fisher_combination,
+        "mentions_meta_analysis": mentions_meta_analysis,
     }
 
 
@@ -1063,11 +1770,14 @@ def user_request_wants_task_collection_handling(user_request: str = "") -> bool:
     explicit_terms = (
         "bixbench", "benchmark task", "task collection", "task folder", "task folders",
         "child task", "child tasks", "all tasks", "every task", "each task",
+        "all txt", "every txt", "each txt", "all text files", "every text file",
         "question.txt", "question.md", "answer_key", "answer key", "answer-key",
         "solve_task_collection", "inspect_task_collection",
         "\u4efb\u52a1\u96c6\u5408", "\u4efb\u52a1\u96c6", "\u5b50\u4efb\u52a1",
         "\u6bcf\u4e2a\u4efb\u52a1", "\u6240\u6709\u4efb\u52a1", "\u5168\u90e8\u4efb\u52a1",
         "\u6bcf\u4e2a\u5b50\u6587\u4ef6\u5939", "\u6240\u6709\u5b50\u6587\u4ef6\u5939",
+        "\u5168\u90e8txt", "\u6240\u6709txt", "\u6bcf\u4e2atxt", "\u9010\u4e2atxt",
+        "\u8bfb\u53d6\u5168\u90e8", "\u8bfb\u53d6\u6240\u6709",
         "\u6807\u51c6\u7b54\u6848", "\u5b98\u65b9\u7b54\u6848", "\u7b54\u6848\u8868",
     )
     if any(term in lower for term in explicit_terms):
@@ -1075,6 +1785,8 @@ def user_request_wants_task_collection_handling(user_request: str = "") -> bool:
     if "\u95ee\u9898" in lower and "\u6570\u636e\u6e05\u5355" in lower:
         return True
     if "data" in lower and "\u6587\u4ef6\u6e05\u5355" in lower and "\u4efb\u52a1" in lower:
+        return True
+    if re.search(r"\b(?:question|task|prompt|request)[-_ ]?\d+\.(?:txt|md)\b", lower):
         return True
     return False
 
@@ -1347,6 +2059,52 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
     text = "\n".join(part for part in (user_request or "", task_text or "") if part)
     lower = text.lower()
     task_intent = extract_task_intent(task_text, user_request=user_request)
+    source_selection = task_intent.get("source_selection") or {}
+    explicit_source_count = len(source_selection.get("explicit_paths") or [])
+    requests_set_intersection = bool(
+        re.search(r"(?:upset|venn).{0,16}(?:交集|intersection|overlap)", lower)
+        or re.search(r"(?:交集|intersection|overlap).{0,16}(?:upset|venn)", lower)
+    )
+    requests_direction_heatmap = bool(
+        re.search(r"(?:热图|heatmap).{0,20}(?:上下调|方向|up.?down|direction)", lower)
+        or re.search(r"(?:上下调|方向|up.?down|direction).{0,20}(?:热图|heatmap)", lower)
+        or re.search(r"(?:交集|intersection).{0,16}(?:热图|heatmap)", lower)
+    )
+    requests_multi_dataset_intersection = bool(
+        explicit_source_count >= 2
+        and (requests_set_intersection or requests_direction_heatmap)
+    )
+    requests_clustered_bubble_matrix = bool(
+        re.search(
+            r"(?:聚类气泡矩阵|气泡矩阵|气泡热图|clustered\s+bubble\s+matrix|bubble\s+matrix)",
+            lower,
+        )
+    )
+    requests_gene_pathway_bubble_pair = bool(
+        requests_clustered_bubble_matrix
+        and _contains_any(lower, ("基因", "gene"))
+        and _contains_any(lower, ("通路", "pathway", "kegg", "gsea"))
+    )
+    requests_rna_protein_spearman = bool(
+        "spearman" in lower
+        and _contains_any(lower, ("rna", "mrna", "转录", "transcript"))
+        and _contains_any(lower, ("protein", "proteome", "蛋白"))
+        and _contains_any(lower, ("correlation", "scatter", "density", "相关", "散点", "密度"))
+    )
+    requests_fisher_combination = _question_terms(text)["mentions_fisher_combination"]
+    requests_meta_analysis = _question_terms(text)["mentions_meta_analysis"]
+    requests_joint_pca = bool(
+        _contains_any(lower, ("pca", "principal component", "主成分"))
+        and _contains_any(lower, ("joint", "combined", "together", "same plot", "联合", "合并", "一起", "同一张"))
+    )
+    requests_gene_cox = bool(
+        _contains_any(lower, ("cox", "coxph", "proportional hazard", "比例风险"))
+    )
+    requests_pathway_crosstalk = bool(
+        _contains_any(
+            lower, ("crosstalk", "cross-talk", "通路串扰", "通路交互", "通路互作")
+        )
+    )
 
     intents = []
     requested_outputs = []
@@ -1363,6 +2121,80 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         requested_outputs.append("current Reactome query result table")
         recommended_tools.append("query_reactome")
 
+    if requests_rna_protein_spearman:
+        intents.extend(["rna_protein_spearman_correlation", "visualization"])
+        requested_outputs.extend([
+            "sample-wise RNA-protein Spearman correlation density figure",
+            "gene-wise group correlation comparison table",
+            "paired group scatter-grid figure",
+            "one paired scatter figure per selected gene",
+        ])
+        recommended_tools.append("run_rna_protein_spearman")
+
+    if requests_joint_pca:
+        intents.extend(["joint_sample_pca", "visualization"])
+        requested_outputs.extend([
+            "one joint PCA coordinate table across compatible datasets",
+            "Dataset × Group PCA figure",
+            "common-feature and preprocessing audit tables",
+        ])
+        recommended_tools.append("run_joint_pca_analysis")
+
+    if requests_gene_cox:
+        intents.append("gene_cox_survival")
+        requested_outputs.extend([
+            "gene-wise univariable Cox result table",
+            "gene-wise covariate-adjusted Cox result table when covariates are supplied",
+            "HR, 95% confidence interval, p-value, adjusted p-value, and fit audit",
+            "optional independent-cohort log-HR meta-analysis table",
+        ])
+        recommended_tools.append("run_gene_cox_analysis")
+        constraints.append(
+            "Preserve censoring: event must be encoded 0=censored and 1=event; do not replace Cox with survival-time correlation."
+        )
+
+    if requests_pathway_crosstalk:
+        intents.append("pathway_crosstalk")
+        requested_outputs.extend([
+            "cross-dataset gene-pathway evidence table",
+            "retained gene-pathway pair table",
+            "gene-level pathway crosstalk score table",
+            "pathway-level crosstalk summary",
+        ])
+        recommended_tools.append("run_pathway_crosstalk")
+        constraints.append(
+            "Treat crosstalk score as repeated enrichment evidence, not causal or physical interaction evidence."
+        )
+
+    if requests_fisher_combination:
+        intents.append("fisher_pvalue_combination")
+        requested_outputs.extend([
+            "gene-aligned Fisher combined p-value table",
+            "BH/BY-adjusted Fisher result table",
+            "input-column and missingness audit",
+            "direction-consistency audit when log2FC is available",
+        ])
+        recommended_tools.append("combine_differential_pvalues")
+
+    if requests_meta_analysis:
+        intents.append("same_omics_meta_analysis")
+        requested_outputs.extend([
+            "feature-aligned fixed and random-effects meta-analysis table",
+            "Q, I-squared, and tau-squared heterogeneity audit",
+            "BH/BY-adjusted primary meta-analysis result table",
+            "two-study limited/conflicting evidence audit",
+            "strong/moderate/limited/conflicting feature evidence grades",
+            "Fisher and signed Stouffer sensitivity summaries when raw p-values are available",
+        ])
+        recommended_tools.append("meta_analyze_differential_results")
+        constraints.extend([
+            "Run meta-analysis only with at least two independent same-omics differential-result tables.",
+            "Require an explicit or safely inferred omics type before execution.",
+            "Require a common contrast direction and common-scale unshrunk effect plus standard error.",
+            "Do not choose fixed versus random effects from the Q-test result; Q/I-squared are descriptive heterogeneity evidence.",
+            "Two-study results cannot enter the high-confidence concordant output.",
+        ])
+
     if _contains_any(lower, ("batch", "each subfolder", "all subfolders", "all tasks", "\u6279\u91cf", "\u6bcf\u4e2a\u5b50\u6587\u4ef6\u5939", "\u5168\u90e8\u4efb\u52a1", "\u6240\u6709\u4efb\u52a1")):
         intents.append("batch_task_collection")
         requested_outputs.append("per-task inventory and supported workflow plan")
@@ -1370,11 +2202,11 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         intents.append("inspect_input_structure")
         requested_outputs.append("table/profile preview")
         recommended_tools.append("inspect_table_columns")
-    if _contains_any(lower, ("complete", "run", "\u5b8c\u6210", "\u6267\u884c", "\u5904\u7406", "\u5206\u6790", "\u4efb\u52a1", "\u5168\u9762", "\u5b8c\u6574")):
+    if not requests_fisher_combination and not requests_meta_analysis and not requests_gene_cox and not requests_pathway_crosstalk and _contains_any(lower, ("complete", "run", "\u5b8c\u6210", "\u6267\u884c", "\u5904\u7406", "\u5206\u6790", "\u4efb\u52a1", "\u5168\u9762", "\u5b8c\u6574")):
         intents.append("data_analysis")
         requested_outputs.append("supported analysis outputs")
         recommended_tools.append("auto_analyze_dataset")
-    if _contains_any(lower, ("\u5dee\u5f02", "\u8868\u8fbe", "\u8868\u8fbe\u91cf", "p\u503c")):
+    if not requests_fisher_combination and not requests_meta_analysis and not requests_gene_cox and not requests_pathway_crosstalk and _contains_any(lower, ("\u5dee\u5f02", "\u8868\u8fbe", "\u8868\u8fbe\u91cf", "p\u503c")):
         intents.append("differential_expression")
         requested_outputs.extend(["p-value result table", "differential result table"])
         recommended_tools.append("run_pvalue_analysis")
@@ -1382,11 +2214,13 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         intents.append("pathway_enrichment")
         requested_outputs.extend(["pathway enrichment table", "pathway plot-ready table"])
         recommended_tools.append("run_pathway_enrichment")
+        if "msea" in lower:
+            recommended_tools.append("run_metabolite_msea")
     if _contains_any(lower, ("\u57fa\u56e0\u5217\u8868", "\u5355\u57fa\u56e0", "\u75be\u75c5", "\u6ce8\u91ca")):
         intents.append("gene_or_disease_annotation")
         requested_outputs.extend(["gene-disease association table", "pathway mapping table"])
         recommended_tools.append("query_gene_list")
-    if _contains_any(lower, ("\u591a\u7ec4\u5b66", "\u86cb\u767d\u7ec4", "\u4ee3\u8c22\u7ec4", "\u8f6c\u5f55\u7ec4", "\u6574\u5408")):
+    if requests_multi_dataset_intersection or _contains_any(lower, ("\u591a\u7ec4\u5b66", "\u86cb\u767d\u7ec4", "\u4ee3\u8c22\u7ec4", "\u8f6c\u5f55\u7ec4", "\u6574\u5408", "\u4ea4\u96c6\u57fa\u56e0", "\u4ea4\u96c6\u901a\u8def", "\u4ea4\u96c6\u70ed\u56fe", "upset\u56fe\u4ea4\u96c6")):
         intents.append("multiomics_integration")
         requested_outputs.extend(["multi-omics candidate table", "multi-omics plot-ready files"])
         recommended_tools.append("integrate_multiomics_results")
@@ -1399,11 +2233,11 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         intents.append("inspect_input_structure")
         requested_outputs.append("table/profile preview")
         recommended_tools.append("inspect_table_columns")
-    if _contains_any(lower, ("analyze", "analysis", "process", "处理", "分析", "完整", "全面")):
+    if not requests_fisher_combination and not requests_meta_analysis and not requests_gene_cox and not requests_pathway_crosstalk and _contains_any(lower, ("analyze", "analysis", "process", "处理", "分析", "完整", "全面")):
         intents.append("data_analysis")
         requested_outputs.append("supported analysis outputs")
         recommended_tools.append("auto_analyze_dataset")
-    if _contains_any(lower, ("differential", "log2fc", "fold change", "p-value", "p value", "pvalue", "差异", "p值", "表达")):
+    if not requests_fisher_combination and not requests_meta_analysis and not requests_gene_cox and not requests_pathway_crosstalk and _contains_any(lower, ("differential", "log2fc", "fold change", "p-value", "p value", "pvalue", "差异", "p值", "表达")):
         intents.append("differential_expression")
         requested_outputs.extend(["p-value result table", "differential result table"])
         recommended_tools.append("run_pvalue_analysis")
@@ -1415,14 +2249,37 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         intents.append("pathway_enrichment")
         requested_outputs.extend(["pathway enrichment table", "pathway plot-ready table"])
         recommended_tools.append("run_pathway_enrichment")
+        if "msea" in lower:
+            recommended_tools.append("run_metabolite_msea")
     if _contains_any(lower, ("gene list", "single gene", "disease", "annotation", "基因列表", "单基因", "疾病", "注释")):
         intents.append("gene_or_disease_annotation")
         requested_outputs.extend(["gene-disease association table", "pathway mapping table"])
         recommended_tools.append("query_gene_list")
-    if _contains_any(lower, ("multi-omics", "multiomics", "proteome", "metabolome", "transcriptome", "多组学", "蛋白组", "代谢组", "转录组", "整合")):
+    if requests_multi_dataset_intersection or requests_gene_pathway_bubble_pair or _contains_any(lower, ("multi-omics", "multiomics", "proteome", "metabolome", "transcriptome", "shared gene", "shared pathway", "intersection heatmap", "multi-set intersection", "多组学", "蛋白组", "代谢组", "转录组", "整合", "交集基因", "交集通路", "交集热图", "upset图交集", "upset 图交集")):
         intents.append("multiomics_integration")
-        requested_outputs.extend(["multi-omics candidate table", "multi-omics plot-ready files"])
+        requested_outputs.extend([
+            "multi-omics candidate table",
+            "multi-omics plot-ready files",
+            "UpSet intersection plot" if requests_set_intersection else "",
+            "intersection gene direction heatmap" if requests_direction_heatmap else "",
+            "feature intersection audit tables" if requests_multi_dataset_intersection else "",
+        ])
         recommended_tools.append("integrate_multiomics_results")
+    if requests_clustered_bubble_matrix:
+        intents.extend(["clustered_bubble_matrix", "visualization"])
+        requested_outputs.append("clustered bubble matrix with signed effect color and significance bubble size")
+        recommended_tools.append("generate_visualization_plot")
+    if requests_gene_pathway_bubble_pair:
+        requested_outputs.extend([
+            "gene clustered bubble matrix",
+            "pathway clustered bubble matrix",
+            "clustered bubble display and row-order audit tables",
+        ])
+        recommended_tools.extend([
+            "integrate_multiomics_results",
+            "run_pathway_enrichment",
+            "generate_visualization_plot",
+        ])
     if _contains_any(lower, ("plot", "figure", "visual", "heatmap", "volcano", "pca", "venn", "upset", "network", "出图", "画图", "可视化", "热图", "火山图", "网络")):
         intents.append("visualization")
         requested_outputs.append("built-in Scientific Visualization figure")
@@ -1439,6 +2296,81 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
     if not intents:
         intents.append("general_question_or_unclear_request")
         missing_info.append("clarify whether the user wants inspection, analysis, visualization, annotation, or a report")
+
+    if requests_multi_dataset_intersection or requests_gene_pathway_bubble_pair:
+        intents = ["multiomics_integration", "visualization"] + intents
+        recommended_tools = [
+            "integrate_multiomics_results", "generate_visualization_plot"
+        ] + recommended_tools
+        missing_info = [
+            item for item in missing_info
+            if item not in (
+                "sample grouping/contrast may be needed before differential analysis",
+                "expression scale may be needed before p-value analysis",
+            )
+        ]
+
+    if requests_fisher_combination:
+        intents = ["fisher_pvalue_combination"] + intents
+        recommended_tools = ["combine_differential_pvalues"] + [
+            tool for tool in recommended_tools
+            if tool not in {"run_pvalue_analysis", "auto_analyze_dataset"}
+        ]
+        missing_info = [
+            item for item in missing_info
+            if item not in {
+                "sample grouping/contrast may be needed before differential analysis",
+                "expression scale may be needed before p-value analysis",
+            }
+        ]
+
+    if requests_meta_analysis:
+        intents = ["same_omics_meta_analysis"] + intents
+        recommended_tools = ["meta_analyze_differential_results"] + [
+            tool for tool in recommended_tools
+            if tool not in {
+                "run_pvalue_analysis", "auto_analyze_dataset",
+                "combine_differential_pvalues", "integrate_multiomics_results",
+            }
+        ]
+        missing_info = [
+            item for item in missing_info
+            if item not in {
+                "sample grouping/contrast may be needed before differential analysis",
+                "expression scale may be needed before p-value analysis",
+            }
+        ]
+
+    if requests_rna_protein_spearman:
+        intents = ["rna_protein_spearman_correlation", "visualization"] + intents
+        recommended_tools = ["run_rna_protein_spearman"] + [
+            tool for tool in recommended_tools
+            if tool not in {
+                "run_pvalue_analysis", "auto_analyze_dataset",
+                "integrate_multiomics_results", "generate_visualization_plot",
+            }
+        ]
+        missing_info = [
+            item for item in missing_info
+            if item not in {
+                "sample grouping/contrast may be needed before differential analysis",
+                "expression scale may be needed before p-value analysis",
+            }
+        ]
+
+    if requests_gene_cox:
+        intents = ["gene_cox_survival"] + intents
+        recommended_tools = ["run_gene_cox_analysis"] + [
+            tool for tool in recommended_tools
+            if tool not in {"run_pvalue_analysis", "auto_analyze_dataset"}
+        ]
+
+    if requests_pathway_crosstalk:
+        intents = ["pathway_crosstalk"] + intents
+        recommended_tools = ["run_pathway_crosstalk"] + [
+            tool for tool in recommended_tools
+            if tool not in {"run_pathway_enrichment", "auto_analyze_dataset"}
+        ]
 
     return {
         "raw_request": user_request or "",
@@ -1483,6 +2415,7 @@ def _collect_input_context(
                 try:
                     collection = inspect_task_collection(
                         path,
+                        max_files_per_task=2000,
                         include_text_preview=True,
                         include_table_profiles=include_content_profiles,
                         max_profile_files_per_task=max_profile_files,
@@ -1497,6 +2430,7 @@ def _collect_input_context(
                     else:
                         bundle = inspect_task_bundle(
                             path,
+                            max_files=2000,
                             include_text_preview=True,
                             include_table_profiles=include_content_profiles,
                             max_profile_files=max_profile_files,
@@ -1572,7 +2506,20 @@ def understand_user_request(
 ) -> Dict[str, Any]:
     """Understand user intent and tool boundaries before any data processing."""
 
-    wants_task_context = user_request_wants_task_collection_handling(user_request) or bool(task_dir)
+    preliminary_requirement = parse_requirement_spec(user_request, model_spec=requirement_spec)
+    preliminary_selection = preliminary_requirement.source_selection or {}
+    selects_instruction_text = any(
+        str(pattern).casefold().endswith((".txt", ".md"))
+        for pattern in preliminary_selection.get("include_patterns") or []
+    ) or any(
+        str(path).casefold().endswith((".txt", ".md"))
+        for path in preliminary_selection.get("explicit_paths") or []
+    )
+    wants_task_context = (
+        user_request_wants_task_collection_handling(user_request)
+        or bool(task_dir)
+        or bool(selects_instruction_text)
+    )
     input_context = _collect_input_context(
         input_files=input_files,
         task_dir=task_dir,
@@ -1626,13 +2573,18 @@ def understand_user_request(
     request["structured_task_intent"] = structured_task_intent
     request["requirement_spec"] = normalized_requirement.to_dict()
 
+    resolution_request = strip_optional_companion_references(user_request)
     source_resolution = resolve_input_sources(
         input_files=input_files,
         task_dir=task_dir,
-        task_text=task_text,
+        task_text="\n".join(
+            part for part in (resolution_request, task_text) if str(part or "").strip()
+        ),
         authorized_roots=authorized_roots,
         inspect_references=bool(resolve_source_references),
         max_candidates=max_source_candidates,
+        source_selection=normalized_requirement.source_selection,
+        source_bindings=normalized_requirement.source_bindings,
     )
     input_context["source_resolution_summary"] = source_resolution.get("summary") or {}
     table_files = input_context.get("table_files") or []
@@ -1656,6 +2608,12 @@ def understand_user_request(
     if any((collection.get("answer_key_task_count") or 0) for collection in task_collections):
         limitations.append("Answer-key/solution files were detected inside task folders and intentionally not read.")
     limitations.extend(source_resolution.get("limitations") or [])
+    selection_manifest = source_resolution.get("selection_manifest") or {}
+    if selection_manifest.get("enforce_coverage") and not selection_manifest.get("selection_complete"):
+        limitations.append("The explicit input-source selection is incomplete and must not be reported as fully processed.")
+    binding_manifest = source_resolution.get("binding_manifest") or {}
+    if binding_manifest.get("binding_count") and not binding_manifest.get("binding_complete"):
+        limitations.append("One or more user-declared file roles could not be resolved uniquely and remain unfinished.")
     if not table_files and any(
         intent in request["intents"]
         for intent in ("data_analysis", "differential_expression", "pathway_enrichment", "visualization", "multiomics_integration")
@@ -1668,7 +2626,7 @@ def understand_user_request(
 
     recommended_sequence = ["understand_user_request"]
     if wants_task_context and any((collection.get("task_count") or 0) > 1 for collection in task_collections):
-        recommended_sequence.extend(["inspect_task_collection"])
+        recommended_sequence.extend(["inspect_task_collection", "read_text_files"])
     elif wants_task_context and input_context.get("task_bundles"):
         recommended_sequence.extend(["inspect_task_bundle", "read_text_file", "assess_task_feasibility"])
     elif wants_task_context and input_context.get("task_text_files"):
@@ -1698,6 +2656,8 @@ def understand_user_request(
         if int((item.get("content_profile") or {}).get("table_count") or 0) > 1
     ]
     requirement_data_alignment = {
+        "source_selection": source_resolution.get("selection_manifest") or {},
+        "source_bindings": source_resolution.get("binding_manifest") or {},
         "directly_matching_tables": directly_matching_tables,
         "recommended_tables": content_understanding.get("recommended_tables") or [],
         "multi_table_files": multi_table_files,
@@ -1807,10 +2767,21 @@ def assess_task_feasibility(
     if table_files:
         recommended_tools.append("inspect_table_columns")
 
-    if terms["mentions_differential_expression"] and table_files:
+    if terms["mentions_meta_analysis"] and len(table_files) >= 2:
+        recommended_tools.append("meta_analyze_differential_results")
+    elif terms["mentions_fisher_combination"] and len(table_files) >= 2:
+        recommended_tools.append("combine_differential_pvalues")
+    if (
+        terms["mentions_differential_expression"]
+        and table_files
+        and not terms["mentions_fisher_combination"]
+        and not terms["mentions_meta_analysis"]
+    ):
         recommended_tools.append("auto_analyze_dataset")
     if terms["mentions_pathway_enrichment"] and table_files:
         recommended_tools.append("run_pathway_enrichment")
+        if "msea" in question_text.casefold():
+            recommended_tools.append("run_metabolite_msea")
     reactome_query = _mentions_reactome_query(question_text)
     if reactome_query:
         recommended_tools.append("query_reactome")
@@ -1823,6 +2794,14 @@ def assess_task_feasibility(
         limitations.append(
             f"{len(unsupported_files)} file(s) have unsupported formats for current table/visualization tools."
         )
+    if terms["mentions_fisher_combination"] and len(table_files) < 2:
+        limitations.append(
+            "Fisher combination needs at least two supported differential-result tables containing a gene identifier and raw/nominal p-value column."
+        )
+    if terms["mentions_meta_analysis"] and len(table_files) < 2:
+        limitations.append(
+            "Same-omics meta-analysis needs at least two supported differential-result tables containing aligned feature, effect, and standard-error columns."
+        )
     if not question_text:
         limitations.append("No task instruction text was available; provide or read a text instruction file such as question, prompt, task, README, description, or request text.")
     if not table_files and not reactome_query:
@@ -1834,7 +2813,11 @@ def assess_task_feasibility(
             deduped_tools.append(tool)
 
     can_run_any = bool(question_text and (table_files or reactome_query))
-    can_complete_all = bool(can_run_any and not unsupported_files)
+    fisher_inputs_ready = not terms["mentions_fisher_combination"] or len(table_files) >= 2
+    meta_inputs_ready = not terms["mentions_meta_analysis"] or len(table_files) >= 2
+    can_complete_all = bool(
+        can_run_any and not unsupported_files and fisher_inputs_ready and meta_inputs_ready
+    )
     if can_run_any and unsupported_files:
         status = "partial"
     elif can_complete_all:

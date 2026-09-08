@@ -16,13 +16,28 @@ _OMICS_LAYER_ORDER = (
     ('mrna', 0),
     ('rna', 0),
     ('gene_expression', 0),
-    ('phosphoproteom', 2),
-    ('phospho', 2),
     ('proteom', 1),
     ('protein', 1),
-    ('metabol', 3),
-    ('compound', 3),
-    ('lipid', 4),
+    ('acetyl', 2),
+    ('phosphoproteom', 3),
+    ('phospho', 3),
+    ('ubiquitin', 4),
+    ('ubiq', 4),
+    ('atac', 5),
+    ('chromatin', 5),
+    ('methyl', 6),
+    ('metabol', 7),
+    ('compound', 7),
+    ('lipid', 8),
+)
+
+GENE_LEVEL_OMICS = frozenset({
+    'transcriptome', 'proteome', 'acetylome', 'phosphoproteome',
+    'ubiquitinome', 'atac', 'methylation',
+})
+SUPPORTED_OMICS = (
+    'transcriptome', 'proteome', 'acetylome', 'phosphoproteome',
+    'ubiquitinome', 'atac', 'methylation', 'metabolome',
 )
 
 
@@ -132,7 +147,7 @@ def _select_feature_columns(df, omics_type):
     elif omics_type == 'metabolome':
         feature_col = _find_column(df, METABOLITE_ID_ALIASES)
         name_col = _find_column(df, METABOLITE_NAME_ALIASES)
-    elif omics_type == 'transcriptome':
+    elif omics_type in GENE_LEVEL_OMICS:
         feature_col = _find_column(df, GENE_ALIASES)
         name_col = _find_column(df, ('gene_symbol', 'gene_name', 'gene', 'symbol', 'feature_name'))
     else:
@@ -193,19 +208,23 @@ def load_multiomics_mapping(mapping_file):
         raise ValueError('Mapping table requires a source ID column and a mapped/canonical target column.')
     mapping = {}
     for _, row in df.iterrows():
-        source = _first_text(row.get(source_col))
-        target = _first_text(row.get(target_col))
+        source = _first_text(row.get(source_col), split_multi=False)
+        target = _first_text(row.get(target_col), split_multi=False)
         if not source or not target:
             continue
-        display = _first_text(row.get(display_col)) if display_col else target
-        relation = _first_text(row.get(type_col)) if type_col else ''
+        display = _first_text(row.get(display_col), split_multi=False) if display_col else target
+        relation = _first_text(row.get(type_col), split_multi=False) if type_col else ''
         record = {
             'mapped_feature_key': normalize_feature_key(target),
             'mapped_feature_name': display or target,
             'mapping_relation': relation,
             'mapping_source_file': str(mapping_file),
         }
-        for key in {normalize_feature_key(source), normalize_feature_key(_first_text(source))}:
+        for key in {
+            normalize_feature_key(source),
+            normalize_feature_key(source, 'metabolome'),
+            normalize_feature_key(_first_text(source)),
+        }:
             if key:
                 mapping[key] = record
     return mapping
@@ -217,6 +236,9 @@ def apply_multiomics_mapping(standardized_df, mapping_file=None):
     result = standardized_df.copy()
     result['original_feature_key'] = result.get('feature_key', '')
     result['original_feature_name'] = result.get('feature_name', '')
+    result['mapped_feature_key'] = ''
+    result['mapped_feature_name'] = ''
+    result['mapping_scope'] = ''
     result['mapping_status'] = 'not_mapped'
     result['mapping_relation'] = ''
     result['mapping_source_file'] = ''
@@ -226,10 +248,11 @@ def apply_multiomics_mapping(standardized_df, mapping_file=None):
     if not mapping:
         return result
     for idx, row in result.iterrows():
+        row_omics = str(row.get('omics_type') or '').strip().lower()
         candidate_keys = [
-            normalize_feature_key(row.get('feature_key')),
-            normalize_feature_key(row.get('feature_id')),
-            normalize_feature_key(row.get('feature_name')),
+            normalize_feature_key(row.get('feature_key'), row_omics),
+            normalize_feature_key(row.get('feature_id'), row_omics),
+            normalize_feature_key(row.get('feature_name'), row_omics),
         ]
         match = None
         for key in candidate_keys:
@@ -238,8 +261,22 @@ def apply_multiomics_mapping(standardized_df, mapping_file=None):
                 break
         if not match:
             continue
-        result.at[idx, 'feature_key'] = match.get('mapped_feature_key') or row.get('feature_key')
-        result.at[idx, 'feature_name'] = match.get('mapped_feature_name') or row.get('feature_name')
+        mapped_key = match.get('mapped_feature_key') or ''
+        mapped_name = match.get('mapped_feature_name') or ''
+        result.at[idx, 'mapped_feature_key'] = mapped_key
+        result.at[idx, 'mapped_feature_name'] = mapped_name
+
+        # A metabolite-to-HMDB/KEGG/pathway mapping is an annotation relation,
+        # not proof that multiple measured lipid/metabolite features are the
+        # same molecule. Preserve the original feature identity for integration
+        # and use the mapped identifier only for pathway lookup. Gene/protein
+        # mappings may still define a shared gene-level integration identity.
+        if row_omics == 'metabolome':
+            result.at[idx, 'mapping_scope'] = 'annotation_only'
+        else:
+            result.at[idx, 'feature_key'] = mapped_key or row.get('feature_key')
+            result.at[idx, 'feature_name'] = mapped_name or row.get('feature_name')
+            result.at[idx, 'mapping_scope'] = 'integration_identity'
         result.at[idx, 'mapping_status'] = 'mapped'
         result.at[idx, 'mapping_relation'] = match.get('mapping_relation', '')
         result.at[idx, 'mapping_source_file'] = match.get('mapping_source_file', '')
@@ -248,11 +285,36 @@ def apply_multiomics_mapping(standardized_df, mapping_file=None):
 
 def canonical_omics_type(value='', file_path='', columns=None):
     columns = [] if columns is None else list(columns)
+    explicit = re.sub(r'[^a-z0-9]+', '', str(value or '').strip().lower())
+    explicit_aliases = (
+        ('phosphoproteome', ('phosphoproteome', 'phosphoproteomics', 'phospho')),
+        ('acetylome', ('acetylome', 'acetylomics', 'acetyl')),
+        ('ubiquitinome', ('ubiquitinome', 'ubiquitylome', 'ubiquitome', 'ubiquitin', 'ubiq')),
+        ('methylation', ('methylation', 'methylome', 'methyl')),
+        ('atac', ('atacseq', 'atac', 'chromatinaccessibility')),
+        ('metabolome', ('metabolome', 'metabolomics', 'metabolite', 'compound', 'lipidome', 'lipidomics')),
+        ('proteome', ('proteome', 'proteomics', 'protein')),
+        ('transcriptome', ('transcriptome', 'transcriptomics', 'rnaseq', 'rna', 'geneexpression')),
+    )
+    if explicit:
+        for canonical, aliases in explicit_aliases:
+            if any(alias in explicit for alias in aliases):
+                return canonical
     raw = ' '.join([
         str(value or ''),
-        os.path.basename(str(file_path or '')),
+        str(file_path or ''),
         ' '.join(str(col) for col in columns),
     ]).lower()
+    if any(token in raw for token in ('phosphoproteom', 'phospho_')):
+        return 'phosphoproteome'
+    if any(token in raw for token in ('acetylome', 'acetyl_')):
+        return 'acetylome'
+    if any(token in raw for token in ('ubiquitinome', 'ubiquitylome', 'ubiq_')):
+        return 'ubiquitinome'
+    if any(token in raw for token in ('methylation', 'methylome', 'methyl_')):
+        return 'methylation'
+    if any(token in raw for token in ('atac-seq', 'atacseq', 'atac_')):
+        return 'atac'
     if any(token in raw for token in ('metabol', 'compound', 'hmdb', 'kegg_compound', 'lipid')):
         return 'metabolome'
     if any(token in raw for token in ('protein', 'proteom', 'uniprot', 'maxquant', 'peptide')):
@@ -268,21 +330,51 @@ def canonical_omics_type(value='', file_path='', columns=None):
     return 'unknown_omics'
 
 
-def read_omics_table(file_path):
+def read_omics_table(file_path, usecols=None, nrows=None):
     ext = os.path.splitext(str(file_path))[1].lower()
     if ext in ('.xlsx', '.xls'):
-        df = pd.read_excel(file_path)
+        df = pd.read_excel(file_path, usecols=usecols, nrows=nrows)
     elif ext == '.tsv':
-        df = pd.read_csv(file_path, sep='\t')
+        df = pd.read_csv(file_path, sep='\t', usecols=usecols, nrows=nrows)
     elif ext == '.txt':
         try:
-            df = pd.read_csv(file_path, sep=None, engine='python')
+            df = pd.read_csv(file_path, sep=None, engine='python', usecols=usecols, nrows=nrows)
         except Exception:
-            df = pd.read_csv(file_path, sep='\t')
+            df = pd.read_csv(file_path, sep='\t', usecols=usecols, nrows=nrows)
     else:
-        df = pd.read_csv(file_path)
+        df = pd.read_csv(file_path, usecols=usecols, nrows=nrows)
     df.columns = [str(col) for col in df.columns]
     return df
+
+
+def read_omics_result_table(file_path):
+    """Load only differential-result columns when a table is very wide.
+
+    Upstream result files can retain hundreds of sample columns next to the
+    differential statistics. Multi-dataset integration needs identifiers and
+    statistics, not those sample values. If the header cannot be classified
+    confidently, retain the historical full-table fallback.
+    """
+    header = read_omics_table(file_path, nrows=0)
+    result_aliases = (
+        FEATURE_ALIASES + GENE_ALIASES + PROTEIN_ALIASES + METABOLITE_ALIASES +
+        LOG2FC_ALIASES + PVALUE_ALIASES + PADJ_ALIASES + STAT_ALIASES +
+        RANK_ALIASES + STATUS_ALIASES + OMICS_ALIASES + COMPARISON_ALIASES +
+        VIP_ALIASES + PATHWAY_ALIASES
+    )
+    wanted = {_norm_col_name(alias) for alias in result_aliases}
+    selected = [col for col in header.columns if _norm_col_name(col) in wanted]
+    selected_frame = header.loc[:, selected]
+    feature_col = _find_column(selected_frame, FEATURE_ALIASES) if selected else None
+    evidence_col = (
+        _find_column(selected_frame, LOG2FC_ALIASES) or
+        _find_column(selected_frame, PVALUE_ALIASES) or
+        _find_column(selected_frame, PADJ_ALIASES) or
+        _find_column(selected_frame, STATUS_ALIASES)
+    )
+    if feature_col and evidence_col:
+        return read_omics_table(file_path, usecols=selected)
+    return read_omics_table(file_path)
 
 
 def _numeric_series(df, col):
@@ -314,10 +406,11 @@ def _collect_row_text_values(row, columns, sep=';'):
 
 def _candidate_rule_text(is_significant, passes_fc, status_candidate, vip_value=np.nan,
                          vip_candidate=False, omics_type='', pvalue_threshold=0.05,
-                         log2fc_threshold=1.0):
+                         log2fc_threshold=1.0, significance_label='p_or_fdr',
+                         significance_operator='<='):
     rules = []
     if is_significant:
-        rules.append(f'p_or_fdr<={pvalue_threshold:g}')
+        rules.append(f'{significance_label}{significance_operator}{pvalue_threshold:g}')
     if passes_fc:
         rules.append(f'abs_log2fc>={log2fc_threshold:g}')
     if str(omics_type or '').lower() == 'metabolome' and not pd.isna(vip_value):
@@ -364,10 +457,34 @@ def _safe_neg_log10(value):
     return float(min(50.0, -math.log10(max(value, 1e-300))))
 
 
+def _normalize_significance_col(value):
+    token = str(value or 'auto').strip().casefold().replace('-', '_').replace(' ', '_')
+    if token in ('', 'auto', 'best', 'adjusted_preferred', 'padj_preferred'):
+        return 'auto'
+    if token in ('p', 'pvalue', 'p_value', 'raw_p', 'raw_pvalue'):
+        return 'pvalue'
+    if token in ('padj', 'adj_p', 'adjusted_p', 'adjusted_pvalue', 'fdr', 'qvalue'):
+        return 'padj'
+    raise ValueError("significance_col must be 'auto', 'pvalue', or 'padj'.")
+
+
+def _normalize_significance_operator(value):
+    token = str(value or '<=').strip().casefold()
+    aliases = {
+        '<': '<', 'lt': '<', 'less_than': '<', '小于': '<', '低于': '<',
+        '<=': '<=', '≤': '<=', 'le': '<=', 'less_than_or_equal': '<=',
+        '不超过': '<=',
+    }
+    if token in aliases:
+        return aliases[token]
+    raise ValueError("significance_operator must be '<' or '<='.")
+
+
 def standardize_omics_result_table(file_path, df=None, omics_type=None,
-                                   pvalue_threshold=0.05, log2fc_threshold=1.0):
+                                   pvalue_threshold=0.05, log2fc_threshold=1.0,
+                                   significance_col='auto', significance_operator='<='):
     if df is None:
-        df = read_omics_table(file_path)
+        df = read_omics_result_table(file_path)
     source_name = os.path.splitext(os.path.basename(str(file_path)))[0]
     omics_col = _find_column(df, OMICS_ALIASES)
     detected_omics = omics_type
@@ -381,6 +498,21 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
     log2fc_col = _find_column(df, LOG2FC_ALIASES)
     pvalue_col = _find_column(df, PVALUE_ALIASES)
     padj_col = _find_column(df, PADJ_ALIASES)
+    significance_mode = _normalize_significance_col(significance_col)
+    significance_operator = _normalize_significance_operator(significance_operator)
+    if significance_mode == 'pvalue' and not pvalue_col:
+        raise ValueError(
+            f'Explicit pvalue significance was requested but no raw p-value column was found in {file_path}.'
+        )
+    if significance_mode == 'padj' and not padj_col:
+        raise ValueError(
+            f'Explicit padj/FDR significance was requested but no adjusted p-value column was found in {file_path}.'
+        )
+    selected_significance_col = (
+        pvalue_col if significance_mode == 'pvalue'
+        else padj_col if significance_mode == 'padj'
+        else (padj_col or pvalue_col or '')
+    )
     stat_col = _find_column(df, STAT_ALIASES)
     rank_col = _find_column(df, RANK_ALIASES)
     status_col = _find_column(df, STATUS_ALIASES)
@@ -420,10 +552,21 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
         stat_value = stat.loc[idx]
         rank_value = rank_score.loc[idx]
         status_value = status.loc[idx]
-        best_p = adj if not pd.isna(adj) else pv
+        if significance_mode == 'pvalue':
+            best_p = pv
+        elif significance_mode == 'padj':
+            best_p = adj
+        else:
+            best_p = adj if not pd.isna(adj) else pv
         has_p = not pd.isna(best_p)
         has_fc = not pd.isna(fc)
-        is_significant = bool(has_p and float(best_p) <= float(pvalue_threshold))
+        is_significant = bool(
+            has_p and (
+                float(best_p) < float(pvalue_threshold)
+                if significance_operator == '<'
+                else float(best_p) <= float(pvalue_threshold)
+            )
+        )
         passes_fc = bool((not has_fc) or abs(float(fc)) >= float(log2fc_threshold))
         vip_value = vip.loc[idx]
         has_vip = not pd.isna(vip_value)
@@ -444,6 +587,8 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
             omics_type=detected_omics,
             pvalue_threshold=pvalue_threshold,
             log2fc_threshold=log2fc_threshold,
+            significance_label=(selected_significance_col or significance_mode),
+            significance_operator=significance_operator,
         )
         evidence_score = (
             (25.0 if is_candidate else 0.0) +
@@ -464,6 +609,9 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
             'log2fc': fc,
             'pvalue': pv,
             'padj': adj,
+            'significance_col': selected_significance_col,
+            'significance_operator': significance_operator,
+            'significance_value': best_p,
             'stat': stat_value,
             'rank_score': rank_value,
             'vip': vip_value,
@@ -504,6 +652,475 @@ def _direction_consistency(directions):
     if values == {'up', 'down'}:
         return 'mixed_direction'
     return 'not_directional'
+
+
+_INTERSECTION_MODE_ALIASES = {
+    'strict': 'all',
+    'strict_all': 'all',
+    'all_groups': 'all',
+    'all_datasets': 'all',
+    'at_least': 'at_least_k',
+    'atleast': 'at_least_k',
+    'atleastk': 'at_least_k',
+    'any': 'union',
+}
+_INTERSECTION_MODES = frozenset({'ranked', 'all', 'at_least_k', 'union'})
+_INTERSECTION_BASES = frozenset({'candidate', 'significant', 'observed'})
+
+
+def _normalize_intersection_mode(value):
+    mode = str(value or 'ranked').strip().lower().replace('-', '_').replace(' ', '_')
+    mode = _INTERSECTION_MODE_ALIASES.get(mode, mode)
+    if mode not in _INTERSECTION_MODES:
+        raise ValueError(
+            'intersection_mode must be ranked, all, at_least_k, or union.'
+        )
+    return mode
+
+
+def _normalize_intersection_basis(value):
+    basis = str(value or 'candidate').strip().lower().replace('-', '_').replace(' ', '_')
+    aliases = {
+        'candidates': 'candidate',
+        'significance': 'significant',
+        'significant_only': 'significant',
+        'tested': 'observed',
+        'present': 'observed',
+    }
+    basis = aliases.get(basis, basis)
+    if basis not in _INTERSECTION_BASES:
+        raise ValueError(
+            'intersection_basis must be candidate, significant, or observed.'
+        )
+    return basis
+
+
+def _mapping_value_for_file(mapping, file_path):
+    mapping = mapping or {}
+    path_text = str(file_path or '')
+    return (
+        mapping.get(path_text)
+        or mapping.get(os.path.basename(path_text))
+        or ''
+    )
+
+
+def assign_multiomics_dataset_axes(standardized_df, dataset_label_by_file=None):
+    """Add stable dataset IDs/labels without collapsing same-omics result files."""
+    if standardized_df is None or standardized_df.empty:
+        result = pd.DataFrame() if standardized_df is None else standardized_df.copy()
+        if 'dataset_id' not in result:
+            result['dataset_id'] = pd.Series(dtype='object')
+        if 'dataset_label' not in result:
+            result['dataset_label'] = pd.Series(dtype='object')
+        return result
+
+    result = standardized_df.copy()
+    dataset_label_by_file = dataset_label_by_file or {}
+    raw_axes = []
+    for idx, row in result.iterrows():
+        source_file = str(row.get('source_file') or '')
+        comparison = str(row.get('comparison') or '').strip()
+        if comparison.lower() in ('nan', 'none', 'null'):
+            comparison = ''
+        base_label = str(
+            _mapping_value_for_file(dataset_label_by_file, source_file)
+            or row.get('dataset_label')
+            or os.path.splitext(os.path.basename(source_file))[0]
+            or row.get('source_table')
+            or 'dataset'
+        ).strip()
+        display_label = base_label
+        if comparison and comparison.casefold() not in base_label.casefold():
+            display_label = f'{base_label} | {comparison}'
+        dataset_id = f'{source_file}::{comparison}'
+        raw_axes.append((idx, dataset_id, display_label))
+
+    label_by_id = {}
+    used_labels = set()
+    for _, dataset_id, proposed in raw_axes:
+        if dataset_id in label_by_id:
+            continue
+        label = proposed or 'dataset'
+        candidate = label
+        suffix = 2
+        while candidate.casefold() in used_labels:
+            candidate = f'{label} ({suffix})'
+            suffix += 1
+        label_by_id[dataset_id] = candidate
+        used_labels.add(candidate.casefold())
+
+    result['dataset_id'] = [dataset_id for _, dataset_id, _ in raw_axes]
+    result['dataset_label'] = [label_by_id[dataset_id] for _, dataset_id, _ in raw_axes]
+    return result
+
+
+def _as_bool_series(values, index):
+    if values is None:
+        return pd.Series(False, index=index, dtype=bool)
+    series = pd.Series(values, index=index) if not isinstance(values, pd.Series) else values.reindex(index)
+    if pd.api.types.is_bool_dtype(series):
+        return series.fillna(False).astype(bool)
+    return series.fillna('').map(
+        lambda value: str(value).strip().lower() in (
+            '1', 'true', 'yes', 'y', 'candidate', 'significant', 'up', 'down'
+        )
+    ).astype(bool)
+
+
+def _resolve_intersection_dataset_labels(records, required_datasets=None):
+    available = records['dataset_label'].dropna().astype(str).drop_duplicates().tolist()
+    if not required_datasets:
+        return available
+    if isinstance(required_datasets, str):
+        required_datasets = [
+            item.strip() for item in re.split(r'[;,|]', required_datasets) if item.strip()
+        ]
+    resolved = []
+    unresolved = []
+    for requested in required_datasets:
+        token = str(requested).strip()
+        token_key = token.casefold()
+        matches = []
+        for _, row in records[['dataset_label', 'dataset_id', 'source_file']].drop_duplicates().iterrows():
+            source_file = str(row.get('source_file') or '')
+            aliases = {
+                str(row.get('dataset_label') or '').casefold(),
+                str(row.get('dataset_id') or '').casefold(),
+                source_file.casefold(),
+                os.path.basename(source_file).casefold(),
+                os.path.splitext(os.path.basename(source_file))[0].casefold(),
+            }
+            if token_key in aliases:
+                matches.append(str(row.get('dataset_label') or ''))
+        matches = list(dict.fromkeys(value for value in matches if value))
+        if not matches:
+            unresolved.append(token)
+        else:
+            resolved.extend(matches)
+    if unresolved:
+        raise ValueError(
+            'intersection_required_datasets did not match: '
+            + ', '.join(unresolved)
+            + '. Available datasets: '
+            + ', '.join(available)
+        )
+    return list(dict.fromkeys(resolved))
+
+
+def _intersection_membership_mask(records, basis):
+    basis = _normalize_intersection_basis(basis)
+    if basis == 'candidate':
+        return _as_bool_series(records.get('is_candidate'), records.index)
+    if basis == 'significant':
+        return _as_bool_series(records.get('is_significant'), records.index)
+    return pd.Series(True, index=records.index, dtype=bool)
+
+
+def _build_dataset_intersection_tables(records, *, entity_key_col, entity_label_col,
+                                       effect_col, value_suffix,
+                                       intersection_mode='all',
+                                       intersection_basis='candidate',
+                                       min_support_count=None,
+                                       required_datasets=None,
+                                       dataset_universe=None,
+                                       entity_kind='feature',
+                                       direction_source='log2fc'):
+    """Build an exact dataset-intersection matrix plus selection/member audits."""
+    mode = _normalize_intersection_mode(intersection_mode)
+    basis = _normalize_intersection_basis(intersection_basis)
+    metadata_names = (
+        ['feature_key', 'representative_feature']
+        if entity_kind == 'feature'
+        else ['mechanism_id', 'mechanism_name']
+    )
+    empty_selection_columns = [
+        *metadata_names, 'dataset_support_count', 'required_dataset_count',
+        'intersection_threshold', 'dataset_support', 'membership_signature',
+        'intersection_mode', 'intersection_basis', 'direction_consistency',
+        'max_abs_effect', 'mean_abs_effect', 'selected', 'direction_source',
+    ]
+    if records is None or records.empty:
+        return (
+            pd.DataFrame(columns=empty_selection_columns[:-3]),
+            pd.DataFrame(columns=empty_selection_columns),
+            pd.DataFrame(columns=[*metadata_names, 'dataset_label', 'is_member']),
+        )
+
+    working = records.copy()
+    required = {
+        entity_key_col, entity_label_col, 'dataset_id', 'dataset_label', effect_col,
+    }
+    missing = sorted(required.difference(working.columns))
+    if missing:
+        raise ValueError(
+            'Intersection direction matrix is missing required column(s): '
+            + ', '.join(missing)
+        )
+    working[entity_key_col] = working[entity_key_col].fillna('').astype(str).str.strip()
+    working[entity_label_col] = working[entity_label_col].fillna('').astype(str).str.strip()
+    working['dataset_label'] = working['dataset_label'].fillna('').astype(str).str.strip()
+    working = working[
+        working[entity_key_col].astype(bool) & working['dataset_label'].astype(bool)
+    ].copy()
+    if working.empty:
+        return (
+            pd.DataFrame(columns=empty_selection_columns[:-3]),
+            pd.DataFrame(columns=empty_selection_columns),
+            pd.DataFrame(columns=[*metadata_names, 'dataset_label', 'is_member']),
+        )
+
+    if dataset_universe:
+        dataset_labels = [
+            str(label).strip() for label in dataset_universe if str(label).strip()
+        ]
+        dataset_labels = list(dict.fromkeys(dataset_labels))
+        if required_datasets:
+            requested = (
+                [item.strip() for item in re.split(r'[;,|]', required_datasets) if item.strip()]
+                if isinstance(required_datasets, str) else
+                [str(item).strip() for item in required_datasets if str(item).strip()]
+            )
+            lookup = {label.casefold(): label for label in dataset_labels}
+            resolved_requested = []
+            missing_requested = []
+            for item in requested:
+                if item.casefold() in lookup:
+                    resolved_requested.append(lookup[item.casefold()])
+                    continue
+                try:
+                    matches = _resolve_intersection_dataset_labels(working, [item])
+                except ValueError:
+                    matches = []
+                matches = [match for match in matches if match.casefold() in lookup]
+                if matches:
+                    resolved_requested.extend(matches)
+                else:
+                    missing_requested.append(item)
+            if missing_requested:
+                raise ValueError(
+                    'intersection_required_datasets did not match: '
+                    + ', '.join(missing_requested)
+                    + '. Available datasets: '
+                    + ', '.join(dataset_labels)
+                )
+            dataset_labels = list(dict.fromkeys(resolved_requested))
+    else:
+        dataset_labels = _resolve_intersection_dataset_labels(
+            working, required_datasets=required_datasets
+        )
+    if len(dataset_labels) < 2:
+        if mode == 'ranked' and dataset_labels:
+            pass
+        else:
+            return (
+                pd.DataFrame(columns=empty_selection_columns[:-3]),
+                pd.DataFrame(columns=empty_selection_columns),
+                pd.DataFrame(columns=[*metadata_names, 'dataset_label', 'is_member']),
+            )
+    working = working[working['dataset_label'].isin(dataset_labels)].copy()
+    working[effect_col] = pd.to_numeric(working[effect_col], errors='coerce')
+    working['pvalue'] = pd.to_numeric(working.get('pvalue', np.nan), errors='coerce')
+    working['padj'] = pd.to_numeric(working.get('padj', np.nan), errors='coerce')
+    working['is_candidate'] = _as_bool_series(working.get('is_candidate'), working.index)
+    working['is_significant'] = _as_bool_series(working.get('is_significant'), working.index)
+    if 'intersection_member' in working.columns:
+        working['is_member'] = _as_bool_series(
+            working.get('intersection_member'), working.index
+        )
+    else:
+        working['is_member'] = _intersection_membership_mask(working, basis)
+    working['_membership_rank'] = working['is_member'].astype(int)
+    evidence_values = working.get(
+        'evidence_score', pd.Series(0.0, index=working.index, dtype=float)
+    )
+    working['_evidence_rank'] = pd.to_numeric(
+        evidence_values, errors='coerce'
+    ).fillna(0.0)
+    working['_significance_rank'] = pd.to_numeric(
+        working.get('significance_value', np.nan), errors='coerce'
+    )
+    working['_abs_effect'] = working[effect_col].abs()
+    working = working.sort_values(
+        [entity_key_col, 'dataset_label', '_membership_rank', 'is_significant',
+         'is_candidate', '_significance_rank', '_evidence_rank', '_abs_effect'],
+        ascending=[True, True, False, False, False, True, False, False],
+        na_position='last',
+    ).drop_duplicates([entity_key_col, 'dataset_label'], keep='first')
+
+    support_rows = []
+    for entity_key, sub in working.groupby(entity_key_col, sort=False, dropna=False):
+        member_sub = sub[sub['is_member']]
+        support_labels = [
+            label for label in dataset_labels
+            if label in set(member_sub['dataset_label'].astype(str))
+        ]
+        effects = pd.to_numeric(member_sub[effect_col], errors='coerce').dropna()
+        directions = ['up' if value > 0 else 'down' for value in effects if value != 0]
+        labels = sub[entity_label_col].dropna().astype(str)
+        labels = labels[labels.str.strip().astype(bool)]
+        support_rows.append({
+            entity_key_col: entity_key,
+            entity_label_col: labels.iloc[0] if not labels.empty else entity_key,
+            'dataset_support_count': len(support_labels),
+            'required_dataset_count': len(dataset_labels),
+            'dataset_support': ';'.join(support_labels),
+            'membership_signature': ';'.join(support_labels),
+            'direction_consistency': _direction_consistency(directions),
+            'max_abs_effect': effects.abs().max() if not effects.empty else np.nan,
+            'mean_abs_effect': effects.abs().mean() if not effects.empty else np.nan,
+        })
+    selection = pd.DataFrame(support_rows)
+    threshold = 0
+    if mode == 'all':
+        threshold = len(dataset_labels)
+        selected_mask = selection['dataset_support_count'].eq(threshold)
+    elif mode == 'at_least_k':
+        threshold = int(min_support_count or 2)
+        if threshold < 2 or threshold > len(dataset_labels):
+            raise ValueError(
+                f'intersection_min_datasets must be between 2 and {len(dataset_labels)}.'
+            )
+        selected_mask = selection['dataset_support_count'].ge(threshold)
+    elif mode == 'union':
+        threshold = 1
+        selected_mask = selection['dataset_support_count'].ge(1)
+    else:
+        selected_mask = pd.Series(True, index=selection.index)
+    selection['intersection_threshold'] = threshold
+    selection['intersection_mode'] = mode
+    selection['intersection_basis'] = basis
+    selection['selected'] = selected_mask.astype(bool)
+    selection['direction_source'] = direction_source
+    selection = selection.sort_values(
+        ['selected', 'dataset_support_count', 'max_abs_effect', entity_label_col],
+        ascending=[False, False, False, True],
+        na_position='last',
+    ).reset_index(drop=True)
+
+    selected = selection[selection['selected']].copy()
+    base_metadata = selected.rename(columns={
+        entity_key_col: metadata_names[0],
+        entity_label_col: metadata_names[1],
+    })[[
+        *metadata_names, 'dataset_support_count', 'required_dataset_count',
+        'intersection_threshold', 'dataset_support', 'membership_signature',
+        'intersection_mode', 'intersection_basis', 'direction_consistency',
+        'max_abs_effect', 'mean_abs_effect', 'direction_source',
+    ]]
+    matrix = base_metadata.copy()
+    indexed = working.set_index([entity_key_col, 'dataset_label'])
+    selected_keys = selected[entity_key_col].astype(str).tolist()
+    for dataset_label in dataset_labels:
+        values = []
+        for entity_key in selected_keys:
+            try:
+                record = indexed.loc[(entity_key, dataset_label)]
+                if isinstance(record, pd.DataFrame):
+                    record = record.iloc[0]
+            except KeyError:
+                record = None
+            values.append(record)
+        matrix[f'{dataset_label}{value_suffix}'] = [
+            record.get(effect_col, np.nan) if record is not None else np.nan
+            for record in values
+        ]
+        matrix[f'{dataset_label}_pvalue'] = [
+            record.get('pvalue', np.nan) if record is not None else np.nan
+            for record in values
+        ]
+        matrix[f'{dataset_label}_padj'] = [
+            record.get('padj', np.nan) if record is not None else np.nan
+            for record in values
+        ]
+        matrix[f'{dataset_label}_direction'] = [
+            record.get('direction', '') if record is not None else ''
+            for record in values
+        ]
+        matrix[f'{dataset_label}_candidate'] = [
+            bool(record.get('is_candidate')) if record is not None else False
+            for record in values
+        ]
+        matrix[f'{dataset_label}_significant'] = [
+            bool(record.get('is_significant')) if record is not None else False
+            for record in values
+        ]
+        matrix[f'{dataset_label}_member'] = [
+            bool(record.get('is_member')) if record is not None else False
+            for record in values
+        ]
+
+    if selected_keys:
+        member_index = pd.MultiIndex.from_product(
+            [selected_keys, dataset_labels], names=[entity_key_col, 'dataset_label']
+        ).to_frame(index=False)
+        member_columns = [
+            entity_key_col, entity_label_col, 'dataset_label', 'dataset_id',
+            'source_file', 'omics_type', effect_col, 'pvalue', 'padj',
+            'direction', 'is_candidate', 'is_significant', 'is_member',
+        ]
+        available_member_columns = [col for col in member_columns if col in working.columns]
+        members = member_index.merge(
+            working[available_member_columns],
+            on=[entity_key_col, 'dataset_label'],
+            how='left',
+        )
+        members = members.merge(
+            selected[[entity_key_col, entity_label_col, 'dataset_support_count']],
+            on=entity_key_col,
+            how='left',
+            suffixes=('', '_selected'),
+        )
+        if f'{entity_label_col}_selected' in members:
+            members[entity_label_col] = members[entity_label_col].fillna(
+                members[f'{entity_label_col}_selected']
+            )
+            members = members.drop(columns=[f'{entity_label_col}_selected'])
+        members['is_member'] = _as_bool_series(members.get('is_member'), members.index)
+        members['retained_in_intersection'] = True
+    else:
+        members = pd.DataFrame(columns=[
+            entity_key_col, entity_label_col, 'dataset_label', effect_col,
+            'is_member', 'retained_in_intersection',
+        ])
+    return matrix, selection, members
+
+
+def build_multiomics_feature_intersection_tables(standardized_df, *,
+                                                  intersection_mode='all',
+                                                  intersection_basis='candidate',
+                                                  min_support_count=None,
+                                                  required_datasets=None,
+                                                  dataset_universe=None):
+    """Create a feature-by-dataset signed-effect matrix for exact intersections."""
+    if standardized_df is None or standardized_df.empty:
+        return _build_dataset_intersection_tables(
+            pd.DataFrame(), entity_key_col='feature_key',
+            entity_label_col='feature_name', effect_col='log2fc',
+            value_suffix='_log2fc', intersection_mode=intersection_mode,
+            intersection_basis=intersection_basis,
+            min_support_count=min_support_count,
+            required_datasets=required_datasets,
+            dataset_universe=dataset_universe,
+            entity_kind='feature', direction_source='log2fc',
+        )
+    records = standardized_df.copy()
+    if 'dataset_label' not in records or 'dataset_id' not in records:
+        records = assign_multiomics_dataset_axes(records)
+    return _build_dataset_intersection_tables(
+        records,
+        entity_key_col='feature_key',
+        entity_label_col='feature_name',
+        effect_col='log2fc',
+        value_suffix='_log2fc',
+        intersection_mode=intersection_mode,
+        intersection_basis=intersection_basis,
+        min_support_count=min_support_count,
+        required_datasets=required_datasets,
+        dataset_universe=dataset_universe,
+        entity_kind='feature',
+        direction_source='log2fc',
+    )
 
 
 def build_integrated_candidates(standardized_df):
@@ -871,6 +1488,9 @@ def build_input_overview(standardized_tables):
             'source_file': str(path),
             'source_table': os.path.splitext(os.path.basename(str(path)))[0],
             'detected_omics_type': df['omics_type'].iloc[0] if not df.empty else 'unknown_omics',
+            'dataset_labels': _join_unique(
+                df.get('dataset_label', pd.Series(dtype=str)), sep=';'
+            ) if not df.empty else '',
             'standardized_rows': int(len(df)),
             'candidate_rows': int(df['is_candidate'].sum()) if 'is_candidate' in df else 0,
             'significant_rows': int(df['is_significant'].sum()) if 'is_significant' in df else 0,
@@ -886,6 +1506,17 @@ def build_mapping_issues(standardized_df):
     issues = []
     if standardized_df.empty:
         return pd.DataFrame()
+    metabolite_target_counts = {}
+    if {'omics_type', 'mapped_feature_key', 'feature_key'}.issubset(standardized_df.columns):
+        metabolite_rows = standardized_df[
+            standardized_df['omics_type'].fillna('').astype(str).str.lower() == 'metabolome'
+        ].copy()
+        metabolite_rows['mapped_feature_key'] = metabolite_rows['mapped_feature_key'].fillna('').astype(str)
+        metabolite_rows['feature_key'] = metabolite_rows['feature_key'].fillna('').astype(str)
+        metabolite_rows = metabolite_rows[metabolite_rows['mapped_feature_key'].str.strip().astype(bool)]
+        metabolite_target_counts = (
+            metabolite_rows.groupby('mapped_feature_key')['feature_key'].nunique().to_dict()
+        )
     for _, row in standardized_df.iterrows():
         if str(row.get('omics_type')) == 'unknown_omics':
             issues.append({**row.to_dict(), 'issue': 'omics_type_not_detected'})
@@ -895,6 +1526,14 @@ def build_mapping_issues(standardized_df):
             issues.append({**row.to_dict(), 'issue': 'no_log2fc_column_detected'})
         if row.get('mapping_status') == 'not_mapped' and str(row.get('omics_type')) in ('proteome', 'metabolome'):
             issues.append({**row.to_dict(), 'issue': 'no_user_mapping_for_protein_or_metabolite_id'})
+        if (
+            str(row.get('omics_type') or '').lower() == 'metabolome'
+            and metabolite_target_counts.get(str(row.get('mapped_feature_key') or ''), 0) > 1
+        ):
+            issues.append({
+                **row.to_dict(),
+                'issue': 'shared_metabolite_annotation_target_preserved_as_distinct_features',
+            })
         if str(row.get('omics_type')) == 'proteome' and not any(token in str(row.get('feature_id', '')).lower() for token in ('uniprot', 'sp|', 'tr|')):
             # This is a soft warning: many proteomics tables use gene symbols.
             pass
@@ -929,7 +1568,7 @@ def _detect_multiomics_id_type(source_id, feature_name='', omics_type=''):
         return 'metabolite_name'
     if omics == 'proteome':
         return 'protein_or_gene_symbol'
-    if omics == 'transcriptome':
+    if omics in GENE_LEVEL_OMICS:
         return 'gene_or_transcript_id'
     return 'feature_id'
 
@@ -982,7 +1621,9 @@ def build_multiomics_pathway_ready_outputs(standardized_df, integrated_df):
         candidate = set(_split_multiomics_text(row.get('candidate_omics')))
         significant = set(_split_multiomics_text(row.get('significant_omics')))
         sub = std_groups.get(feature_key, pd.DataFrame())
-        gene_layer_sub = sub[sub.get('omics_type', pd.Series(dtype=str)).astype(str).isin(['transcriptome', 'proteome'])] if not sub.empty else pd.DataFrame()
+        gene_layer_sub = sub[
+            sub.get('omics_type', pd.Series(dtype=str)).astype(str).isin(GENE_LEVEL_OMICS)
+        ] if not sub.empty else pd.DataFrame()
         mean_gene_fc = _mean_log2fc_for_feature(gene_layer_sub)
         if pd.isna(mean_gene_fc):
             mean_gene_fc = _mean_log2fc_for_feature(sub)
@@ -1011,7 +1652,7 @@ def build_multiomics_pathway_ready_outputs(standardized_df, integrated_df):
             has_unmapped_protein = bool(((omics_series == 'proteome') & (mapping_status == 'not_mapped')).any())
             has_unmapped_metabolite = bool(((omics_series == 'metabolome') & (mapping_status == 'not_mapped')).any())
 
-        has_gene_layer = bool({'transcriptome', 'proteome'} & observed)
+        has_gene_layer = bool(GENE_LEVEL_OMICS & observed)
         metabolite_only = bool(observed) and observed == {'metabolome'}
         usable_gene = bool(has_gene_layer and _gene_like_for_pathway(feature_name))
         if metabolite_only:
@@ -1233,50 +1874,82 @@ def _annotation_pathways_for_row(row):
     return pathways
 
 
-_BUILTIN_KEGG_GENE_PATHWAY_CACHE = None
+_BUILTIN_KEGG_GENE_PATHWAY_CACHE = {}
 
 
-def _load_builtin_kegg_gene_pathways():
+def _load_builtin_kegg_gene_pathways(species='Human'):
     global _BUILTIN_KEGG_GENE_PATHWAY_CACHE
-    if _BUILTIN_KEGG_GENE_PATHWAY_CACHE is not None:
-        return _BUILTIN_KEGG_GENE_PATHWAY_CACHE
+    species_text = _safe_string(species).lower()
+    is_rat = species_text in {'rat', 'rno', 'rattus norvegicus'} or 'rattus' in species_text
+    cache_key = 'rat' if is_rat else 'human'
+    if cache_key in _BUILTIN_KEGG_GENE_PATHWAY_CACHE:
+        return _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key]
     mapping = defaultdict(list)
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'KEGG.txt')
+    if is_rat:
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'sql', 'rno00001.keg',
+        )
+    else:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'KEGG.txt')
     if not os.path.exists(path):
-        _BUILTIN_KEGG_GENE_PATHWAY_CACHE = {}
-        return _BUILTIN_KEGG_GENE_PATHWAY_CACHE
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            lines = [line.strip() for line in f if line.strip()]
-    except UnicodeDecodeError:
-        with open(path, 'r', encoding='utf-8-sig') as f:
-            lines = [line.strip() for line in f if line.strip()]
-    for idx in range(0, len(lines) - 1, 2):
-        title = lines[idx]
-        members = lines[idx + 1]
-        match = re.match(r'^(\d{5})\s+(.+)$', title)
-        if not match:
-            continue
-        pathway_id = match.group(1)
-        pathway_name = match.group(2).strip()
-        record = {
-            'mechanism_id': f'kegg:{pathway_id}',
-            'mechanism_name': pathway_name,
-            'mechanism_source': 'builtin_KEGG.txt',
-            'mapping_source': path,
-            'mapped_compound_id': '',
-        }
-        for gene in re.split(r'\s+', members):
-            gene = gene.strip().upper()
-            if gene:
-                mapping[gene].append(record)
-    _BUILTIN_KEGG_GENE_PATHWAY_CACHE = dict(mapping)
-    return _BUILTIN_KEGG_GENE_PATHWAY_CACHE
+        _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key] = {}
+        return _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key]
+    if is_rat:
+        try:
+            from .GetInfo import read_kegg_keg_file
+            pathway_genes_map, _, _ = read_kegg_keg_file(path)
+        except Exception:
+            pathway_genes_map = {}
+        for pathway_key, genes in pathway_genes_map.items():
+            match = re.match(r'^(\d{5})\s+(.+)$', str(pathway_key).strip())
+            if not match:
+                continue
+            pathway_id, pathway_name = match.group(1), match.group(2).strip()
+            record = {
+                'mechanism_id': f'kegg:{pathway_id}',
+                'mechanism_name': pathway_name,
+                'mechanism_source': 'builtin_rno00001.keg',
+                'mapping_source': path,
+                'mapped_compound_id': '',
+            }
+            for gene in genes or []:
+                gene = _safe_string(gene).upper()
+                if gene:
+                    mapping[gene].append(record)
+    else:
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                lines = [line.strip() for line in f if line.strip()]
+        except UnicodeDecodeError:
+            with open(path, 'r', encoding='utf-8-sig') as f:
+                lines = [line.strip() for line in f if line.strip()]
+        for idx in range(0, len(lines) - 1, 2):
+            title = lines[idx]
+            members = lines[idx + 1]
+            match = re.match(r'^(\d{5})\s+(.+)$', title)
+            if not match:
+                continue
+            pathway_id = match.group(1)
+            pathway_name = match.group(2).strip()
+            record = {
+                'mechanism_id': f'kegg:{pathway_id}',
+                'mechanism_name': pathway_name,
+                'mechanism_source': 'builtin_KEGG.txt',
+                'mapping_source': path,
+                'mapped_compound_id': '',
+            }
+            for gene in re.split(r'\s+', members):
+                gene = gene.strip().upper()
+                if gene:
+                    mapping[gene].append(record)
+    _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key] = dict(mapping)
+    return _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key]
 
 
-def _builtin_kegg_pathways_for_row(row):
+def _builtin_kegg_pathways_for_row(row, species='Human'):
     omics = str(row.get('omics_type') or '').lower()
-    if omics not in ('transcriptome', 'proteome'):
+    if omics not in GENE_LEVEL_OMICS:
         return []
     candidates = [
         row.get('feature_name'),
@@ -1284,7 +1957,7 @@ def _builtin_kegg_pathways_for_row(row):
         row.get('original_feature_name'),
         row.get('original_feature_key'),
     ]
-    mapping = _load_builtin_kegg_gene_pathways()
+    mapping = _load_builtin_kegg_gene_pathways(species)
     pathways = []
     seen = set()
     for value in candidates:
@@ -1600,7 +2273,11 @@ def _load_metabolite_identifier_lookup(roots):
 
 def _metabolite_aliases_for_row(row):
     aliases = []
-    for field in ('feature_key', 'feature_id', 'feature_name', 'original_feature_key', 'original_feature_name'):
+    for field in (
+        'feature_key', 'feature_id', 'feature_name',
+        'original_feature_key', 'original_feature_name',
+        'mapped_feature_key', 'mapped_feature_name',
+    ):
         value = _safe_string(row.get(field))
         if value and value not in aliases:
             aliases.append(value)
@@ -1829,6 +2506,8 @@ def _metabolite_pathways_for_row(row, metabolite_lookup):
         row.get('feature_name'),
         row.get('original_feature_key'),
         row.get('original_feature_name'),
+        row.get('mapped_feature_key'),
+        row.get('mapped_feature_name'),
     ]
     pathways = []
     seen = set()
@@ -1850,6 +2529,8 @@ def _mechanism_priority(support):
     support_set = set(_split_multiomics_text(support))
     if {'transcriptome', 'proteome', 'metabolome'}.issubset(support_set):
         return 'three_omics_common_pathway'
+    if len(support_set) >= 3:
+        return 'multi_omics_common_pathway'
     if len(support_set) >= 2:
         return 'two_omics_common_pathway'
     return 'single_omics_pathway'
@@ -1859,16 +2540,18 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
                                             pathway_ready_features=None,
                                             correlation_pairs=None,
                                             output_dir=None,
-                                            metabolite_pathway_lookup=None):
+                                            metabolite_pathway_lookup=None,
+                                            species='Human'):
     """Build one import-ready table for shared pathway/mechanism review."""
     columns = [
-        'comparison', 'mechanism_rank', 'mechanism_id', 'mechanism_name',
+        'source_file', 'dataset_id', 'dataset_label', 'comparison',
+        'mechanism_rank', 'mechanism_id', 'mechanism_name',
         'mechanism_source', 'mechanism_score', 'mechanism_priority',
         'omics_support', 'omics_support_count', 'direction_consistency',
         'feature_key', 'feature_id', 'feature_name', 'omics_type',
         'feature_class', 'mapped_gene_symbol', 'mapped_compound_id',
         'mapping_status', 'mapping_source', 'log2fc', 'pvalue', 'fdr',
-        'vip', 'is_candidate', 'candidate_rule', 'direction',
+        'vip', 'is_candidate', 'is_significant', 'candidate_rule', 'direction',
         'candidate_priority_score', 'signed_rank_score', 'correlation_partner',
         'correlation_partner_omics', 'correlation_method',
         'correlation_r', 'correlation_pvalue', 'correlation_fdr',
@@ -1884,10 +2567,9 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
     if 'is_significant' not in df:
         df['is_significant'] = False
     candidate_mask = df['is_candidate'].fillna(False).astype(bool)
-    if candidate_mask.any():
-        df = df[candidate_mask].copy()
-    else:
-        df = df[df['is_significant'].fillna(False).astype(bool)].copy()
+    significant_mask = df['is_significant'].fillna(False).astype(bool)
+    evidence_mask = candidate_mask | significant_mask
+    df = df[evidence_mask].copy()
     if df.empty:
         return pd.DataFrame(columns=columns)
 
@@ -1905,7 +2587,7 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
         feature_key = str(row.get('feature_key') or '')
         pathways = []
         pathways.extend(_annotation_pathways_for_row(row))
-        pathways.extend(_builtin_kegg_pathways_for_row(row))
+        pathways.extend(_builtin_kegg_pathways_for_row(row, species=species))
         pathways.extend(_metabolite_pathways_for_row(row, metabolite_lookup))
         if not pathways:
             continue
@@ -1934,10 +2616,15 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
         feature_class = {
             'transcriptome': 'gene',
             'proteome': 'protein',
+            'acetylome': 'protein_ptm',
+            'phosphoproteome': 'protein_ptm',
+            'ubiquitinome': 'protein_ptm',
+            'atac': 'chromatin_accessibility',
+            'methylation': 'dna_methylation',
             'metabolome': 'metabolite',
         }.get(omics_type, 'feature')
         mapped_gene = ''
-        if omics_type in ('transcriptome', 'proteome') and _gene_like_for_pathway(row.get('feature_name')):
+        if omics_type in GENE_LEVEL_OMICS and _gene_like_for_pathway(row.get('feature_name')):
             mapped_gene = _first_text(row.get('feature_name')).upper()
         log2fc_value = pd.to_numeric(pd.Series([row.get('log2fc')]), errors='coerce').iloc[0]
         for pathway in deduped_pathways:
@@ -1950,6 +2637,9 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
                 _safe_abs_capped(vip, cap=5.0)
             )
             rows.append({
+                'source_file': row.get('source_file', ''),
+                'dataset_id': row.get('dataset_id', ''),
+                'dataset_label': row.get('dataset_label', ''),
                 'comparison': row.get('comparison', ''),
                 'mechanism_rank': np.nan,
                 'mechanism_id': pathway.get('mechanism_id'),
@@ -1974,6 +2664,7 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
                 'fdr': fdr,
                 'vip': vip,
                 'is_candidate': bool(row.get('is_candidate')),
+                'is_significant': bool(row.get('is_significant')),
                 'candidate_rule': row.get('candidate_rule', ''),
                 'direction': row.get('direction', ''),
                 'candidate_priority_score': candidate_priority_score,
@@ -2064,6 +2755,204 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
     return result[columns]
 
 
+def build_multiomics_pathway_intersection_tables(common_mechanism_table, *,
+                                                  intersection_mode='all',
+                                                  intersection_basis='candidate',
+                                                  min_support_count=None,
+                                                  required_datasets=None,
+                                                  dataset_universe=None):
+    """Aggregate mapped candidate effects into an exact pathway-by-dataset matrix."""
+    if common_mechanism_table is None or common_mechanism_table.empty:
+        return _build_dataset_intersection_tables(
+            pd.DataFrame(), entity_key_col='mechanism_id',
+            entity_label_col='mechanism_name', effect_col='mean_log2fc',
+            value_suffix='_mean_log2fc', intersection_mode=intersection_mode,
+            intersection_basis=intersection_basis,
+            min_support_count=min_support_count,
+            required_datasets=required_datasets,
+            dataset_universe=dataset_universe,
+            entity_kind='pathway',
+            direction_source='mean_log2fc_of_unique_mapped_features',
+        )
+
+    source = common_mechanism_table.copy()
+    if 'dataset_label' not in source or 'dataset_id' not in source:
+        source = assign_multiomics_dataset_axes(source)
+    source['log2fc'] = pd.to_numeric(source.get('log2fc', np.nan), errors='coerce')
+    source['pvalue'] = pd.to_numeric(source.get('pvalue', np.nan), errors='coerce')
+    source['padj'] = pd.to_numeric(source.get('fdr', np.nan), errors='coerce')
+    source['is_candidate'] = _as_bool_series(source.get('is_candidate'), source.index)
+    if 'is_significant' in source:
+        source['is_significant'] = _as_bool_series(source.get('is_significant'), source.index)
+    else:
+        source['is_significant'] = source['padj'].fillna(source['pvalue']).le(0.05)
+    source['_basis_member'] = _intersection_membership_mask(
+        source, intersection_basis
+    )
+    source['_abs_effect'] = source['log2fc'].abs()
+    source = source.sort_values(
+        ['mechanism_id', 'dataset_label', 'feature_key', '_basis_member',
+         'is_significant', 'is_candidate', '_abs_effect'],
+        ascending=[True, True, True, False, False, False, False],
+        na_position='last',
+    ).drop_duplicates(
+        ['mechanism_id', 'dataset_label', 'feature_key'], keep='first'
+    )
+
+    records = []
+    for (mechanism_id, dataset_label), sub in source.groupby(
+        ['mechanism_id', 'dataset_label'], sort=False, dropna=False
+    ):
+        member_sub = sub[sub['_basis_member']].copy()
+        effects = pd.to_numeric(member_sub['log2fc'], errors='coerce').dropna()
+        effect = float(effects.mean()) if not effects.empty else np.nan
+        names = sub.get('mechanism_name', pd.Series(dtype=str)).dropna().astype(str)
+        names = names[names.str.strip().astype(bool)]
+        records.append({
+            'mechanism_id': mechanism_id,
+            'mechanism_name': names.iloc[0] if not names.empty else mechanism_id,
+            'dataset_id': sub.iloc[0].get('dataset_id', ''),
+            'dataset_label': dataset_label,
+            'source_file': _join_unique(sub.get('source_file', pd.Series(dtype=str)), sep=';'),
+            'omics_type': _join_unique(sub.get('omics_type', pd.Series(dtype=str)), sep=';'),
+            'mean_log2fc': effect,
+            'pvalue': pd.to_numeric(member_sub.get('pvalue', pd.Series(dtype=float)), errors='coerce').min(),
+            'padj': pd.to_numeric(member_sub.get('padj', pd.Series(dtype=float)), errors='coerce').min(),
+            'direction': 'up' if effect > 0 else 'down' if effect < 0 else 'unchanged_or_unknown',
+            'is_candidate': bool(member_sub.get('is_candidate', pd.Series(dtype=bool)).fillna(False).any()),
+            'is_significant': bool(member_sub.get('is_significant', pd.Series(dtype=bool)).fillna(False).any()),
+            'intersection_member': bool(not member_sub.empty),
+            'evidence_score': pd.to_numeric(
+                member_sub.get('network_weight', pd.Series(dtype=float)), errors='coerce'
+            ).fillna(0.0).sum(),
+            'unique_feature_count': int(member_sub.get('feature_key', pd.Series(dtype=str)).nunique()),
+        })
+    records = pd.DataFrame(records)
+    return _build_dataset_intersection_tables(
+        records,
+        entity_key_col='mechanism_id',
+        entity_label_col='mechanism_name',
+        effect_col='mean_log2fc',
+        value_suffix='_mean_log2fc',
+        intersection_mode=intersection_mode,
+        intersection_basis=intersection_basis,
+        min_support_count=min_support_count,
+        required_datasets=required_datasets,
+        dataset_universe=dataset_universe,
+        entity_kind='pathway',
+        direction_source='mean_log2fc_of_unique_mapped_features',
+    )
+
+
+def standardize_pathway_direction_result_table(file_path, df=None, *,
+                                               dataset_label=None,
+                                               pvalue_threshold=0.05):
+    """Standardize one GSEA-style pathway table while preserving its dataset axis."""
+    if df is None:
+        df = read_omics_table(file_path)
+    term_col = _find_column(
+        df, ('Term', 'term', 'pathway_name', 'pathway', 'description', 'name')
+    )
+    effect_col = _find_column(
+        df, ('NES', 'nes', 'normalized_enrichment_score', 'enrichment_score')
+    )
+    pvalue_col = _find_column(df, PVALUE_ALIASES + ('pval',))
+    padj_col = _find_column(df, PADJ_ALIASES)
+    comparison_col = _find_column(df, COMPARISON_ALIASES)
+    if not term_col or not effect_col:
+        return pd.DataFrame(columns=[
+            'source_file', 'dataset_id', 'dataset_label', 'comparison',
+            'mechanism_id', 'mechanism_name', 'NES', 'pvalue', 'padj',
+            'direction', 'is_candidate', 'is_significant', 'evidence_score',
+        ])
+    source_name = os.path.splitext(os.path.basename(str(file_path)))[0]
+    rows = []
+    for idx, row in df.iterrows():
+        raw_term = str(row.get(term_col) or '').strip()
+        mechanism_id, mechanism_name = _pathway_id_and_name(
+            raw_term, source='pathway_result'
+        )
+        if not mechanism_id:
+            continue
+        effect = pd.to_numeric(pd.Series([row.get(effect_col)]), errors='coerce').iloc[0]
+        pvalue = pd.to_numeric(pd.Series([row.get(pvalue_col)]), errors='coerce').iloc[0] if pvalue_col else np.nan
+        padj = pd.to_numeric(pd.Series([row.get(padj_col)]), errors='coerce').iloc[0] if padj_col else np.nan
+        best_p = padj if not pd.isna(padj) else pvalue
+        significant = bool(not pd.isna(best_p) and best_p <= float(pvalue_threshold))
+        comparison = str(row.get(comparison_col) or '').strip() if comparison_col else ''
+        rows.append({
+            'source_file': str(file_path),
+            'source_table': source_name,
+            'source_row_index': int(idx) if isinstance(idx, (int, np.integer)) else str(idx),
+            'dataset_label': str(dataset_label or source_name),
+            'comparison': comparison,
+            'mechanism_id': mechanism_id,
+            'mechanism_name': mechanism_name or raw_term,
+            'NES': effect,
+            'pvalue': pvalue,
+            'padj': padj,
+            'direction': 'up' if effect > 0 else 'down' if effect < 0 else 'unchanged_or_unknown',
+            'is_candidate': significant,
+            'is_significant': significant,
+            'evidence_score': _safe_neg_log10(best_p) + _safe_abs_capped(effect, cap=20.0),
+        })
+    return assign_multiomics_dataset_axes(
+        pd.DataFrame(rows),
+        dataset_label_by_file={str(file_path): str(dataset_label or source_name)},
+    )
+
+
+def build_multiomics_pathway_result_intersection_tables(pathway_tables, *,
+                                                         dataset_label_by_file=None,
+                                                         intersection_mode='all',
+                                                         intersection_basis='significant',
+                                                         min_support_count=None,
+                                                         required_datasets=None,
+                                                         pvalue_threshold=0.05):
+    """Build a strict pathway intersection from independent GSEA NES tables."""
+    standardized = []
+    expected_dataset_labels = []
+    for file_path, frame in pathway_tables or []:
+        label = _mapping_value_for_file(dataset_label_by_file or {}, file_path)
+        expected_dataset_labels.append(
+            str(label or os.path.splitext(os.path.basename(str(file_path)))[0]).strip()
+        )
+        table = standardize_pathway_direction_result_table(
+            file_path,
+            df=frame,
+            dataset_label=label or None,
+            pvalue_threshold=pvalue_threshold,
+        )
+        if not table.empty:
+            standardized.append(table)
+    records = pd.concat(standardized, ignore_index=True) if standardized else pd.DataFrame()
+    if not records.empty:
+        records = assign_multiomics_dataset_axes(
+            records, dataset_label_by_file=dataset_label_by_file
+        )
+    dataset_universe = (
+        records.get('dataset_label', pd.Series(dtype=str))
+        .dropna().astype(str).drop_duplicates().tolist()
+    )
+    for label in expected_dataset_labels:
+        if label and label not in dataset_universe:
+            dataset_universe.append(label)
+    return _build_dataset_intersection_tables(
+        records,
+        entity_key_col='mechanism_id',
+        entity_label_col='mechanism_name',
+        effect_col='NES',
+        value_suffix='_NES',
+        intersection_mode=intersection_mode,
+        intersection_basis=intersection_basis,
+        min_support_count=min_support_count,
+        required_datasets=required_datasets,
+        dataset_universe=dataset_universe,
+        entity_kind='pathway',
+        direction_source='GSEA_NES',
+    )
+
+
 def _pathway_evidence_pair_direction(direction_x, direction_y):
     """Summarize direction agreement for one pathway across two omics layers."""
     left = str(direction_x or '').strip().lower()
@@ -2089,7 +2978,7 @@ def build_multiomics_pathway_plot_tables(common_mechanism_table):
     these pathway evidence scores across pathways; they are not sample-level
     pathway-activity correlations.
     """
-    layers = ('transcriptome', 'proteome', 'metabolome')
+    layers = SUPPORTED_OMICS
     evidence_columns = [
         'comparison', 'mechanism_id', 'mechanism_name', 'mechanism_rank',
         'mechanism_score', 'mechanism_priority', 'omics_support',
@@ -2617,7 +3506,9 @@ def build_multiomics_figure_plan(paths, input_overview, integrated_df, standardi
                                  candidate_followup=None,
                                  pathway_evidence_matrix=None,
                                  pathway_priority=None,
-                                 pathway_correlation_pairs=None):
+                                 pathway_correlation_pairs=None,
+                                 intersection_evidence_matrix=None,
+                                 intersection_pathway_matrix=None):
     """Build a user-facing plan linking each result file to downstream plots."""
     def _base(key):
         value = paths.get(key, '') if isinstance(paths, dict) else ''
@@ -2658,6 +3549,28 @@ def build_multiomics_figure_plan(paths, input_overview, integrated_df, standardi
             'status': 'ready' if integrated_df is not None and not integrated_df.empty else 'no_candidates',
         },
     ]
+    rows.append({
+        'priority': 3.1,
+        'analysis_question': 'Which features satisfy the requested exact dataset intersection?',
+        'recommended_output': 'Dataset Intersection Feature Direction Heatmap plus selection/member audits',
+        'software_location': 'Visualization Plotting > Multi-Omics Evidence Heatmap',
+        'plot_or_table': 'Figure + matrix + audits',
+        'input_file': _base('intersection_evidence_matrix'),
+        'why_it_matters': 'Keeps same-omics datasets separate, applies the recorded all/K-of-N/union rule, and colors signed log2FC around zero.',
+        'interpretation_focus': 'Verify the membership basis and required dataset count in the selection audit before interpreting red/blue direction agreement.',
+        'status': 'ready' if intersection_evidence_matrix is not None and not intersection_evidence_matrix.empty else 'no_feature_rows_satisfy_intersection',
+    })
+    rows.append({
+        'priority': 3.2,
+        'analysis_question': 'Which pathways satisfy the requested exact dataset intersection and direction rule?',
+        'recommended_output': 'Dataset Intersection Pathway Direction Heatmap plus selection/member audits',
+        'software_location': 'Visualization Plotting > Multi-Omics Evidence Heatmap',
+        'plot_or_table': 'Figure + matrix + audits',
+        'input_file': _base('intersection_pathway_matrix'),
+        'why_it_matters': 'Uses signed GSEA NES when independent pathway results are supplied; otherwise uses mean log2FC of unique mapped member features.',
+        'interpretation_focus': 'Read direction_source before interpretation. ORA-only evidence has no intrinsic direction unless up/down analyses were run separately.',
+        'status': 'ready' if intersection_pathway_matrix is not None and not intersection_pathway_matrix.empty else 'no_pathway_rows_satisfy_intersection',
+    })
     rows.append({
         'priority': 4,
         'analysis_question': 'Are cross-omics effect sizes concordant?',
@@ -2975,6 +3888,9 @@ def _output_file_descriptions():
         'standardized_results': 'long standardized table with detected omics type, feature ID/name, log2FC, p/FDR, direction, candidate flag, and mapping status.',
         'integrated_candidates': 'main ranked candidate table with cross-omics support and VIP summary; direct input for Multi-Omics Priority Plot and candidate-selection review.',
         'evidence_matrix': 'candidate-by-omics matrix with per-layer log2FC, p/FDR, VIP, direction, candidate, and significance fields; direct input for Multi-Omics Evidence Heatmap.',
+        'intersection_evidence_matrix': 'feature-by-dataset signed log2FC matrix after the recorded all/K-of-N/union membership rule; same-omics datasets remain separate columns.',
+        'intersection_feature_selection': 'complete feature-level intersection audit with membership signature, support count, threshold, direction consistency, and retained flag.',
+        'intersection_feature_members': 'long-form per-dataset membership, significance, and signed effect records for retained intersecting features.',
         'omics_summary': 'layer-level QC summary with row counts, candidate counts, significant counts, direction counts, and mapping issue counts.',
         'candidate_followup': 'candidate-level next-step table listing recommended plots, required inputs, interpretation questions, and cautions.',
         'pathway_ready_features': 'feature-level table separating gene-enrichment-ready candidates from metabolite/protein rows that still need curated mapping.',
@@ -2982,6 +3898,9 @@ def _output_file_descriptions():
         'pathway_ranked_genes_rnk': 'two-column RNK text file for preranked GSEA-style workflows.',
         'common_mechanism_table': 'primary import-ready common pathway/mechanism table; each row links a candidate feature to a pathway with omics support, VIP, p/FDR, log2FC, and network columns.',
         'pathway_evidence_matrix': 'one-row-per-pathway matrix with raw per-omics evidence scores and 0-100 within-omics percentiles; direct input for the pathway form of Multi-Omics Evidence Heatmap.',
+        'intersection_pathway_matrix': 'pathway-by-dataset direction matrix after the recorded intersection rule; uses GSEA NES when pathway result files are supplied, otherwise mapped-feature mean log2FC.',
+        'intersection_pathway_selection': 'complete pathway-level intersection audit with membership signature, support count, threshold, direction source, and retained flag.',
+        'intersection_pathway_members': 'long-form per-dataset membership, significance, and signed effect records for retained intersecting pathways.',
         'pathway_priority': 'unique pathway ranking table whose plotting score is the mean priority score across unique mapped candidates; max, median, top-candidate name, feature count, and mechanism score remain available for audit.',
         'pathway_correlation_pairs': 'paired pathway evidence-score table across omics layers; direct input for the pathway form of Omics Correlation Plot.',
         'metabolite_pathway_mapping': 'resolved metabolite-to-KEGG-Compound-to-pathway rows from local annotations or exact-name KEGG REST queries.',
@@ -3252,8 +4171,20 @@ def write_summary_text(output_path, input_overview, integrated_df, standardized_
 
 def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics',
                                       pvalue_threshold=0.05, log2fc_threshold=1.0,
+                                      significance_col='auto', significance_operator='<=',
                                       omics_type_by_file=None, max_network_features=300,
-                                      mapping_file=None):
+                                      mapping_file=None, species='Human',
+                                      pathway_result_files=None,
+                                      pathway_omics_type_by_file=None,
+                                      msea_result_file=None,
+                                      dataset_label_by_file=None,
+                                      pathway_dataset_label_by_file=None,
+                                      intersection_mode='ranked',
+                                      intersection_basis='candidate',
+                                      intersection_min_datasets=None,
+                                      intersection_required_datasets=None,
+                                      pathway_intersection_basis=None,
+                                      pathway_intersection_required_datasets=None):
     if isinstance(file_paths, str):
         file_paths = [p.strip() for p in file_paths.split(';') if p.strip()]
     file_paths = [str(path) for path in (file_paths or []) if str(path).strip()]
@@ -3261,12 +4192,24 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         raise ValueError('Multi-omics integration requires at least two result files.')
     os.makedirs(output_dir, exist_ok=True)
     omics_type_by_file = omics_type_by_file or {}
+    pathway_omics_type_by_file = pathway_omics_type_by_file or {}
+    dataset_label_by_file = dataset_label_by_file or {}
+    pathway_dataset_label_by_file = pathway_dataset_label_by_file or {}
+    intersection_mode = _normalize_intersection_mode(intersection_mode)
+    intersection_basis = _normalize_intersection_basis(intersection_basis)
+    significance_col = _normalize_significance_col(significance_col)
+    significance_operator = _normalize_significance_operator(significance_operator)
+    pathway_intersection_basis = _normalize_intersection_basis(
+        pathway_intersection_basis
+        or ('significant' if pathway_result_files else intersection_basis)
+    )
 
     standardized_tables = []
+    layer_result_tables = {}
     for file_path in file_paths:
         if not os.path.exists(file_path):
             raise ValueError(f'Input file does not exist: {file_path}')
-        df = read_omics_table(file_path)
+        df = read_omics_result_table(file_path)
         requested_omics = omics_type_by_file.get(file_path) or omics_type_by_file.get(os.path.basename(file_path))
         std = standardize_omics_result_table(
             file_path,
@@ -3274,11 +4217,41 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
             omics_type=requested_omics,
             pvalue_threshold=pvalue_threshold,
             log2fc_threshold=log2fc_threshold,
+            significance_col=significance_col,
+            significance_operator=significance_operator,
         )
         standardized_tables.append((file_path, std))
+        if not std.empty:
+            layer = str(std.iloc[0].get('omics_type') or requested_omics or 'unknown_omics')
+            if layer in layer_result_tables:
+                layer_result_tables[layer] = pd.concat(
+                    [layer_result_tables[layer], df], ignore_index=True, sort=False
+                )
+            else:
+                layer_result_tables[layer] = df.copy()
 
     standardized_df = pd.concat([df for _, df in standardized_tables], ignore_index=True) if standardized_tables else pd.DataFrame()
     standardized_df = apply_multiomics_mapping(standardized_df, mapping_file=mapping_file)
+    standardized_df = assign_multiomics_dataset_axes(
+        standardized_df,
+        dataset_label_by_file=dataset_label_by_file,
+    )
+    feature_dataset_universe = (
+        standardized_df.get('dataset_label', pd.Series(dtype=str))
+        .dropna().astype(str).drop_duplicates().tolist()
+    )
+    represented_files = set(
+        standardized_df.get('source_file', pd.Series(dtype=str)).dropna().astype(str)
+    )
+    for file_path in file_paths:
+        if str(file_path) in represented_files:
+            continue
+        missing_label = str(
+            _mapping_value_for_file(dataset_label_by_file, file_path)
+            or os.path.splitext(os.path.basename(str(file_path)))[0]
+        ).strip()
+        if missing_label and missing_label not in feature_dataset_universe:
+            feature_dataset_universe.append(missing_label)
     metabolite_pathway_mapping, metabolite_pathway_audit, metabolite_pathway_lookup = resolve_metabolite_pathways(
         standardized_df,
         output_dir=output_dir,
@@ -3312,7 +4285,27 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
     correlation_summary = build_correlation_pair_summary(correlation_pairs)
     omics_summary = build_omics_layer_summary(standardized_df)
     evidence_matrix = build_multiomics_evidence_matrix(standardized_df, integrated_df)
-    input_overview = build_input_overview(standardized_tables)
+    intersection_evidence_matrix, intersection_feature_selection, intersection_feature_members = (
+        build_multiomics_feature_intersection_tables(
+            standardized_df,
+            intersection_mode=intersection_mode,
+            intersection_basis=intersection_basis,
+            min_support_count=intersection_min_datasets,
+            required_datasets=intersection_required_datasets,
+            dataset_universe=feature_dataset_universe,
+        )
+    )
+    standardized_tables_with_axes = [
+        (
+            path,
+            standardized_df[
+                standardized_df.get('source_file', pd.Series('', index=standardized_df.index)).astype(str)
+                == str(path)
+            ].copy(),
+        )
+        for path, _ in standardized_tables
+    ]
+    input_overview = build_input_overview(standardized_tables_with_axes)
     mapping_issues = build_mapping_issues(standardized_df)
     pathway_ready_features, pathway_ranked_genes = build_multiomics_pathway_ready_outputs(standardized_df, integrated_df)
     common_mechanism_table = build_multiomics_common_mechanism_table(
@@ -3322,16 +4315,95 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         correlation_pairs=correlation_pairs,
         output_dir=output_dir,
         metabolite_pathway_lookup=metabolite_pathway_lookup,
+        species=species,
     )
     pathway_evidence_matrix, pathway_priority, pathway_correlation_pairs = (
         build_multiomics_pathway_plot_tables(common_mechanism_table)
     )
+    intersection_pathway_matrix, intersection_pathway_selection, intersection_pathway_members = (
+        build_multiomics_pathway_intersection_tables(
+            common_mechanism_table,
+            intersection_mode=intersection_mode,
+            intersection_basis=pathway_intersection_basis,
+            min_support_count=intersection_min_datasets,
+            required_datasets=(
+                pathway_intersection_required_datasets
+                if pathway_intersection_required_datasets is not None
+                else intersection_required_datasets
+            ),
+            dataset_universe=feature_dataset_universe,
+        )
+    )
     candidate_followup = build_multiomics_candidate_followup_table(integrated_df, pathway_ready_features)
+
+    # Formal result-layer tests operate only on completed per-omics outputs.
+    # No raw assay matrices are joined or refitted here.
+    from .multiomics_result_analysis import (
+        build_feature_result_analysis_from_standardized,
+        build_pathway_result_analysis,
+    )
+    feature_result_analysis = build_feature_result_analysis_from_standardized(
+        standardized_df,
+        layer_results=layer_result_tables,
+        pvalue_threshold=pvalue_threshold,
+        abs_log2fc_threshold=log2fc_threshold,
+    )
+
+    if isinstance(pathway_result_files, str):
+        pathway_result_files = [
+            path.strip() for path in pathway_result_files.split(';') if path.strip()
+        ]
+    pathway_result_files = [
+        str(path) for path in (pathway_result_files or []) if str(path).strip()
+    ]
+    pathway_layer_results = {}
+    pathway_input_tables = []
+    for pathway_file in pathway_result_files:
+        if not os.path.exists(pathway_file):
+            raise ValueError(f'Pathway result file does not exist: {pathway_file}')
+        pathway_df = read_omics_table(pathway_file)
+        pathway_input_tables.append((pathway_file, pathway_df))
+        layer = (
+            _mapping_value_for_file(pathway_dataset_label_by_file, pathway_file)
+            or pathway_omics_type_by_file.get(pathway_file)
+            or pathway_omics_type_by_file.get(os.path.basename(pathway_file))
+            or canonical_omics_type(file_path=pathway_file, columns=pathway_df.columns)
+        )
+        pathway_layer_results.setdefault(str(layer), []).extend(
+            pathway_df.to_dict(orient='records')
+        )
+    msea_rows = []
+    if msea_result_file:
+        if not os.path.exists(msea_result_file):
+            raise ValueError(f'MSEA result file does not exist: {msea_result_file}')
+        msea_rows = read_omics_table(msea_result_file).to_dict(orient='records')
+    pathway_result_analysis = build_pathway_result_analysis(
+        pathway_layer_results,
+        msea_results=msea_rows,
+        fdr_threshold=pvalue_threshold,
+    ) if pathway_layer_results or msea_rows else {}
+    if pathway_input_tables:
+        (
+            intersection_pathway_matrix,
+            intersection_pathway_selection,
+            intersection_pathway_members,
+        ) = build_multiomics_pathway_result_intersection_tables(
+            pathway_input_tables,
+            dataset_label_by_file=pathway_dataset_label_by_file,
+            intersection_mode=intersection_mode,
+            intersection_basis=pathway_intersection_basis,
+            min_support_count=intersection_min_datasets,
+            required_datasets=pathway_intersection_required_datasets,
+            pvalue_threshold=pvalue_threshold,
+        )
 
     paths = {
         'standardized_results': os.path.join(output_dir, f'{prefix}_standardized_results.csv'),
         'integrated_candidates': os.path.join(output_dir, f'{prefix}_integrated_candidates.csv'),
         'evidence_matrix': os.path.join(output_dir, f'{prefix}_evidence_matrix.csv'),
+        'intersection_evidence_matrix': os.path.join(output_dir, f'{prefix}_feature_intersection_direction_matrix.csv'),
+        'intersection_feature_selection': os.path.join(output_dir, f'{prefix}_feature_intersection_selection.csv'),
+        'intersection_feature_members': os.path.join(output_dir, f'{prefix}_feature_intersection_members.csv'),
         'omics_summary': os.path.join(output_dir, f'{prefix}_omics_summary.csv'),
         'candidate_followup': os.path.join(output_dir, f'{prefix}_candidate_followup_table.csv'),
         'pathway_ready_features': os.path.join(output_dir, f'{prefix}_pathway_ready_features.csv'),
@@ -3339,6 +4411,9 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         'pathway_ranked_genes_rnk': os.path.join(output_dir, f'{prefix}_pathway_ranked_genes.rnk'),
         'common_mechanism_table': os.path.join(output_dir, f'{prefix}_common_mechanism_table.csv'),
         'pathway_evidence_matrix': os.path.join(output_dir, f'{prefix}_pathway_evidence_matrix.csv'),
+        'intersection_pathway_matrix': os.path.join(output_dir, f'{prefix}_pathway_intersection_direction_matrix.csv'),
+        'intersection_pathway_selection': os.path.join(output_dir, f'{prefix}_pathway_intersection_selection.csv'),
+        'intersection_pathway_members': os.path.join(output_dir, f'{prefix}_pathway_intersection_members.csv'),
         'pathway_priority': os.path.join(output_dir, f'{prefix}_pathway_priority.csv'),
         'pathway_correlation_pairs': os.path.join(output_dir, f'{prefix}_pathway_correlation_pairs.csv'),
         'metabolite_pathway_mapping': os.path.join(output_dir, f'{prefix}_metabolite_pathway_mapping.csv'),
@@ -3358,6 +4433,23 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         'summary': os.path.join(output_dir, f'{prefix}_summary.txt'),
         'method_notes': os.path.join(output_dir, f'{prefix}_method_notes.txt'),
     }
+    result_analysis_path_names = {
+        'pairwise_statistics': 'feature_pairwise_statistics',
+        'formal_tests': 'cross_omics_formal_tests',
+        'four_state_matrix': 'feature_four_state_matrix',
+        'state_flow_long': 'feature_four_state_flow_long',
+        'forest_plot_ready': 'feature_forest_plot_ready',
+    }
+    for result_key, file_stem in result_analysis_path_names.items():
+        paths[result_key] = os.path.join(output_dir, f'{prefix}_{file_stem}.csv')
+    for result_key in (
+        'pathway_long_results', 'pathway_overlap_intersections',
+        'pathway_set_sizes', 'pathway_overlap_tests',
+        'pathway_omics_enrichment_matrix', 'multiomics_pathway_summary',
+        'pathway_combined_tests', 'pathway_similarity_edges',
+    ):
+        if pathway_result_analysis:
+            paths[result_key] = os.path.join(output_dir, f'{prefix}_{result_key}.csv')
     figure_plan = build_multiomics_figure_plan(
         paths,
         input_overview,
@@ -3374,17 +4466,37 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         pathway_evidence_matrix=pathway_evidence_matrix,
         pathway_priority=pathway_priority,
         pathway_correlation_pairs=pathway_correlation_pairs,
+        intersection_evidence_matrix=intersection_evidence_matrix,
+        intersection_pathway_matrix=intersection_pathway_matrix,
     )
 
     standardized_df.to_csv(paths['standardized_results'], index=False, encoding='utf-8-sig')
     integrated_df.to_csv(paths['integrated_candidates'], index=False, encoding='utf-8-sig')
     evidence_matrix.to_csv(paths['evidence_matrix'], index=False, encoding='utf-8-sig')
+    intersection_evidence_matrix.to_csv(
+        paths['intersection_evidence_matrix'], index=False, encoding='utf-8-sig'
+    )
+    intersection_feature_selection.to_csv(
+        paths['intersection_feature_selection'], index=False, encoding='utf-8-sig'
+    )
+    intersection_feature_members.to_csv(
+        paths['intersection_feature_members'], index=False, encoding='utf-8-sig'
+    )
     omics_summary.to_csv(paths['omics_summary'], index=False, encoding='utf-8-sig')
     candidate_followup.to_csv(paths['candidate_followup'], index=False, encoding='utf-8-sig')
     pathway_ready_features.to_csv(paths['pathway_ready_features'], index=False, encoding='utf-8-sig')
     pathway_ranked_genes.to_csv(paths['pathway_ranked_genes'], index=False, encoding='utf-8-sig')
     common_mechanism_table.to_csv(paths['common_mechanism_table'], index=False, encoding='utf-8-sig')
     pathway_evidence_matrix.to_csv(paths['pathway_evidence_matrix'], index=False, encoding='utf-8-sig')
+    intersection_pathway_matrix.to_csv(
+        paths['intersection_pathway_matrix'], index=False, encoding='utf-8-sig'
+    )
+    intersection_pathway_selection.to_csv(
+        paths['intersection_pathway_selection'], index=False, encoding='utf-8-sig'
+    )
+    intersection_pathway_members.to_csv(
+        paths['intersection_pathway_members'], index=False, encoding='utf-8-sig'
+    )
     pathway_priority.to_csv(paths['pathway_priority'], index=False, encoding='utf-8-sig')
     pathway_correlation_pairs.to_csv(paths['pathway_correlation_pairs'], index=False, encoding='utf-8-sig')
     metabolite_pathway_mapping.to_csv(paths['metabolite_pathway_mapping'], index=False, encoding='utf-8-sig')
@@ -3405,6 +4517,13 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
     input_overview.to_csv(paths['input_overview'], index=False, encoding='utf-8-sig')
     mapping_issues.to_csv(paths['mapping_issues'], index=False, encoding='utf-8-sig')
     figure_plan.to_csv(paths['figure_plan'], index=False, encoding='utf-8-sig')
+    for result_key in result_analysis_path_names:
+        feature_result_analysis.get(result_key, pd.DataFrame()).to_csv(
+            paths[result_key], index=False, encoding='utf-8-sig'
+        )
+    for result_key, table in pathway_result_analysis.items():
+        if result_key in paths and isinstance(table, pd.DataFrame):
+            table.to_csv(paths[result_key], index=False, encoding='utf-8-sig')
     write_summary_text(paths['summary'], input_overview, integrated_df, standardized_df,
                        pvalue_threshold=pvalue_threshold, log2fc_threshold=log2fc_threshold,
                        mapping_file=mapping_file)
@@ -3436,6 +4555,9 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         'Candidate status is assigned when a feature passes the p/FDR threshold and log2FC threshold, or when the input table already marks it as regulated; metabolome rows with VIP also require VIP>=1.\n'
         'Integrated priority is based on the number of candidate omics layers, the number of significant omics layers, direction consistency, effect size, and p/FDR evidence.\n'
         'The evidence matrix provides one wide row per integrated feature with per-layer log2FC, p/FDR, direction, candidate, and significance flags.\n'
+        f'The dataset-intersection matrices use mode={intersection_mode}, feature basis={intersection_basis}, pathway basis={pathway_intersection_basis}, and minimum datasets={intersection_min_datasets or "not applicable"}.\n'
+        'Dataset labels are independent from omics_type, so multiple comparisons or files from the same omics layer remain separate heatmap columns.\n'
+        'Pathway direction uses GSEA NES when independent pathway result files are supplied; otherwise it is the mean log2FC of unique mapped member features and is labeled accordingly.\n'
         'The candidate follow-up table records the recommended next plots, required input files, interpretation question, and caution for each candidate.\n'
         'The common mechanism table is the primary import-ready pathway/mechanism table; one row links a candidate feature to a pathway with omics support, VIP, p/FDR, log2FC, and network columns.\n'
         'The pathway evidence matrix, pathway priority table, and pathway correlation-pair table are one-pathway-per-row or one-pathway-per-pair derivatives for the same three multi-omics chart styles used at feature level.\n'
@@ -3446,10 +4568,15 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         'KEGG pathway IDs are canonicalized before deduplication and ranking, so kegg:04010, kegg:ko04010, kegg:hsa04010, kegg:map04010, and pathway:04010 are all treated as kegg:04010.\n'
         'KEGG Orthology identifiers such as K03156 are member identifiers, not pathway identifiers; in K03156-ko04010 annotations only ko04010 is used for pathway ranking.\n'
         'The ID mapping template is user-editable and should be filled before claiming exact protein/metabolite/gene equivalence.\n'
+        'Metabolite mappings are annotation-only: measured metabolite/lipid feature keys remain distinct even when multiple rows share a generic HMDB or KEGG Compound target.\n'
         'The pathway-ready feature table and ranked-gene RNK file prepare GO/KEGG/GSEA follow-up without running enrichment automatically.\n'
         'The figure plan records which result file supports each downstream plot and what question that plot answers.\n'
         'The UpSet-style intersection table records exact set signatures and intersection sizes for cases where more than three candidate sets are useful.\n'
         'The correlation-pair table records pairwise log2FC values for features observed in at least two omics layers, so Omics Correlation Plot can inspect direction concordance and effect-size agreement.\n'
+        'Feature overlap is formally tested with a one-sided Fisher exact test, effect concordance with Spearman correlation, and significant-feature direction concordance with a one-sided binomial test.\n'
+        'Cross-omics feature test p-values are adjusted both within test family and globally across the exported formal-test table.\n'
+        'The four-state table explicitly separates up_significant, down_significant, up_nonsignificant, and down_nonsignificant; missing and exact-zero effects remain explicit rather than being forced into a direction.\n'
+        'When independent pathway result files are supplied, pathway overlap uses Fisher testing and pathway p-values are combined with Fisher and signed Stouffer methods, followed by multiple-testing correction.\n'
         'Automatic metabolite pathway lookup does not assert metabolite-to-gene equivalence. Use a curated mapping table when an exact protein/metabolite/gene relationship is required.\n'
             f'User-provided mapping file: {mapping_file or "not provided"}\n'
         )
@@ -3464,11 +4591,109 @@ def integrate_multiomics_result_files(file_paths, output_dir, prefix='multiomics
         'candidate_followup': candidate_followup,
         'common_mechanism_table': common_mechanism_table,
         'pathway_evidence_matrix': pathway_evidence_matrix,
+        'intersection_evidence_matrix': intersection_evidence_matrix,
+        'intersection_feature_selection': intersection_feature_selection,
+        'intersection_feature_members': intersection_feature_members,
+        'intersection_pathway_matrix': intersection_pathway_matrix,
+        'intersection_pathway_selection': intersection_pathway_selection,
+        'intersection_pathway_members': intersection_pathway_members,
         'pathway_priority': pathway_priority,
         'pathway_correlation_pairs': pathway_correlation_pairs,
         'metabolite_pathway_mapping': metabolite_pathway_mapping,
         'metabolite_pathway_query_audit': metabolite_pathway_audit,
         'pathway_ready_features': pathway_ready_features,
         'pathway_ranked_genes': pathway_ranked_genes,
+        'feature_result_analysis': feature_result_analysis,
+        'pathway_result_analysis': pathway_result_analysis,
         'top_candidates': integrated_df.head(20).copy(),
+    }
+
+
+def integrate_multi_dataset_intersection_files(
+        file_paths, output_dir, prefix='multi_dataset_intersection', *,
+        pvalue_threshold=0.05, significance_col='auto',
+        significance_operator='<=', log2fc_threshold=0.0,
+        dataset_label_by_file=None, omics_type_by_file=None,
+        intersection_mode='all', intersection_basis='significant',
+        intersection_min_datasets=None, intersection_required_datasets=None):
+    """Fast result-table-only path for cross-dataset gene intersections.
+
+    This deliberately skips pathway mapping, candidate networks, enrichment,
+    and the general multi-omics report bundle. It is used when the request is
+    limited to UpSet/intersection heatmaps from already-computed differential
+    result tables.
+    """
+
+    if isinstance(file_paths, str):
+        file_paths = [path.strip() for path in file_paths.split(';') if path.strip()]
+    file_paths = [str(path) for path in (file_paths or []) if str(path).strip()]
+    if len(file_paths) < 2:
+        raise ValueError('Dataset intersection requires at least two result files.')
+    os.makedirs(output_dir, exist_ok=True)
+    dataset_label_by_file = dataset_label_by_file or {}
+    omics_type_by_file = omics_type_by_file or {}
+    standardized_tables = []
+    dataset_universe = []
+    for file_path in file_paths:
+        if not os.path.isfile(file_path):
+            raise ValueError(f'Input file does not exist: {file_path}')
+        frame = read_omics_result_table(file_path)
+        standardized = standardize_omics_result_table(
+            file_path,
+            df=frame,
+            omics_type=_mapping_value_for_file(omics_type_by_file, file_path),
+            pvalue_threshold=pvalue_threshold,
+            log2fc_threshold=log2fc_threshold,
+            significance_col=significance_col,
+            significance_operator=significance_operator,
+        )
+        standardized_tables.append(standardized)
+        label = str(
+            _mapping_value_for_file(dataset_label_by_file, file_path)
+            or os.path.splitext(os.path.basename(file_path))[0]
+        ).strip()
+        if label and label not in dataset_universe:
+            dataset_universe.append(label)
+    standardized_df = (
+        pd.concat(standardized_tables, ignore_index=True, sort=False)
+        if standardized_tables else pd.DataFrame()
+    )
+    standardized_df = assign_multiomics_dataset_axes(
+        standardized_df,
+        dataset_label_by_file=dataset_label_by_file,
+    )
+    matrix, selection, members = build_multiomics_feature_intersection_tables(
+        standardized_df,
+        intersection_mode=intersection_mode,
+        intersection_basis=intersection_basis,
+        min_support_count=intersection_min_datasets,
+        required_datasets=intersection_required_datasets,
+        dataset_universe=dataset_universe,
+    )
+    paths = {
+        'standardized_results': os.path.join(
+            output_dir, f'{prefix}_standardized_results.csv'
+        ),
+        'intersection_evidence_matrix': os.path.join(
+            output_dir, f'{prefix}_feature_intersection_direction_matrix.csv'
+        ),
+        'intersection_feature_selection': os.path.join(
+            output_dir, f'{prefix}_feature_intersection_selection.csv'
+        ),
+        'intersection_feature_members': os.path.join(
+            output_dir, f'{prefix}_feature_intersection_members.csv'
+        ),
+    }
+    standardized_df.to_csv(paths['standardized_results'], index=False, encoding='utf-8-sig')
+    matrix.to_csv(paths['intersection_evidence_matrix'], index=False, encoding='utf-8-sig')
+    selection.to_csv(paths['intersection_feature_selection'], index=False, encoding='utf-8-sig')
+    members.to_csv(paths['intersection_feature_members'], index=False, encoding='utf-8-sig')
+    return {
+        'files': paths,
+        'standardized_rows': int(len(standardized_df)),
+        'integrated_features': int(len(selection)),
+        'intersection_evidence_matrix': matrix,
+        'intersection_feature_selection': selection,
+        'intersection_feature_members': members,
+        'intersection_pathway_matrix': pd.DataFrame(),
     }

@@ -15,6 +15,29 @@ import re
 from contextlib import contextmanager
 from adjustText import adjust_text
 
+try:
+    from .ppi import (
+        PPIQueryError,
+        DEFAULT_MAX_NETWORK_EDGES,
+        DEFAULT_MAX_NETWORK_NODES,
+        STRING_DEFAULT_API_BASE,
+        STRING_MAPPING_COLUMNS,
+        normalize_protein_identifiers,
+        query_string_ppi_network,
+        validate_ppi_network_size,
+    )
+except ImportError:  # Support the application's standalone function-path import.
+    from ppi import (
+        PPIQueryError,
+        DEFAULT_MAX_NETWORK_EDGES,
+        DEFAULT_MAX_NETWORK_NODES,
+        STRING_DEFAULT_API_BASE,
+        STRING_MAPPING_COLUMNS,
+        normalize_protein_identifiers,
+        query_string_ppi_network,
+        validate_ppi_network_size,
+    )
+
 
 _EDITABLE_TEXT_VECTOR_RCPARAMS = {
     'pdf.fonttype': 42,
@@ -801,7 +824,17 @@ def _normalize_top_rank_metric(rank_by):
     value = str(rank_by or 'log2fc').strip().lower().replace(' ', '').replace('_', '')
     if value in {'padj', 'adjustedp', 'adjustedpvalue', 'fdr', 'qvalue'}:
         return 'padj'
+    if value in {'p', 'pval', 'pvalue', 'rawp', 'rawpvalue', 'nominalp', 'nominalpvalue'}:
+        return 'pvalue'
     return 'log2fc'
+
+
+def _normalize_volcano_significance_column(significance_col):
+    """Return the canonical raw or adjusted p-value column for volcano plots."""
+    value = str(significance_col or 'padj').strip().lower().replace(' ', '').replace('_', '')
+    if value in {'p', 'pval', 'pvalue', 'rawp', 'rawpvalue', 'nominalp', 'nominalpvalue'}:
+        return 'pvalue'
+    return 'padj'
 
 
 def _normalize_both_top_mode(both_top_mode):
@@ -818,7 +851,7 @@ def _normalize_both_top_mode(both_top_mode):
 def _select_top_ranked_rows(
         df, top_n, regulation_type='Both', rank_by='log2fc',
         both_top_mode='overall'):
-    """Select Top N rows by effect size or adjusted p-value.
+    """Select Top N rows by effect size, adjusted p-value, or raw p-value.
 
     ``overall`` keeps the historical Both behavior: N rows total across both
     directions. ``per_direction`` returns up to N positive and N negative rows.
@@ -834,7 +867,7 @@ def _select_top_ranked_rows(
         return df.iloc[0:0].copy()
 
     metric = _normalize_top_rank_metric(rank_by)
-    if metric == 'padj' and 'padj' not in df.columns:
+    if metric in {'padj', 'pvalue'} and metric not in df.columns:
         metric = 'log2fc'
 
     work = df.copy()
@@ -845,9 +878,15 @@ def _select_top_ranked_rows(
         pd.to_numeric(work['padj'], errors='coerce')
         if 'padj' in work.columns else np.nan
     )
+    work['_top_pvalue'] = (
+        pd.to_numeric(work['pvalue'], errors='coerce')
+        if 'pvalue' in work.columns else np.nan
+    )
     work = work[np.isfinite(work['_top_log2fc'])]
     if metric == 'padj':
         work = work[np.isfinite(work['_top_padj'])]
+    elif metric == 'pvalue':
+        work = work[np.isfinite(work['_top_pvalue'])]
     if work.empty:
         return df.iloc[0:0].copy()
 
@@ -857,6 +896,12 @@ def _select_top_ranked_rows(
         if metric == 'padj':
             ranked = subset.sort_values(
                 ['_top_padj', '_top_effect', '_top_position'],
+                ascending=[True, False, True],
+                kind='mergesort',
+            )
+        elif metric == 'pvalue':
+            ranked = subset.sort_values(
+                ['_top_pvalue', '_top_effect', '_top_position'],
                 ascending=[True, False, True],
                 kind='mergesort',
             )
@@ -1060,28 +1105,36 @@ def _annotate_gene_padj(ax, padj, fontsize=10):
     return text
 
 
-def _volcano_category_for_row(row, pvalue_threshold, log2fc_threshold):
-    """Classify one volcano point by adjusted p-value and log2FC thresholds."""
+def _volcano_category_for_row(
+        row, pvalue_threshold, log2fc_threshold, significance_col='padj'):
+    """Classify one volcano point by the selected significance metric and log2FC."""
     try:
-        padj = float(row.get('padj', np.nan))
+        significance = float(row.get(significance_col, np.nan))
         log2fc = float(row.get('log2fc', np.nan))
     except Exception:
         return 'not_significant'
-    if not (np.isfinite(padj) and np.isfinite(log2fc)):
+    if not (np.isfinite(significance) and np.isfinite(log2fc)):
         return 'not_significant'
-    if padj < pvalue_threshold and log2fc > log2fc_threshold:
+    if significance < pvalue_threshold and log2fc > log2fc_threshold:
         return 'up_regulated'
-    if padj < pvalue_threshold and log2fc < -log2fc_threshold:
+    if significance < pvalue_threshold and log2fc < -log2fc_threshold:
         return 'down_regulated'
     return 'not_significant'
 
 
-def _assign_volcano_categories(df, pvalue_threshold, log2fc_threshold):
+def _assign_volcano_categories(
+        df, pvalue_threshold, log2fc_threshold, significance_col='padj'):
     """Assign volcano regulation categories in place and return the DataFrame."""
     df['category'] = 'not_significant'
-    up_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] > log2fc_threshold)
+    up_mask = (
+        (df[significance_col] < pvalue_threshold)
+        & (df['log2fc'] > log2fc_threshold)
+    )
     df.loc[up_mask, 'category'] = 'up_regulated'
-    down_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] < -log2fc_threshold)
+    down_mask = (
+        (df[significance_col] < pvalue_threshold)
+        & (df['log2fc'] < -log2fc_threshold)
+    )
     df.loc[down_mask, 'category'] = 'down_regulated'
     return df
 
@@ -1125,18 +1178,23 @@ def _volcano_color_for_category(category, up_color, down_color, ns_color='#66666
 
 
 def _volcano_color_for_row(row, pvalue_threshold, log2fc_threshold, up_color, down_color,
-                           ns_color='#666666', selected=False):
-    category = _volcano_category_for_row(row, pvalue_threshold, log2fc_threshold)
+                           ns_color='#666666', selected=False, significance_col='padj'):
+    category = _volcano_category_for_row(
+        row, pvalue_threshold, log2fc_threshold, significance_col=significance_col
+    )
     return _volcano_color_for_category(category, up_color, down_color, ns_color, selected=selected)
 
 
 def _scatter_volcano_categories(ax, df, pvalue_threshold, log2fc_threshold,
                                 up_color, down_color, ns_color='#CCCCCC',
-                                point_size=30, alpha=0.62, label_counts=True):
+                                point_size=30, alpha=0.62, label_counts=True,
+                                significance_col='padj', y_col='-log10_padj'):
     """Draw not-significant, down-regulated, and up-regulated points as separate layers."""
     if df is None or getattr(df, 'empty', True):
         return
-    _assign_volcano_categories(df, pvalue_threshold, log2fc_threshold)
+    _assign_volcano_categories(
+        df, pvalue_threshold, log2fc_threshold, significance_col=significance_col
+    )
     colors = _volcano_base_colors(up_color, down_color, ns_color)
     labels = {
         'not_significant': 'Not Significant',
@@ -1155,7 +1213,7 @@ def _scatter_volcano_categories(ax, df, pvalue_threshold, log2fc_threshold,
         point_alpha = min(float(alpha or 0.62), 0.50) if category == 'not_significant' else alpha
         ax.scatter(
             subset['log2fc'],
-            subset['-log10_padj'],
+            subset[y_col],
             c=colors[category],
             alpha=point_alpha,
             s=point_size,
@@ -2005,7 +2063,7 @@ def plot_two_group_comparison_heatmap(
     top_n: int - Number of top differential genes to display
     use_seaborn_clustering: bool - Whether to use seaborn's built-in clustering
     regulation_type: str - Regulation type filter: 'Up-regulated', 'Down-regulated', 'Both', or None
-    rank_by: str - Top N ranking metric: 'log2fc' or 'padj'
+    rank_by: str - Top N ranking metric: 'log2fc', 'padj', or 'pvalue'
     both_top_mode: str - Both selection: 'overall' or 'per_direction'
     col_cluster_mode: str - Column clustering mode: 'none', 'all', or 'within_group'
     
@@ -2086,6 +2144,7 @@ def plot_two_group_comparison_heatmap(
 
     ranking_df = pd.DataFrame({
         'log2fc': diff_direction,
+        'pvalue': raw_pvalues,
         'padj': adjusted_pvalues,
     })
     regulation = regulation_type or 'Both'
@@ -4060,6 +4119,156 @@ def _node_name_looks_like_pathway_or_term(node):
     return False
 
 
+def _normalize_four_method_ppi_query_mode(value):
+    """Normalize boolean/string controls without silently enabling network access."""
+    if isinstance(value, bool):
+        return 'always' if value else 'never'
+    mode = str(value or 'never').strip().lower().replace('-', '_').replace(' ', '_')
+    if mode in {'true', 'yes', 'on', 'query', 'string', 'always'}:
+        return 'always'
+    if mode in {'auto', 'automatic', 'when_needed'}:
+        return 'auto'
+    if mode in {'false', 'no', 'off', 'never', 'provided_edges'}:
+        return 'never'
+    raise ValueError("ppi_query must be false/never, true/always, or 'auto'.")
+
+
+def _four_method_input_semantics(edge_data, source_col=None, target_col=None, gene_col=None):
+    """Classify whether input already contains usable protein-protein edges."""
+    df = pd.DataFrame(edge_data).copy()
+    if df.empty:
+        return 'empty'
+    detected_source, detected_target = _detect_edge_columns(df, source_col, target_col)
+    detected_gene = _first_matching_column(df, [
+        gene_col, 'gene_name', 'gene', 'symbol', 'gene_symbol', 'protein',
+        'protein_name', 'uniprot', 'preferred_name', 'representative_feature',
+        'feature_name', 'feature_id', 'feature_key',
+    ])
+    pathway_col = _first_matching_column(df, ['pathway', 'pathways', 'term', 'pathway_name'])
+    if detected_gene and pathway_col and detected_gene != pathway_col:
+        return 'gene_pathway_membership'
+    if detected_source is None or detected_target is None:
+        return 'gene_or_protein_list'
+
+    semantic_cols = [
+        _first_matching_column(df, ['relation', 'interaction']),
+        _first_matching_column(df, ['evidence_type', 'edge_type', 'network_type']),
+    ]
+    semantic_values = set()
+    for col in [value for value in semantic_cols if value]:
+        semantic_values.update(
+            df[col].fillna('').astype(str).str.strip().str.lower().tolist()
+        )
+    non_ppi_relations = {
+        'shared_pathway_membership', 'gene_gene_shared_pathway',
+        'multiomics_support', 'raw_matrix_multiomics_support',
+        'feature_status', 'candidate_support',
+    }
+    if semantic_values & non_ppi_relations:
+        return 'annotated_non_ppi_edges'
+
+    source_type_col = _first_matching_column(df, ['source_type', 'from_type'])
+    target_type_col = _first_matching_column(df, ['target_type', 'to_type'])
+    if source_type_col or target_type_col:
+        endpoint_types = set()
+        for col in [value for value in (source_type_col, target_type_col) if value]:
+            endpoint_types.update(
+                df[col].fillna('').astype(str).str.strip().str.lower().tolist()
+            )
+        endpoint_types.discard('')
+        allowed_types = {'gene', 'protein', 'gene/target'}
+        if endpoint_types and not endpoint_types.issubset(allowed_types):
+            return 'annotated_non_ppi_edges'
+    return 'provided_gene_protein_edges'
+
+
+def _extract_four_method_ppi_query_identifiers(
+        edge_data, source_col=None, target_col=None, gene_col=None,
+        pathway_filter=None, pathway_match='contains', gene_filter=None):
+    """Extract query proteins while applying selectors before remote PPI retrieval."""
+    df = pd.DataFrame(edge_data).copy()
+    if df.empty:
+        raise ValueError('Four-Method Hub Network requires a non-empty input table.')
+
+    detected_source, detected_target = _detect_edge_columns(df, source_col, target_col)
+    detected_gene = _first_matching_column(df, [
+        gene_col, 'gene_name', 'gene', 'symbol', 'gene_symbol', 'protein',
+        'protein_name', 'uniprot', 'preferred_name', 'representative_feature',
+        'feature_name', 'feature_id', 'feature_key',
+    ])
+    pathway_col = _first_matching_column(df, ['pathway', 'pathways', 'term', 'pathway_name'])
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
+    if pathway_queries:
+        if pathway_col is None:
+            raise ValueError(
+                'Target pathways require a pathway/term column before STRING PPI querying.'
+            )
+        pathway_mask = df[pathway_col].map(
+            lambda value: pathway_value_matches(value, pathway_queries, match_mode=pathway_match)
+        )
+        df = df.loc[pathway_mask].copy()
+        if df.empty:
+            raise ValueError('No input rows matched the requested pathway selector before STRING PPI querying.')
+
+    source_type_col = _first_matching_column(df, ['source_type', 'from_type'])
+    target_type_col = _first_matching_column(df, ['target_type', 'to_type'])
+    gene_types = {'gene', 'protein', 'feature', 'candidate_feature', 'gene/target'}
+    values = []
+    if detected_gene and (detected_target is None or pathway_col is not None):
+        values.extend(df[detected_gene].tolist())
+    elif detected_source and detected_target:
+        if source_type_col or target_type_col:
+            for _, row in df.iterrows():
+                source_type = str(row.get(source_type_col, '') if source_type_col else '').strip().lower()
+                target_type = str(row.get(target_type_col, '') if target_type_col else '').strip().lower()
+                if not source_type or source_type in gene_types:
+                    values.append(row.get(detected_source, ''))
+                if not target_type or target_type in gene_types:
+                    values.append(row.get(detected_target, ''))
+        else:
+            values.extend(df[detected_source].tolist())
+            values.extend(df[detected_target].tolist())
+    elif detected_gene:
+        values.extend(df[detected_gene].tolist())
+    elif len(df.columns) == 1:
+        values.extend(df.iloc[:, 0].tolist())
+    else:
+        raise ValueError(
+            'Could not detect a gene/protein column for STRING PPI querying. Set gene_col explicitly.'
+        )
+
+    identifiers = normalize_protein_identifiers(values)
+    gene_queries = _parse_gene_filter_queries(gene_filter)
+    if gene_queries:
+        allowed = {str(value).strip().casefold() for value in gene_queries}
+        identifiers = [value for value in identifiers if value.casefold() in allowed]
+    if len(identifiers) < 2:
+        raise ValueError(
+            'At least two unique gene/protein identifiers must remain after Four-Method selectors.'
+        )
+
+    matched_pathways = []
+    if pathway_col:
+        for value in df[pathway_col].dropna().astype(str):
+            for part in re.split(r'[;|\r\n]+', value):
+                part = part.strip()
+                if part and part.lower() not in ('nan', 'none') and part not in matched_pathways:
+                    matched_pathways.append(part)
+    audit = {
+        'pathway_filter_queries': pathway_queries,
+        'pathway_match_mode': str(pathway_match or 'contains').strip().lower(),
+        'gene_filter_queries': gene_queries,
+        'gene_match_mode': 'exact_case_insensitive',
+        'matched_pathways': matched_pathways,
+        'matched_genes': identifiers,
+        'filtered_input_rows': int(len(df)),
+        'input_kind': _four_method_input_semantics(
+            df, source_col=source_col, target_col=target_col, gene_col=gene_col
+        ),
+    }
+    return identifiers, audit
+
+
 def _prepare_four_method_hub_gene_edges(edge_data, source_col=None, target_col=None, weight_col=None):
     """Prepare a gene-gene edge table for hub-gene ranking, excluding pathway/term nodes."""
     graph, edge_df, source_col, target_col, weight_col = _build_graph_from_edge_table(
@@ -4083,8 +4292,13 @@ def _prepare_four_method_hub_gene_edges(edge_data, source_col=None, target_col=N
     target_type_col = _first_matching_column(edge_df, ['target_type', 'to_type'])
     source_function_col = _first_matching_column(edge_df, ['source_function', 'source_category', 'from_function', 'from_category'])
     target_function_col = _first_matching_column(edge_df, ['target_function', 'target_category', 'to_function', 'to_category'])
-    gene_types = {'gene', 'protein', 'feature', 'candidate_feature', 'gene/target'}
-    non_gene_types = {'pathway', 'term', 'go', 'disease', 'function', 'change_status', 'multiomics_priority'}
+    gene_types = {'gene', 'protein', 'gene/target'}
+    non_gene_types = {
+        'pathway', 'term', 'go', 'disease', 'function', 'change_status',
+        'multiomics_priority', 'omics', 'omics_layer', 'dataset', 'group',
+        'condition', 'state', 'sample', 'feature_status', 'feature',
+        'candidate_feature', 'metabolite', 'compound',
+    }
     node_type_votes = {}
 
     def remember_type(node, value):
@@ -4138,6 +4352,137 @@ def _prepare_four_method_hub_gene_edges(edge_data, source_col=None, target_col=N
     return graph, edge_df, source_col, target_col, weight_col
 
 
+def _filter_four_method_hub_input(edge_data, source_col=None, target_col=None,
+                                  pathway_filter=None, pathway_match='contains',
+                                  gene_filter=None):
+    """Apply strict pathway/gene selectors before four-method hub scoring.
+
+    Gene-pathway membership tables are filtered before they are projected to
+    gene-gene edges. For an existing gene-gene edge table, both endpoints must
+    be selected. A pathway selector therefore requires a pathway/term column,
+    or explicit source/target node-type columns describing membership rows.
+    """
+    edge_df = pd.DataFrame(edge_data).copy()
+    if edge_df.empty:
+        raise ValueError('Four-Method Hub Network requires a non-empty edge table.')
+
+    pathway_queries = _parse_pathway_filter_queries(pathway_filter)
+    gene_queries = _parse_gene_filter_queries(gene_filter)
+    detected_source, detected_target = _detect_edge_columns(
+        edge_df, source_col=source_col, target_col=target_col
+    )
+    gene_col = _first_matching_column(edge_df, ['gene_name', 'gene', 'source_gene'])
+    pathway_col = _first_matching_column(edge_df, ['pathway', 'pathways', 'term', 'pathway_name'])
+    source_type_col = _first_matching_column(edge_df, ['source_type', 'from_type'])
+    target_type_col = _first_matching_column(edge_df, ['target_type', 'to_type'])
+
+    typed_membership = False
+    if detected_source and detected_target and source_type_col and target_type_col:
+        source_types = set(edge_df[source_type_col].fillna('').astype(str).str.strip().str.lower())
+        target_types = set(edge_df[target_type_col].fillna('').astype(str).str.strip().str.lower())
+        typed_membership = (
+            ('pathway' in source_types and bool(target_types & {'gene', 'protein', 'feature', 'candidate_feature'}))
+            or ('pathway' in target_types and bool(source_types & {'gene', 'protein', 'feature', 'candidate_feature'}))
+        )
+
+    def _row_pathway_value(row):
+        if pathway_col:
+            return row.get(pathway_col, '')
+        if not typed_membership:
+            return ''
+        if str(row.get(source_type_col, '')).strip().lower() == 'pathway':
+            return row.get(detected_source, '')
+        if str(row.get(target_type_col, '')).strip().lower() == 'pathway':
+            return row.get(detected_target, '')
+        return ''
+
+    def _row_gene_values(row):
+        if gene_col and pathway_col:
+            return [row.get(gene_col, '')]
+        if typed_membership:
+            values = []
+            if str(row.get(source_type_col, '')).strip().lower() in {'gene', 'protein', 'feature', 'candidate_feature'}:
+                values.append(row.get(detected_source, ''))
+            if str(row.get(target_type_col, '')).strip().lower() in {'gene', 'protein', 'feature', 'candidate_feature'}:
+                values.append(row.get(detected_target, ''))
+            return values
+        if detected_source and detected_target:
+            return [row.get(detected_source, ''), row.get(detected_target, '')]
+        return []
+
+    if pathway_queries:
+        if pathway_col is None and not typed_membership:
+            raise ValueError(
+                'Target pathways require a pathway/term column or typed gene-pathway membership rows. '
+                'A pathway selector cannot be applied to an unannotated PPI-only edge table.'
+            )
+        pathway_mask = edge_df.apply(
+            lambda row: pathway_value_matches(
+                _row_pathway_value(row), pathway_queries, match_mode=pathway_match
+            ),
+            axis=1,
+        )
+        edge_df = edge_df.loc[pathway_mask].copy()
+
+    if gene_queries and not edge_df.empty:
+        gene_query_keys = {str(query).strip().casefold() for query in gene_queries}
+
+        def _gene_selected(value):
+            return str(value or '').strip().casefold() in gene_query_keys
+
+        if (gene_col and pathway_col) or typed_membership:
+            gene_mask = edge_df.apply(
+                lambda row: any(_gene_selected(value) for value in _row_gene_values(row)),
+                axis=1,
+            )
+        else:
+            if detected_source is None or detected_target is None:
+                raise ValueError('Target genes require detectable source and target columns.')
+            gene_mask = (
+                edge_df[detected_source].map(_gene_selected)
+                & edge_df[detected_target].map(_gene_selected)
+            )
+        edge_df = edge_df.loc[gene_mask].copy()
+
+    if edge_df.empty:
+        requested = []
+        if pathway_queries:
+            requested.append('pathways=' + ', '.join(pathway_queries))
+        if gene_queries:
+            requested.append('genes=' + ', '.join(gene_queries))
+        raise ValueError(
+            'No Four-Method Hub Network rows matched the requested selectors'
+            + (f" ({'; '.join(requested)})" if requested else '')
+            + '.'
+        )
+
+    matched_pathways = []
+    matched_genes = []
+    for _, row in edge_df.iterrows():
+        pathway_value = str(_row_pathway_value(row) or '').strip()
+        if pathway_value and pathway_value.lower() not in ('nan', 'none'):
+            for value in re.split(r'[;|\r\n]+', pathway_value):
+                value = value.strip()
+                if value and value not in matched_pathways:
+                    matched_pathways.append(value)
+        for gene_value in _row_gene_values(row):
+            gene_value = str(gene_value or '').strip()
+            if gene_value and gene_value.lower() not in ('nan', 'none') and gene_value not in matched_genes:
+                matched_genes.append(gene_value)
+
+    audit = {
+        'pathway_filter_queries': pathway_queries,
+        'pathway_match_mode': str(pathway_match or 'contains').strip().lower(),
+        'gene_filter_queries': gene_queries,
+        'gene_match_mode': 'exact_case_insensitive',
+        'matched_pathways': matched_pathways,
+        'matched_genes': matched_genes,
+        'filtered_input_rows': int(len(edge_df)),
+        'input_kind': 'gene_pathway_membership' if (gene_col and pathway_col) or typed_membership else 'gene_gene_edges',
+    }
+    return edge_df, audit
+
+
 def plot_functional_evidence_network(edge_data, node_data=None, output_path=None,
                                      source_col=None, target_col=None, weight_col=None,
                                      evidence_col=None, node_col=None, function_col=None,
@@ -4147,7 +4492,7 @@ def plot_functional_evidence_network(edge_data, node_data=None, output_path=None
                                      legend_fontsize=9, edge_width=1.0,
                                      prefer_cytoscape=True, cytoscape_base_url=None,
                                      show_label_connectors=True,
-                                     label_connector_color='#8C98A4'):
+                                     label_connector_color='#8C98A4', dpi=300):
     """Draw a GeneMANIA-style functional/evidence network with colored edge types."""
     key_set = set()
     if key_genes is not None:
@@ -4426,7 +4771,10 @@ def plot_functional_evidence_network(edge_data, node_data=None, output_path=None
         )
         fig._cytoscape_used = saved_by_cytoscape
         if not saved_by_cytoscape:
-            _save_publication_figure(fig, output_path, preferred_dpi=1200, bbox_inches='tight', pad_inches=0.3)
+            _save_publication_figure(
+                fig, output_path, preferred_dpi=max(72, int(dpi or 300)),
+                bbox_inches='tight', pad_inches=0.3,
+            )
     return fig
 
 
@@ -4437,19 +4785,130 @@ def plot_four_method_hub_network(edge_data, output_path=None,
                                  node_label_fontsize=7, title_fontsize=14,
                                  legend_fontsize=8, edge_width=0.8,
                                  show_label_connectors=True,
-                                 label_connector_color='#8C98A4'):
+                                 label_connector_color='#8C98A4',
+                                 pathway_filter=None, pathway_match='contains',
+                                 gene_filter=None, dpi=300,
+                                 ppi_query=False, gene_col=None,
+                                 ppi_source='STRING', ppi_species='Human',
+                                 ppi_required_score=400,
+                                 ppi_network_type='physical', ppi_add_nodes=0,
+                                 ppi_api_base=STRING_DEFAULT_API_BASE,
+                                 ppi_timeout=60.0,
+                                 ppi_large_list_mode='auto',
+                                 ppi_max_identifiers=0,
+                                 ppi_max_online_identifiers=2000,
+                                 ppi_max_network_nodes=DEFAULT_MAX_NETWORK_NODES,
+                                 ppi_max_network_edges=DEFAULT_MAX_NETWORK_EDGES,
+                                 ppi_bulk_cache_dir=None,
+                                 score_all_nodes=True,
+                                 layout_version='expanded_v2',
+                                 ppi_rate_limit_seconds=1.0,
+                                 ppi_session=None, ppi_sleep_fn=None):
     """Draw a paper-style Degree/EPC/MCC/MNC hub-gene screening panel."""
-    graph, edge_df, source_col, target_col, weight_col = _prepare_four_method_hub_gene_edges(
-        edge_data, source_col=source_col, target_col=target_col, weight_col=weight_col
+    top_n = max(1, int(top_n or 80))
+    hub_top_n = max(1, int(hub_top_n or 10))
+    requested_layout_version = str(layout_version or 'expanded_v2').strip().lower().replace('-', '_')
+    if requested_layout_version in ('default', 'expanded', 'spacious', 'spacious_v2'):
+        requested_layout_version = 'expanded_v2'
+    if requested_layout_version != 'expanded_v2':
+        raise ValueError("Four-Method layout_version currently supports only 'expanded_v2'.")
+    query_mode = _normalize_four_method_ppi_query_mode(ppi_query)
+    input_semantics = _four_method_input_semantics(
+        edge_data, source_col=source_col, target_col=target_col, gene_col=gene_col
     )
+    should_query_ppi = query_mode == 'always' or (
+        query_mode == 'auto' and input_semantics != 'provided_gene_protein_edges'
+    )
+    ppi_result = None
+    if should_query_ppi:
+        if str(ppi_source or 'STRING').strip().upper() != 'STRING':
+            raise ValueError("Four-Method PPI querying currently supports ppi_source='STRING'.")
+        query_identifiers, filter_audit = _extract_four_method_ppi_query_identifiers(
+            edge_data,
+            source_col=source_col,
+            target_col=target_col,
+            gene_col=gene_col,
+            pathway_filter=pathway_filter,
+            pathway_match=pathway_match,
+            gene_filter=gene_filter,
+        )
+        query_kwargs = {
+            'species': ppi_species,
+            'required_score': ppi_required_score,
+            'network_type': ppi_network_type,
+            'add_nodes': ppi_add_nodes,
+            'api_base': ppi_api_base,
+            'timeout': ppi_timeout,
+            'large_list_mode': ppi_large_list_mode,
+            'max_identifiers': ppi_max_identifiers,
+            'max_online_identifiers': ppi_max_online_identifiers,
+            'max_network_nodes': ppi_max_network_nodes,
+            'max_network_edges': ppi_max_network_edges,
+            'bulk_cache_dir': ppi_bulk_cache_dir,
+            'rate_limit_seconds': ppi_rate_limit_seconds,
+            'session': ppi_session,
+        }
+        if ppi_sleep_fn is not None:
+            query_kwargs['sleep_fn'] = ppi_sleep_fn
+        try:
+            ppi_result = query_string_ppi_network(query_identifiers, **query_kwargs)
+        except PPIQueryError as exc:
+            raise ValueError(f'STRING PPI query failed [{exc.code}]: {exc}') from exc
+        filtered_input = ppi_result.edges
+        source_col = 'source'
+        target_col = 'target'
+        weight_col = 'combined_score'
+        filter_audit.update({
+            'ppi_query_mode': query_mode,
+            'ppi_source': 'STRING',
+            'ppi_input_semantics': input_semantics,
+            'ppi_query_performed': True,
+            'ppi_query_identifier_count': len(query_identifiers),
+        })
+    else:
+        filtered_input, filter_audit = _filter_four_method_hub_input(
+            edge_data,
+            source_col=source_col,
+            target_col=target_col,
+            pathway_filter=pathway_filter,
+            pathway_match=pathway_match,
+            gene_filter=gene_filter,
+        )
+        filter_audit.update({
+            'ppi_query_mode': query_mode,
+            'ppi_source': 'provided_edge_table',
+            'ppi_input_semantics': input_semantics,
+            'ppi_query_performed': False,
+        })
+    graph, edge_df, source_col, target_col, weight_col = _prepare_four_method_hub_gene_edges(
+        filtered_input, source_col=source_col, target_col=target_col, weight_col=weight_col
+    )
+    try:
+        network_limits = validate_ppi_network_size(
+            graph.number_of_nodes(),
+            graph.number_of_edges(),
+            max_network_nodes=ppi_max_network_nodes,
+            max_network_edges=ppi_max_network_edges,
+            stage='Four-Method topology scoring',
+        )
+    except PPIQueryError as exc:
+        raise ValueError(f'Four-Method network guard failed [{exc.code}]: {exc}') from exc
+    filter_audit.update({
+        'ppi_identifier_limit': max(0, int(ppi_max_identifiers or 0)),
+        'ppi_network_node_limit': network_limits['max_network_nodes'],
+        'ppi_network_edge_limit': network_limits['max_network_edges'],
+        'ppi_observed_network_nodes': int(graph.number_of_nodes()),
+        'ppi_observed_network_edges': int(graph.number_of_edges()),
+    })
+    full_edge_df = edge_df.copy()
     scoring_node_limit = max(
-        int(top_n or 80) * 5,
-        int(hub_top_n or 10) * 20,
+        top_n * 5,
+        hub_top_n * 20,
         240,
     )
     scoring_edge_df = edge_df
     scoring_filtered = False
-    if graph.number_of_nodes() > scoring_node_limit:
+    if not bool(score_all_nodes) and graph.number_of_nodes() > scoring_node_limit:
         weighted_strength = {node: 0.0 for node in graph.nodes()}
         for source, target, data in graph.edges(data=True):
             try:
@@ -4480,9 +4939,10 @@ def plot_four_method_hub_network(edge_data, output_path=None,
     scores_df, classes_df = calculate_four_method_hub_scores(
         scoring_edge_df, source_col=source_col, target_col=target_col, weight_col=weight_col, top_n=hub_top_n
     )
-    if graph.number_of_nodes() > int(top_n or 80):
+    analysis_graph = graph.copy()
+    if graph.number_of_nodes() > top_n:
         ranked_nodes = classes_df['gene'].astype(str).tolist()
-        keep_nodes = set(ranked_nodes[:int(top_n or 80)])
+        keep_nodes = set(ranked_nodes[:top_n])
         graph = graph.subgraph([n for n in graph.nodes() if n in keep_nodes]).copy()
         edge_df = edge_df[
             edge_df[source_col].astype(str).isin(graph.nodes()) &
@@ -4493,15 +4953,31 @@ def plot_four_method_hub_network(edge_data, output_path=None,
     support_map = dict(zip(classes_df['gene'].astype(str), classes_df['supporting_method_count'].astype(float)))
     method_colors = {0: '#F4D7B7', 1: '#FDBB84', 2: '#FC8D59', 3: '#E34A33', 4: '#B30000'}
 
-    fig = plt.figure(figsize=(15.4, 10.4))
+    if hub_top_n <= 10 and top_n <= 10:
+        figure_size = (15.8, 10.8)
+    elif hub_top_n <= 20 and top_n <= 20:
+        figure_size = (19.2, 12.8)
+    else:
+        figure_size = (23.5, 15.8)
+    fig = plt.figure(figsize=figure_size)
     fig.patch.set_facecolor('white')
+    layout_profile = {
+        'layout_version': requested_layout_version,
+        'width_ratios': [1.15, 1.32, 1.32],
+        'height_ratios': [1.08, 1.08, 0.74],
+        'wspace': 0.075,
+        'hspace': 0.13,
+        'main_axis_padding': 0.14,
+        'small_axis_padding': 0.18,
+        'sparse_axis_padding': 0.12,
+    }
     gs = fig.add_gridspec(
         3,
         3,
-        width_ratios=[1.58, 1.08, 1.08],
-        height_ratios=[1.0, 1.0, 0.90],
-        wspace=0.34,
-        hspace=0.48,
+        width_ratios=layout_profile['width_ratios'],
+        height_ratios=layout_profile['height_ratios'],
+        wspace=layout_profile['wspace'],
+        hspace=layout_profile['hspace'],
     )
     ax_main = fig.add_subplot(gs[:, 0])
     method_axes = {
@@ -4513,13 +4989,16 @@ def plot_four_method_hub_network(edge_data, output_path=None,
     ax_consensus = fig.add_subplot(gs[2, 1])
     ax_support = fig.add_subplot(gs[2, 2])
 
+    panel_node_counts = {}
+    panel_label_counts = {}
+
     def _draw_subgraph(ax, subgraph, title, highlight_nodes=None, score_map=None, small=False, omitted_count=0):
         ax.set_title(title, fontsize=max(9, title_fontsize - 2), fontweight='bold', fontfamily='Arial')
         ax.axis('off')
         if subgraph.number_of_nodes() == 0:
             ax.text(0.5, 0.5, 'No nodes', ha='center', va='center', fontsize=9)
             return
-        display_limit = 5 if small else 22
+        display_limit = hub_top_n if small else top_n
         if subgraph.number_of_nodes() > display_limit:
             nodes_all = list(subgraph.nodes())
 
@@ -4543,18 +5022,30 @@ def plot_four_method_hub_network(edge_data, output_path=None,
         else:
             colors = [method_colors.get(int(support_map.get(str(node), 0)), '#F4D7B7') for node in nodes]
         sizes = [
-            (210 if small else 340) + (38 if small else 62) * subgraph.degree(node) + (70 if small and node in (highlight_nodes or set()) else (80 if node in (highlight_nodes or set()) else 0))
+            (165 if small else 340)
+            + (27 if small else 62) * subgraph.degree(node)
+            + (
+                55 if small and node in (highlight_nodes or set())
+                else (80 if node in (highlight_nodes or set()) else 0)
+            )
             for node in nodes
         ]
         edgecolors = ['#111111' if node in (highlight_nodes or set()) or support_map.get(str(node), 0) >= consensus_min else 'white' for node in nodes]
         linewidths = [2.0 if node in (highlight_nodes or set()) or support_map.get(str(node), 0) >= consensus_min else 0.9 for node in nodes]
         nx.draw_networkx_nodes(subgraph, pos, nodelist=nodes, node_color=colors, node_size=sizes, edgecolors=edgecolors, linewidths=linewidths, alpha=0.95, ax=ax)
         if small:
-            label_limit = min(4, len(nodes))
-            label_min_distance = 0.72
+            if len(nodes) <= 10:
+                label_limit = len(nodes)
+                label_min_distance = 0.34
+            elif len(nodes) <= 20:
+                label_limit = len(nodes)
+                label_min_distance = 0.26
+            else:
+                label_limit = min(20, len(nodes))
+                label_min_distance = 0.42
         else:
-            label_limit = 16 if len(nodes) > 14 else 14
-            label_min_distance = 0.68 if len(nodes) > 14 else 0.52
+            label_limit = len(nodes) if len(nodes) <= 20 else min(24, len(nodes))
+            label_min_distance = 0.34 if len(nodes) <= 20 else 0.48
         if len(nodes) <= label_limit:
             label_nodes = nodes
         else:
@@ -4582,15 +5073,28 @@ def plot_four_method_hub_network(edge_data, output_path=None,
             font_family='Arial',
             font_weight='bold',
             max_chars=13 if small else 22,
-            offset_fraction=0.190 if small else 0.120,
+            offset_fraction=0.135 if small else 0.085,
             bbox=True,
             arrows=True,
             adjust=True,
             connector_lines=bool(show_label_connectors),
             connector_color=label_connector_color or '#8C98A4',
         )
+        panel_node_counts[str(title)] = len(nodes)
+        panel_label_counts[str(title)] = len(label_nodes)
         ax._four_method_label_connectors = bool(show_label_connectors and label_texts)
-        _pad_network_axis(ax, pos, pad_fraction=0.50 if small else 0.34)
+        _pad_network_axis(
+            ax,
+            pos,
+            pad_fraction=(
+                layout_profile['sparse_axis_padding']
+                if small and len(nodes) <= 10
+                else (
+                    layout_profile['small_axis_padding']
+                    if small else layout_profile['main_axis_padding']
+                )
+            ),
+        )
         note_lines = []
         if omitted_count:
             note_lines.append(f'{omitted_count} unshown top node{"s" if omitted_count != 1 else ""} in table')
@@ -4616,20 +5120,22 @@ def plot_four_method_hub_network(edge_data, output_path=None,
         method_table = scores_df[scores_df['method'] == method].copy()
         top_nodes = method_table.head(hub_top_n)['gene'].astype(str).tolist()
         score_map = dict(zip(method_table['gene'].astype(str), method_table['score'].astype(float)))
-        subgraph = graph.subgraph([node for node in top_nodes if node in graph.nodes()]).copy()
-        omitted_count = 0
-        connected_nodes = [node for node in subgraph.nodes() if subgraph.degree(node) > 0]
-        if len(connected_nodes) >= 2:
-            omitted_count = subgraph.number_of_nodes() - len(connected_nodes)
-            subgraph = subgraph.subgraph(connected_nodes).copy()
-        _draw_subgraph(ax, subgraph, method, highlight_nodes=set(top_nodes), score_map=score_map, small=True, omitted_count=omitted_count)
+        subgraph = analysis_graph.subgraph(
+            [node for node in top_nodes if node in analysis_graph.nodes()]
+        ).copy()
+        _draw_subgraph(
+            ax, subgraph, method, highlight_nodes=set(top_nodes),
+            score_map=score_map, small=True, omitted_count=0,
+        )
 
     max_support = int(classes_df['supporting_method_count'].max()) if not classes_df.empty else 0
     threshold = min(int(consensus_min or 4), max_support) if max_support else 0
     consensus_nodes = classes_df.loc[classes_df['supporting_method_count'] >= threshold, 'gene'].astype(str).tolist() if threshold else []
     if not consensus_nodes:
         consensus_nodes = classes_df.head(min(8, hub_top_n))['gene'].astype(str).tolist()
-    consensus_graph = graph.subgraph([node for node in consensus_nodes if node in graph.nodes()]).copy()
+    consensus_graph = analysis_graph.subgraph(
+        [node for node in consensus_nodes if node in analysis_graph.nodes()]
+    ).copy()
     _draw_subgraph(ax_consensus, consensus_graph, 'Consensus Hub Network', highlight_nodes=set(consensus_nodes), small=True)
 
     support_table = classes_df.head(min(12, max(4, hub_top_n))).copy()
@@ -4643,6 +5149,11 @@ def plot_four_method_hub_network(edge_data, output_path=None,
         bar_colors = [method_colors.get(int(c), '#F4D7B7') for c in counts]
         ax_support.barh(genes, counts, color=bar_colors, edgecolor='white', linewidth=0.8)
         ax_support.set_xlim(0, 4.2)
+        # Method support is a discrete count across Degree, EPC, MCC, and MNC.
+        # Explicit integer ticks prevent Matplotlib from showing misleading
+        # fractional labels such as 0.5 or 1.5 on wider Top20/Top50 figures.
+        ax_support.set_xticks(range(0, 5))
+        ax_support.set_xticklabels([str(value) for value in range(0, 5)])
         ax_support.set_xlabel('Number of methods', fontsize=legend_fontsize)
         ax_support.tick_params(axis='both', labelsize=legend_fontsize)
         ax_support.grid(axis='x', alpha=0.18)
@@ -4666,15 +5177,58 @@ def plot_four_method_hub_network(edge_data, output_path=None,
     fig._four_method_hub_label_connectors = bool(show_label_connectors)
     fig._four_method_hub_scoring_node_limit = scoring_node_limit
     fig._four_method_hub_scoring_filtered = scoring_filtered
-    fig._functional_network_edges = edge_df
+    fig._four_method_hub_score_all_nodes = bool(score_all_nodes)
+    fig._four_method_network_node_limit = network_limits['max_network_nodes']
+    fig._four_method_network_edge_limit = network_limits['max_network_edges']
+    fig._four_method_requested_top_n = top_n
+    fig._four_method_requested_hub_top_n = hub_top_n
+    fig._four_method_panel_node_counts = panel_node_counts
+    fig._four_method_panel_label_counts = panel_label_counts
+    fig._four_method_layout_profile = dict(layout_profile)
+    layout_export = dict(layout_profile)
+    for key in ('width_ratios', 'height_ratios'):
+        layout_export[key] = ';'.join(str(value) for value in layout_export[key])
+    fig._four_method_layout_profile_table = pd.DataFrame([layout_export])
+    fig._four_method_filter_audit = filter_audit
+    fig._matched_pathways = filter_audit.get('matched_pathways', [])
+    fig._matched_genes = filter_audit.get('matched_genes', [])
+    fig._functional_network_edges = full_edge_df
     fig._functional_network_nodes = classes_df.rename(columns={'gene': 'node'})
+    fig._four_method_ppi_proteins = (
+        ppi_result.proteins.copy()
+        if ppi_result is not None else pd.DataFrame(columns=STRING_MAPPING_COLUMNS)
+    )
+    fig._four_method_ppi_unmapped = (
+        ppi_result.unmapped.copy()
+        if ppi_result is not None else pd.DataFrame(columns=STRING_MAPPING_COLUMNS)
+    )
+    fig._four_method_ppi_query_metadata = (
+        dict(ppi_result.metadata) if ppi_result is not None else {
+            'provider': 'provided_edge_table',
+            'query_performed': False,
+            'input_semantics': input_semantics,
+        }
+    )
+    fig._four_method_ppi_query_metadata_table = pd.DataFrame([
+        fig._four_method_ppi_query_metadata
+    ])
     fig._vis_skip_auto_layout = True
-    fig.tight_layout(rect=[0.01, 0.075, 0.99, 0.965])
+    fig.subplots_adjust(
+        left=0.012,
+        right=0.995,
+        top=0.950,
+        bottom=0.070,
+        wspace=layout_profile['wspace'],
+        hspace=layout_profile['hspace'],
+    )
     if output_path:
         output_dir = os.path.dirname(os.path.abspath(output_path))
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
-        _save_publication_figure(fig, output_path, preferred_dpi=1200, bbox_inches='tight', pad_inches=0.3)
+        _save_publication_figure(
+            fig, output_path, preferred_dpi=max(72, int(dpi or 300)),
+            bbox_inches='tight', pad_inches=0.3,
+        )
     return fig
 
 
@@ -5233,6 +5787,30 @@ def _parse_pathway_filter_queries(pathway_filter):
     return queries
 
 
+def _parse_gene_filter_queries(gene_filter):
+    """Return unique gene selectors, preserving the user's display spelling."""
+    if gene_filter is None:
+        return []
+    if isinstance(gene_filter, str):
+        values = re.split(r'[,;；，|\r\n]+', gene_filter)
+    else:
+        try:
+            values = list(gene_filter)
+        except TypeError:
+            values = [gene_filter]
+
+    queries = []
+    seen = set()
+    for value in values:
+        text = str(value or '').strip()
+        normalized = text.casefold()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        queries.append(text)
+    return queries
+
+
 def _normalize_pathway_match_text(value):
     """Normalize pathway IDs/names so ``cell cycle`` matches KEGG-style labels."""
     return re.sub(r'[\W_]+', ' ', str(value or ''), flags=re.UNICODE).strip().casefold()
@@ -5251,6 +5829,55 @@ def pathway_name_matches(value, pathway_filter=None, match_mode='contains'):
     if normalized_mode == 'exact':
         return any(normalized_value == query for query in normalized_queries)
     return any(query in normalized_value for query in normalized_queries)
+
+
+def pathway_value_matches(value, pathway_filter=None, match_mode='contains'):
+    """Match a pathway cell, including semicolon/pipe-delimited annotations."""
+    queries = _parse_pathway_filter_queries(pathway_filter)
+    if not queries:
+        return True
+    values = [part.strip() for part in re.split(r'[;|\r\n]+', str(value or '')) if part.strip()]
+    if not values:
+        values = [value]
+    return any(pathway_name_matches(part, queries, match_mode) for part in values)
+
+
+def gene_name_matches(value, gene_filter=None):
+    """Match an exact gene symbol/name case-insensitively."""
+    queries = _parse_gene_filter_queries(gene_filter)
+    if not queries:
+        return True
+    normalized_value = str(value or '').strip().casefold()
+    return normalized_value in {str(query).strip().casefold() for query in queries}
+
+
+def filter_gene_rows(data, gene_filter=None, gene_col='gene_name'):
+    """Filter a table to explicitly requested genes using exact matching."""
+    if data is None:
+        return None
+    queries = _parse_gene_filter_queries(gene_filter)
+    if not queries:
+        return data.copy()
+    if gene_col not in data.columns:
+        return data.iloc[0:0].copy()
+
+    mask = data[gene_col].map(lambda gene: gene_name_matches(gene, queries))
+    filtered = data.loc[mask].copy()
+    query_matches = {
+        query: [
+            str(gene) for gene in data[gene_col].tolist()
+            if gene_name_matches(gene, [query])
+        ]
+        for query in queries
+    }
+    filtered.attrs['gene_filter_queries'] = queries
+    filtered.attrs['gene_match_mode'] = 'exact_case_insensitive'
+    filtered.attrs['matched_genes'] = list(dict.fromkeys(filtered[gene_col].astype(str).tolist()))
+    filtered.attrs['gene_query_matches'] = query_matches
+    filtered.attrs['unmatched_gene_queries'] = [
+        query for query, matches in query_matches.items() if not matches
+    ]
+    return filtered
 
 
 def filter_gene_pathway_map(gene_pathways_map, pathway_filter=None, match_mode='contains'):
@@ -5308,7 +5935,7 @@ def filter_pathway_rows(data, pathway_filter=None, term_col='Term', match_mode='
         raise ValueError("pathway match_mode must be 'contains' or 'exact'.")
 
     mask = data[term_col].map(
-        lambda term: pathway_name_matches(term, queries, normalized_mode)
+        lambda term: pathway_value_matches(term, queries, normalized_mode)
     )
 
     filtered = data.loc[mask].copy()
@@ -9196,7 +9823,8 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
                                      ns_color='#CCCCCC', show_grid=True, include_padj_zero=False, custom_title=None,
                                      point_size=30, highlight_point_size=50, threshold_line_width=1,
                                      gene_label_fontsize=9, title_fontsize=14, label_fontsize=12,
-                                     tick_fontsize=10, legend_fontsize=10, legend_marker_size=1.0):
+                                     tick_fontsize=10, legend_fontsize=10, legend_marker_size=1.0,
+                                     significance_col='padj'):
     """
     Plot Volcano Plot with Three Methods
     
@@ -9209,7 +9837,8 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
     plot_method: str - Plotting method: 'Default', 'Specific Genes Volcano', 'Top N Genes'
     top_n: int - Number of top genes to show (for 'Top N Genes' method)
     regulation_type: str - Regulation type: 'Up-regulated', 'Down-regulated', 'Both'
-    rank_by: str - Top N ranking metric: 'log2fc' or 'padj'
+    rank_by: str - Top N ranking metric: 'log2fc', 'padj', or 'pvalue'
+    significance_col: str - Significance metric used for filtering and the y-axis: 'padj' or 'pvalue'
     both_top_mode: str - Both selection: 'overall' or 'per_direction'
     selected_genes: list - List of user-selected genes (for 'Specific Genes Volcano' method)
     up_color: str - Up-regulated gene color, default red
@@ -9221,29 +9850,35 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
     if pvalue_results is None or pvalue_results.empty:
         return None
     
+    significance_col = _normalize_volcano_significance_column(significance_col)
+
     # Check if required columns exist
-    required_columns = ['padj', 'log2fc']
+    required_columns = [significance_col, 'log2fc']
     for col in required_columns:
         if col not in pvalue_results.columns:
             return None
     
     # Create copy to avoid modifying original data
     df = pvalue_results.copy()
+    df['_significance'] = pd.to_numeric(df[significance_col], errors='coerce')
+    df['log2fc'] = pd.to_numeric(df['log2fc'], errors='coerce')
+    significance_label = 'raw p-value' if significance_col == 'pvalue' else 'adjusted p-value'
+    significance_short_label = 'p' if significance_col == 'pvalue' else 'padj'
     
     df = _ensure_volcano_gene_name_column(df)
     
     # Handle invalid values
-    df = df.dropna(subset=['padj', 'log2fc'])
+    df = df.dropna(subset=['_significance', 'log2fc'])
     
     if include_padj_zero:
         # 分离 padj=0 的基因，后续特殊处理
-        padj_zero_mask = df['padj'] == 0
+        padj_zero_mask = df['_significance'] == 0
         padj_zero_df = df[padj_zero_mask].copy()
         df = df[~padj_zero_mask].copy()
-        df = df[df['padj'] > 0]
+        df = df[df['_significance'] > 0]
     else:
         # 不包含 padj=0 的基因，直接过滤掉
-        df = df[df['padj'] > 0].copy()
+        df = df[df['_significance'] > 0].copy()
         padj_zero_df = pd.DataFrame()
     
     df = df[np.isfinite(df['log2fc'])]
@@ -9251,8 +9886,8 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
     if df.empty:
         return None
     
-    # Calculate -log10(padj)
-    df['-log10_padj'] = -np.log10(df['padj'].clip(lower=1e-300))
+    # Calculate -log10 of the selected significance metric.
+    df['-log10_significance'] = -np.log10(df['_significance'].clip(lower=1e-300))
     
     if plot_method == 'Default':
         # Method 1: Default volcano plot (same as current implementation)
@@ -9262,7 +9897,9 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
                                             gene_label_fontsize=gene_label_fontsize,
                                             title_fontsize=title_fontsize, label_fontsize=label_fontsize,
                                             tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize,
-                                            legend_marker_size=legend_marker_size)
+                                            legend_marker_size=legend_marker_size,
+                                            significance_label=significance_label,
+                                            significance_short_label=significance_short_label)
     
     elif plot_method == 'Specific Genes Volcano':
         # Method 2: Volcano plot highlighting specific genes
@@ -9274,7 +9911,9 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
                                             gene_label_fontsize=gene_label_fontsize,
                                             title_fontsize=title_fontsize, label_fontsize=label_fontsize,
                                             tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize,
-                                            legend_marker_size=legend_marker_size)
+                                            legend_marker_size=legend_marker_size,
+                                            significance_label=significance_label,
+                                            significance_short_label=significance_short_label)
     
     elif plot_method == 'Top N Genes':
         # Method 3: Show top N genes by regulation type
@@ -9287,7 +9926,9 @@ def plot_volcano_with_three_methods(pvalue_results, expression_df=None, output_p
                                          gene_label_fontsize=gene_label_fontsize,
                                          title_fontsize=title_fontsize, label_fontsize=label_fontsize,
                                          tick_fontsize=tick_fontsize, legend_fontsize=legend_fontsize,
-                                         legend_marker_size=legend_marker_size)
+                                         legend_marker_size=legend_marker_size,
+                                         significance_label=significance_label,
+                                         significance_short_label=significance_short_label)
     
     return None
 
@@ -9297,16 +9938,16 @@ def _plot_volcano_default_method(df, output_path, pvalue_threshold, log2fc_thres
                                   threshold_line_width=1, gene_label_fontsize=9,
                                   title_fontsize=14, label_fontsize=12,
                                   tick_fontsize=10, legend_fontsize=10,
-                                  legend_marker_size=1.0):
+                                  legend_marker_size=1.0,
+                                  significance_label='adjusted p-value',
+                                  significance_short_label='padj'):
     """Plot default volcano plot"""
     fig, ax = plt.subplots(figsize=(8.27, 11.69))
     
     # Categorize genes
-    df['category'] = 'not_significant'
-    up_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] > log2fc_threshold)
-    df.loc[up_mask, 'category'] = 'up_regulated'
-    down_mask = (df['padj'] < pvalue_threshold) & (df['log2fc'] < -log2fc_threshold)
-    df.loc[down_mask, 'category'] = 'down_regulated'
+    _assign_volcano_categories(
+        df, pvalue_threshold, log2fc_threshold, significance_col='_significance'
+    )
     
     # Count genes
     up_count = (df['category'] == 'up_regulated').sum()
@@ -9324,7 +9965,7 @@ def _plot_volcano_default_method(df, output_path, pvalue_threshold, log2fc_thres
     for category in plot_order:
         subset = df[df['category'] == category]
         if len(subset) > 0:
-            ax.scatter(subset['log2fc'], subset['-log10_padj'],
+            ax.scatter(subset['log2fc'], subset['-log10_significance'],
                       c=colors[category], alpha=0.85, s=point_size, label=labels[category], edgecolors='none')
     
     # Add threshold lines
@@ -9333,14 +9974,14 @@ def _plot_volcano_default_method(df, output_path, pvalue_threshold, log2fc_thres
     ax.axvline(x=-log2fc_threshold, color='#666666', linestyle='--', alpha=0.8, linewidth=threshold_line_width)
     
     # 计算 y 轴范围（仅基于非零 padj 基因）
-    y_max = df['-log10_padj'].max() * 1.1
+    y_max = df['-log10_significance'].max() * 1.1
     if y_max < -np.log10(pvalue_threshold) * 1.5:
         y_max = -np.log10(pvalue_threshold) * 2
     
     # 处理 padj=0 基因：放在图像顶部边界
     if padj_zero_df is not None and len(padj_zero_df) > 0:
         padj_zero_df = padj_zero_df.copy()
-        padj_zero_df['-log10_padj'] = y_max  # 放在顶部边界
+        padj_zero_df['-log10_significance'] = y_max  # 放在顶部边界
         # 分类 padj=0 基因
         padj_zero_df['category'] = 'not_significant'
         padj_zero_df.loc[padj_zero_df['log2fc'] > log2fc_threshold, 'category'] = 'up_regulated'
@@ -9349,7 +9990,7 @@ def _plot_volcano_default_method(df, output_path, pvalue_threshold, log2fc_thres
         for category in plot_order:
             subset = padj_zero_df[padj_zero_df['category'] == category]
             if len(subset) > 0:
-                ax.scatter(subset['log2fc'], subset['-log10_padj'],
+                ax.scatter(subset['log2fc'], subset['-log10_significance'],
                           c=colors[category], alpha=0.85, s=point_size, edgecolors='none')
     
     # Set axis range（考虑 padj=0 基因的 x 范围）
@@ -9362,13 +10003,13 @@ def _plot_volcano_default_method(df, output_path, pvalue_threshold, log2fc_thres
     
     # Labels and title
     ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel(f'-log10({significance_label})', fontsize=label_fontsize, fontfamily='Arial')
     ax.set_title(custom_title if custom_title else 'Volcano Plot - Default', fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     
     # Threshold text
     x_pos = all_log2fc.max() * 1.25
     y_pos = -np.log10(pvalue_threshold)
-    ax.text(x_pos, y_pos, f'p={pvalue_threshold}', fontsize=gene_label_fontsize, color='#666666', ha='left', va='center')
+    ax.text(x_pos, y_pos, f'{significance_short_label}={pvalue_threshold}', fontsize=gene_label_fontsize, color='#666666', ha='left', va='center')
     
     # Legend
     legend = ax.legend(loc='upper left', bbox_to_anchor=(1, 1), fontsize=legend_fontsize, framealpha=0.9, markerscale=legend_marker_size)
@@ -9394,24 +10035,27 @@ def _plot_specific_genes_volcano(df, selected_genes, output_path, pvalue_thresho
                                   threshold_line_width=1, gene_label_fontsize=9,
                                   title_fontsize=14, label_fontsize=12,
                                   tick_fontsize=10, legend_fontsize=10,
-                                  legend_marker_size=1.0):
+                                  legend_marker_size=1.0,
+                                  significance_label='adjusted p-value',
+                                  significance_short_label='padj'):
     """Plot volcano plot highlighting specific genes"""
     fig, ax = plt.subplots(figsize=(8.27, 11.69))
     
     # 先计算 y_max（基于非零 padj 基因）
-    y_max = df['-log10_padj'].max() * 1.1
+    y_max = df['-log10_significance'].max() * 1.1
     if y_max < -np.log10(pvalue_threshold) * 1.5:
         y_max = -np.log10(pvalue_threshold) * 2
     
     # 合并 padj=0 基因到 df 中（放在顶部边界）
     if padj_zero_df is not None and len(padj_zero_df) > 0:
         padj_zero_df = padj_zero_df.copy()
-        padj_zero_df['-log10_padj'] = y_max
+        padj_zero_df['-log10_significance'] = y_max
         df = pd.concat([df, padj_zero_df], ignore_index=True)
     
     _scatter_volcano_categories(
         ax, df, pvalue_threshold, log2fc_threshold, up_color, down_color,
-        ns_color=ns_color, point_size=point_size, alpha=0.65, label_counts=True
+        ns_color=ns_color, point_size=point_size, alpha=0.65, label_counts=True,
+        significance_col='_significance', y_col='-log10_significance'
     )
     
     # Build a lowercase lookup map for case-insensitive matching
@@ -9440,16 +10084,16 @@ def _plot_specific_genes_volcano(df, selected_genes, output_path, pvalue_thresho
             for idx, row in gene_rows.iterrows():
                 color = _volcano_color_for_row(
                     row, pvalue_threshold, log2fc_threshold, up_color, down_color,
-                    ns_color='#666666', selected=True
+                    ns_color='#666666', selected=True, significance_col='_significance'
                 )
                 
-                ax.scatter(row['log2fc'], row['-log10_padj'],
+                ax.scatter(row['log2fc'], row['-log10_significance'],
                           c=color, alpha=0.9, s=highlight_point_size, 
                           edgecolors='black', linewidths=1, zorder=5)
                 
                 # Add gene label
                 ax.annotate(_volcano_display_label(row, fallback=gene), 
-                          xy=(row['log2fc'], row['-log10_padj']),
+                          xy=(row['log2fc'], row['-log10_significance']),
                           xytext=(5, 5), textcoords='offset points',
                           fontsize=gene_label_fontsize, fontweight='bold', fontfamily='Arial',
                           bbox=dict(boxstyle='round,pad=0.3', facecolor='yellow', 
@@ -9472,7 +10116,7 @@ def _plot_specific_genes_volcano(df, selected_genes, output_path, pvalue_thresho
     
     # Labels and title
     ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel(f'-log10({significance_label})', fontsize=label_fontsize, fontfamily='Arial')
     genes_str = ', '.join(matched_genes[:10])
     if len(matched_genes) > 10:
         genes_str += f'... (+{len(matched_genes)-10} more)'
@@ -9487,7 +10131,7 @@ def _plot_specific_genes_volcano(df, selected_genes, output_path, pvalue_thresho
     # Threshold text
     x_pos = df['log2fc'].max() * 1.25
     y_pos = -np.log10(pvalue_threshold)
-    ax.text(x_pos, y_pos, f'p={pvalue_threshold}', fontsize=gene_label_fontsize, color='#666666', ha='left', va='center')
+    ax.text(x_pos, y_pos, f'{significance_short_label}={pvalue_threshold}', fontsize=gene_label_fontsize, color='#666666', ha='left', va='center')
     
     # Legend
     legend = ax.legend(loc='upper left', bbox_to_anchor=(1, 1), fontsize=legend_fontsize, framealpha=0.9, markerscale=legend_marker_size)
@@ -9574,29 +10218,35 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
                                title_fontsize=14, label_fontsize=12,
                                tick_fontsize=10, legend_fontsize=10,
                                legend_marker_size=1.0, rank_by='log2fc',
-                               both_top_mode='overall'):
+                               both_top_mode='overall',
+                               significance_label='adjusted p-value',
+                               significance_short_label='padj'):
     """Plot volcano highlighting top N genes by regulation type"""
     fig, ax = plt.subplots(figsize=(8.27, 11.69))
     
     # 先计算 y_max（基于非零 padj 基因）
-    y_max = df['-log10_padj'].max() * 1.1
+    y_max = df['-log10_significance'].max() * 1.1
     if y_max < -np.log10(pvalue_threshold) * 1.5:
         y_max = -np.log10(pvalue_threshold) * 2
     
     # 合并 padj=0 基因
     if padj_zero_df is not None and len(padj_zero_df) > 0:
         padj_zero_df = padj_zero_df.copy()
-        padj_zero_df['-log10_padj'] = y_max
-        padj_zero_df['padj'] = 1e-300  # 确保能通过显著性过滤
+        padj_zero_df['-log10_significance'] = y_max
+        padj_zero_df['_significance'] = 0.0
         df = pd.concat([df, padj_zero_df], ignore_index=True)
     
     _scatter_volcano_categories(
         ax, df, pvalue_threshold, log2fc_threshold, up_color, down_color,
-        ns_color=ns_color, point_size=point_size, alpha=0.65, label_counts=True
+        ns_color=ns_color, point_size=point_size, alpha=0.65, label_counts=True,
+        significance_col='_significance', y_col='-log10_significance'
     )
     
     # Filter significant genes
-    sig_df = df[(df['padj'] < pvalue_threshold) & (abs(df['log2fc']) > log2fc_threshold)].copy()
+    sig_df = df[
+        (df['_significance'] < pvalue_threshold)
+        & (abs(df['log2fc']) > log2fc_threshold)
+    ].copy()
     
     if sig_df.empty:
         # No significant genes, just show the background
@@ -9618,13 +10268,13 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
         selected_down_color = _volcano_selected_color(down_color)
         
         if len(up_genes) > 0:
-            ax.scatter(up_genes['log2fc'], up_genes['-log10_padj'],
+            ax.scatter(up_genes['log2fc'], up_genes['-log10_significance'],
                       c=selected_up_color, alpha=0.95, s=highlight_point_size,
                       label=f'Selected Up-regulated (n={len(up_genes)})',
                       edgecolors='black', linewidths=0.7, zorder=5)
         
         if len(down_genes) > 0:
-            ax.scatter(down_genes['log2fc'], down_genes['-log10_padj'],
+            ax.scatter(down_genes['log2fc'], down_genes['-log10_significance'],
                       c=selected_down_color, alpha=0.95, s=highlight_point_size,
                       label=f'Selected Down-regulated (n={len(down_genes)})',
                       edgecolors='black', linewidths=0.7, zorder=5)
@@ -9632,7 +10282,7 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
         # Add gene labels
         for idx, row in sig_df.iterrows():
             ax.annotate(_volcano_display_label(row),
-                       xy=(row['log2fc'], row['-log10_padj']),
+                       xy=(row['log2fc'], row['-log10_significance']),
                        xytext=(5, 5),
                        textcoords='offset points',
                        fontsize=gene_label_fontsize,
@@ -9654,18 +10304,19 @@ def _plot_top_n_genes_volcano(df, output_path, pvalue_threshold, log2fc_threshol
     
     # Labels and title
     ax.set_xlabel('log2(Fold Change)', fontsize=label_fontsize, fontfamily='Arial')
-    ax.set_ylabel('-log10(adjusted p-value)', fontsize=label_fontsize, fontfamily='Arial')
+    ax.set_ylabel(f'-log10({significance_label})', fontsize=label_fontsize, fontfamily='Arial')
     reg_label = f'{regulation_type}' if regulation_type != 'Both' else 'Up/Down'
     if regulation_type == 'Both' and _normalize_both_top_mode(both_top_mode) == 'per_direction':
         reg_label = f'{reg_label} per Direction'
-    rank_label = 'padj' if _normalize_top_rank_metric(rank_by) == 'padj' else '|log2FC|'
+    rank_metric = _normalize_top_rank_metric(rank_by)
+    rank_label = 'padj' if rank_metric == 'padj' else 'pvalue' if rank_metric == 'pvalue' else '|log2FC|'
     ax.set_title(custom_title if custom_title else f'Volcano Plot - Top {top_n} {reg_label} Genes by {rank_label}',
                 fontsize=title_fontsize, fontweight='bold', fontfamily='Arial')
     
     # Threshold text
     x_pos = df['log2fc'].max() * 1.25
     y_pos = -np.log10(pvalue_threshold)
-    ax.text(x_pos, y_pos, f'p={pvalue_threshold}', fontsize=gene_label_fontsize, color='#666666', ha='left', va='center')
+    ax.text(x_pos, y_pos, f'{significance_short_label}={pvalue_threshold}', fontsize=gene_label_fontsize, color='#666666', ha='left', va='center')
     
     # Legend
     legend = ax.legend(loc='upper left', bbox_to_anchor=(1, 1), fontsize=legend_fontsize, framealpha=0.9, markerscale=legend_marker_size)
@@ -12511,8 +13162,14 @@ def _omics_corr_prepare_pairs(data, x_col=None, y_col=None, pair_col=None,
             'evidence_score' in str(x_col).lower()
             or 'pathway_score' in str(x_col).lower()
             or 'mechanism_id' in result.columns
+            or any(column in result.columns for column in ('pathway_key', 'pathway_id', 'pathway_name'))
         )
-        result['_corr_value_label'] = 'Pathway evidence percentile' if pathway_mode else 'log2FC'
+        is_nes = 'nes' in str(x_col).casefold() or 'nes' in str(y_col).casefold()
+        result['_corr_value_label'] = (
+            'Pathway NES' if pathway_mode and is_nes
+            else 'Pathway evidence percentile' if pathway_mode
+            else 'log2FC'
+        )
         result['_corr_item_type'] = 'pathway' if pathway_mode else 'feature'
         return result[result['_corr_x'].notna() & result['_corr_y'].notna()].copy()
 
@@ -12526,7 +13183,7 @@ def _omics_corr_prepare_pairs(data, x_col=None, y_col=None, pair_col=None,
     pathway_mode = bool(
         'evidence_score' in str(value_col).lower()
         or 'pathway_score' in str(value_col).lower()
-        or str(feature_col).lower() in ('mechanism_id', 'mechanism_name', 'pathway')
+        or str(feature_col).lower() in ('mechanism_id', 'mechanism_name', 'pathway', 'pathway_key', 'pathway_id', 'pathway_name')
     )
     rows = []
     tmp_cols = [feature_col, omics_col, value_col]
@@ -12572,7 +13229,7 @@ def _omics_corr_prepare_pairs(data, x_col=None, y_col=None, pair_col=None,
     return result
 
 
-def _omics_corr_value_stats(x, y):
+def _omics_corr_value_stats(x, y, method='pearson'):
     x = pd.to_numeric(pd.Series(x), errors='coerce')
     y = pd.to_numeric(pd.Series(y), errors='coerce')
     mask = x.notna() & y.notna()
@@ -12582,7 +13239,11 @@ def _omics_corr_value_stats(x, y):
         return np.nan, np.nan
     try:
         from scipy import stats
-        r, p = stats.pearsonr(x, y)
+        method_key = str(method or 'pearson').strip().casefold()
+        if method_key == 'spearman':
+            r, p = stats.spearmanr(x, y)
+        else:
+            r, p = stats.pearsonr(x, y)
         return float(r), float(p)
     except Exception:
         if x.std(ddof=0) == 0 or y.std(ddof=0) == 0:
@@ -12622,6 +13283,533 @@ def _multiomics_heatmap_truncate(value, max_len=36):
     return text[:max(1, max_len - 3)] + '...'
 
 
+def _clustered_bubble_bool_series(values, index):
+    if values is None:
+        return pd.Series(False, index=index, dtype=bool)
+    series = pd.Series(values, index=index) if not isinstance(values, pd.Series) else values.reindex(index)
+    if pd.api.types.is_bool_dtype(series):
+        return series.fillna(False).astype(bool)
+    return series.fillna('').astype(str).str.strip().str.casefold().isin(
+        {'1', 'true', 'yes', 'y', 'on', 'significant', 'sig'}
+    )
+
+
+def _clustered_bubble_column(data, requested, candidates, role):
+    if requested:
+        if requested not in data.columns:
+            raise ValueError(f'Clustered bubble matrix {role} column was not found: {requested}')
+        return requested
+    normalized = {re.sub(r'[^a-z0-9]+', '', str(col).casefold()): col for col in data.columns}
+    for candidate in candidates:
+        key = re.sub(r'[^a-z0-9]+', '', str(candidate).casefold())
+        if key in normalized:
+            return normalized[key]
+    raise ValueError(
+        f'Clustered bubble matrix could not infer {role}. Available columns: '
+        + ', '.join(str(col) for col in data.columns)
+    )
+
+
+def plot_multi_dataset_clustered_bubble_matrix(
+    data,
+    output_path=None,
+    label_col=None,
+    dataset_col=None,
+    effect_col=None,
+    significance_col=None,
+    significant_col=None,
+    annotation_col=None,
+    show_annotation=True,
+    row_group_col=None,
+    dataset_order=None,
+    top_n=50,
+    selection_strategy='significance',
+    significance_threshold=0.05,
+    significance_operator='<',
+    cluster_rows=True,
+    cluster_method='average',
+    cluster_metric='euclidean',
+    color_limit=None,
+    cmap='RdBu_r',
+    min_bubble_size=18.0,
+    max_bubble_size=180.0,
+    max_significance_score=10.0,
+    nonsignificant_alpha=0.24,
+    custom_title=None,
+    effect_label=None,
+    significance_label=None,
+    show_nonsignificant=True,
+    dpi=300,
+):
+    """Draw a generic clustered bubble matrix for features or pathways.
+
+    Rows are entities, columns are independent datasets, bubble color is a
+    signed effect, and bubble area is ``-log10(significance)``.  The function
+    never recomputes differential or enrichment statistics; it visualizes the
+    supplied long-form audit table and attaches all display decisions to the
+    returned figure.
+    """
+    if data is None or not isinstance(data, pd.DataFrame) or data.empty:
+        raise ValueError('Clustered bubble matrix requires a non-empty long-form table.')
+    source = data.copy()
+    source.columns = [str(col) for col in source.columns]
+    label_col = _clustered_bubble_column(
+        source, label_col,
+        ('feature_name', 'representative_feature', 'mechanism_name', 'Term', 'term',
+         'pathway_name', 'feature_key', 'mechanism_id', 'label'),
+        'label',
+    )
+    dataset_col = _clustered_bubble_column(
+        source, dataset_col,
+        ('dataset_label', 'dataset', 'comparison', 'group', 'omics_type', 'tissue'),
+        'dataset',
+    )
+    effect_col = _clustered_bubble_column(
+        source, effect_col,
+        ('log2fc', 'NES', 'nes', 'effect', 'effect_size', 'mean_log2fc'),
+        'signed effect',
+    )
+    if significance_col:
+        significance_col = _clustered_bubble_column(
+            source, significance_col, (significance_col,), 'significance'
+        )
+    else:
+        significance_candidates = (
+            ('padj', 'FDR q-val', 'FDR', 'fdr', 'qvalue', 'pvalue')
+            if str(effect_col).casefold() == 'nes'
+            else ('pvalue', 'significance_value', 'padj', 'FDR', 'fdr')
+        )
+        significance_col = _clustered_bubble_column(
+            source, None, significance_candidates, 'significance'
+        )
+    if significant_col and significant_col not in source.columns:
+        raise ValueError(
+            f'Clustered bubble matrix significant flag column was not found: {significant_col}'
+        )
+    if not significant_col and 'is_significant' in source.columns:
+        significant_col = 'is_significant'
+    if not bool(show_annotation):
+        annotation_col = None
+    if annotation_col and annotation_col not in source.columns:
+        raise ValueError(
+            f'Clustered bubble matrix annotation column was not found: {annotation_col}'
+        )
+    if bool(show_annotation) and not annotation_col and 'omics_type' in source.columns:
+        annotation_col = 'omics_type'
+    if row_group_col and row_group_col not in source.columns:
+        raise ValueError(
+            f'Clustered bubble matrix row group column was not found: {row_group_col}'
+        )
+
+    operator = str(significance_operator or '<').strip()
+    if operator not in ('<', '<='):
+        raise ValueError("significance_operator must be '<' or '<='.")
+    threshold = float(significance_threshold)
+    work = pd.DataFrame({
+        'label': source[label_col].fillna('').astype(str).str.strip(),
+        'dataset': source[dataset_col].fillna('').astype(str).str.strip(),
+        'effect': pd.to_numeric(source[effect_col], errors='coerce'),
+        'significance': pd.to_numeric(source[significance_col], errors='coerce'),
+        'annotation': (
+            source[annotation_col].fillna('').astype(str).str.strip()
+            if annotation_col else ''
+        ),
+        'row_group_input': (
+            source[row_group_col].fillna('').astype(str).str.strip()
+            if row_group_col else ''
+        ),
+        'source_row_index': source.index,
+    })
+    if significant_col:
+        work['is_significant'] = _clustered_bubble_bool_series(
+            source[significant_col], source.index
+        ).to_numpy()
+    else:
+        comparison = work['significance'].lt(threshold) if operator == '<' else work['significance'].le(threshold)
+        work['is_significant'] = comparison.fillna(False).astype(bool)
+    work = work[work['label'].astype(bool) & work['dataset'].astype(bool)].copy()
+    if work.empty:
+        raise ValueError('Clustered bubble matrix has no rows with both label and dataset values.')
+    work['_abs_effect'] = work['effect'].abs()
+    work = work.sort_values(
+        ['label', 'dataset', 'is_significant', 'significance', '_abs_effect'],
+        ascending=[True, True, False, True, False],
+        na_position='last',
+    ).drop_duplicates(['label', 'dataset'], keep='first')
+
+    if isinstance(dataset_order, str):
+        dataset_order = [
+            item.strip() for item in re.split(r'[;,|]', dataset_order) if item.strip()
+        ]
+    observed_datasets = work['dataset'].drop_duplicates().tolist()
+    ordered_datasets = [
+        str(item).strip() for item in (dataset_order or []) if str(item).strip()
+    ]
+    ordered_datasets = list(dict.fromkeys(ordered_datasets))
+    ordered_datasets.extend(
+        item for item in observed_datasets if item not in ordered_datasets
+    )
+    if len(ordered_datasets) < 2:
+        raise ValueError('Clustered bubble matrix requires at least two datasets.')
+
+    row_summary = work.groupby('label', sort=False).agg(
+        significant_dataset_count=('is_significant', 'sum'),
+        observed_dataset_count=('effect', 'count'),
+        minimum_significance=('significance', 'min'),
+        mean_abs_effect=('_abs_effect', 'mean'),
+        max_abs_effect=('_abs_effect', 'max'),
+    ).reset_index()
+    normalized_selection = str(selection_strategy or 'significance').strip().casefold()
+    if normalized_selection in ('mean_abs_effect', 'effect', 'heatmap'):
+        # Match the row-selection rule used by the signed-effect heatmap so a
+        # paired heatmap and bubble matrix contain the same feature set.
+        row_summary = row_summary.sort_values(
+            ['significant_dataset_count', 'observed_dataset_count',
+             'mean_abs_effect', 'max_abs_effect', 'label'],
+            ascending=[False, False, False, False, True],
+            na_position='last',
+        )
+    else:
+        row_summary = row_summary.sort_values(
+            ['significant_dataset_count', 'observed_dataset_count', 'minimum_significance',
+             'mean_abs_effect', 'label'],
+            ascending=[False, False, True, False, True],
+            na_position='last',
+        )
+    if top_n not in (None, '', 0, '0'):
+        row_summary = row_summary.head(max(1, int(top_n)))
+    selected_labels = row_summary['label'].tolist()
+    displayed = work[work['label'].isin(selected_labels)].copy()
+    effect_matrix = displayed.pivot(index='label', columns='dataset', values='effect').reindex(
+        index=selected_labels, columns=ordered_datasets
+    )
+
+    linkage_matrix = None
+    ordered_labels = list(effect_matrix.index)
+    if bool(cluster_rows) and len(ordered_labels) >= 2:
+        from scipy.cluster.hierarchy import dendrogram, leaves_list, linkage
+
+        values = effect_matrix.to_numpy(dtype=float, na_value=np.nan)
+        row_means = np.nanmean(values, axis=1)
+        row_means = np.where(np.isfinite(row_means), row_means, 0.0)
+        for index in range(values.shape[0]):
+            values[index, ~np.isfinite(values[index])] = row_means[index]
+        row_sd = np.nanstd(values, axis=1)
+        row_sd = np.where(row_sd > 0, row_sd, 1.0)
+        clustering_values = (values - row_means[:, None]) / row_sd[:, None]
+        try:
+            linkage_matrix = linkage(
+                clustering_values,
+                method=str(cluster_method or 'average'),
+                metric=str(cluster_metric or 'euclidean'),
+                optimal_ordering=True,
+            )
+            ordered_labels = [ordered_labels[index] for index in leaves_list(linkage_matrix)]
+        except Exception:
+            linkage_matrix = None
+    displayed['label'] = pd.Categorical(
+        displayed['label'], categories=ordered_labels, ordered=True
+    )
+    displayed['dataset'] = pd.Categorical(
+        displayed['dataset'], categories=ordered_datasets, ordered=True
+    )
+    displayed = displayed.sort_values(['label', 'dataset']).reset_index(drop=True)
+
+    direction_rows = []
+    for label in ordered_labels:
+        subset = displayed[(displayed['label'] == label) & displayed['is_significant']]
+        signs = set(np.sign(subset['effect'].dropna()).astype(int).tolist())
+        signs.discard(0)
+        if signs == {1}:
+            direction = 'consistent_up'
+        elif signs == {-1}:
+            direction = 'consistent_down'
+        elif signs == {-1, 1}:
+            direction = 'mixed_direction'
+        else:
+            direction = 'unknown_or_zero'
+        supplied = subset['row_group_input'].dropna().astype(str)
+        supplied = supplied[supplied.str.strip().astype(bool)]
+        direction_rows.append({
+            'display_order': len(direction_rows) + 1,
+            'label': label,
+            'row_group': supplied.iloc[0] if not supplied.empty else direction,
+            'direction_consistency': direction,
+        })
+    row_order_table = pd.DataFrame(direction_rows)
+    row_group_lookup = row_order_table.set_index('label')['row_group'].to_dict()
+
+    effect_values = displayed['effect'].replace([np.inf, -np.inf], np.nan).dropna().abs()
+    if color_limit in (None, ''):
+        abs_limit = float(effect_values.quantile(0.98)) if not effect_values.empty else 1.0
+    else:
+        abs_limit = abs(float(color_limit))
+    abs_limit = max(abs_limit, 1e-9)
+    from matplotlib.colors import TwoSlopeNorm
+    from scipy.cluster.hierarchy import dendrogram
+
+    norm = TwoSlopeNorm(vmin=-abs_limit, vcenter=0.0, vmax=abs_limit)
+    colormap = plt.get_cmap(str(cmap or 'RdBu_r'))
+    n_rows = len(ordered_labels)
+    n_cols = len(ordered_datasets)
+    readable_row_mode = n_rows <= 80
+    row_pitch = 0.33 if readable_row_mode else 0.27
+    fig_width = max(10.0 if readable_row_mode else 8.5, 5.8 + n_cols * 1.20)
+    fig_height = min(
+        26.0 if readable_row_mode else 22.0,
+        max(6.0, 2.8 + n_rows * row_pitch),
+    )
+    figure = plt.figure(figsize=(fig_width, fig_height), constrained_layout=False)
+    grid = figure.add_gridspec(
+        2, 4,
+        height_ratios=[1.05, max(4.0, n_rows * row_pitch)],
+        width_ratios=[
+            1.25 if linkage_matrix is not None else 0.08,
+            0.24,
+            max(4.1, n_cols * 1.10),
+            3.25 if readable_row_mode else 2.8,
+        ],
+        left=0.035, right=0.985, top=0.92, bottom=0.15,
+        wspace=0.025, hspace=0.025,
+    )
+    ax_top = figure.add_subplot(grid[0, 2])
+    ax_main = figure.add_subplot(grid[1, 2])
+    ax_dend = figure.add_subplot(grid[1, 0], sharey=ax_main)
+    ax_group = figure.add_subplot(grid[1, 1], sharey=ax_main)
+    ax_labels = figure.add_subplot(grid[1, 3], sharey=ax_main)
+
+    ax_main.set_xlim(-0.5, n_cols - 0.5)
+    ax_main.set_ylim(n_rows - 0.5, -0.5)
+    for x in range(n_cols + 1):
+        ax_main.axvline(x - 0.5, color='#c9c9c9', lw=0.55, zorder=0)
+    for y in range(n_rows + 1):
+        ax_main.axhline(y - 0.5, color='#c9c9c9', lw=0.55, zorder=0)
+
+    label_positions = {label: index for index, label in enumerate(ordered_labels)}
+    dataset_positions = {dataset: index for index, dataset in enumerate(ordered_datasets)}
+    significance_score = -np.log10(
+        displayed['significance'].clip(lower=1e-300)
+    ).replace([np.inf, -np.inf], float(max_significance_score)).fillna(0.0)
+    significance_score = significance_score.clip(0.0, float(max_significance_score))
+    size_fraction = np.sqrt(significance_score / max(float(max_significance_score), 1e-9))
+    displayed['bubble_size'] = (
+        float(min_bubble_size)
+        + (float(max_bubble_size) - float(min_bubble_size)) * size_fraction
+    )
+    displayed['bubble_alpha'] = np.where(
+        displayed['is_significant'], 0.96, float(nonsignificant_alpha)
+    )
+    displayed['display_order'] = displayed['label'].astype(str).map(
+        {label: index + 1 for index, label in enumerate(ordered_labels)}
+    )
+    displayed['row_group'] = displayed['label'].astype(str).map(row_group_lookup)
+    plotted_rows = displayed[
+        displayed['effect'].notna()
+        & (displayed['is_significant'] | bool(show_nonsignificant))
+    ].copy()
+    xs = plotted_rows['dataset'].astype(str).map(dataset_positions).to_numpy()
+    ys = plotted_rows['label'].astype(str).map(label_positions).to_numpy()
+    rgba = colormap(norm(
+        plotted_rows['effect'].to_numpy(dtype=float, na_value=np.nan)
+    ))
+    rgba[:, 3] = plotted_rows['bubble_alpha'].to_numpy(dtype=float)
+    ax_main.scatter(
+        xs, ys,
+        s=plotted_rows['bubble_size'].to_numpy(dtype=float),
+        c=rgba, edgecolors='none', zorder=2,
+    )
+    ax_main.set_xticks([])
+    ax_main.set_yticks([])
+    for spine in ax_main.spines.values():
+        spine.set_visible(False)
+
+    ax_labels.set_xlim(0, 1)
+    ax_labels.set_ylim(n_rows - 0.5, -0.5)
+    ax_labels.axis('off')
+    label_fontsize = (
+        max(7.0, min(9.0, 480.0 / max(n_rows, 1)))
+        if readable_row_mode else
+        max(5.0, min(7.0, 300.0 / max(n_rows, 1)))
+    )
+    for y, label in enumerate(ordered_labels):
+        ax_labels.text(0.0, y, str(label), ha='left', va='center', fontsize=label_fontsize)
+
+    group_palette = {
+        'consistent_up': '#d73027',
+        'consistent_down': '#4575b4',
+        'mixed_direction': '#7b3294',
+        'unknown_or_zero': '#bdbdbd',
+    }
+    extra_groups = [group for group in row_order_table['row_group'].drop_duplicates() if group not in group_palette]
+    for group, color in zip(extra_groups, sns.color_palette('Set2', n_colors=max(1, len(extra_groups))).as_hex()):
+        group_palette[group] = color
+    ax_group.set_xlim(0, 1)
+    ax_group.set_ylim(n_rows - 0.5, -0.5)
+    ax_group.axis('off')
+    for y, label in enumerate(ordered_labels):
+        group = row_group_lookup.get(label, 'unknown_or_zero')
+        ax_group.add_patch(mpatches.Rectangle(
+            (0.1, y - 0.48), 0.8, 0.96,
+            facecolor=group_palette.get(group, '#bdbdbd'), edgecolor='none'
+        ))
+
+    ax_dend.set_xlim(1.05, -0.05)
+    ax_dend.set_ylim(n_rows - 0.5, -0.5)
+    ax_dend.axis('off')
+    if linkage_matrix is not None:
+        den = dendrogram(linkage_matrix, no_plot=True)
+        max_distance = max((max(values) for values in den['dcoord']), default=1.0) or 1.0
+        for icoord, dcoord in zip(den['icoord'], den['dcoord']):
+            ax_dend.plot(
+                [value / max_distance for value in dcoord],
+                [(value - 5.0) / 10.0 for value in icoord],
+                color='#333333', lw=0.65, clip_on=False,
+            )
+
+    dataset_colors = dict(zip(
+        ordered_datasets,
+        sns.color_palette('tab10', n_colors=max(1, n_cols)).as_hex(),
+    ))
+    annotation_lookup = {}
+    if annotation_col:
+        for dataset, subset in displayed.groupby('dataset', observed=False):
+            values = subset['annotation'].dropna().astype(str)
+            values = values[values.str.strip().astype(bool)]
+            annotation_lookup[str(dataset)] = values.mode().iloc[0] if not values.empty else 'unknown'
+    annotation_values = list(dict.fromkeys(annotation_lookup.values()))
+    annotation_colors = dict(zip(
+        annotation_values,
+        sns.color_palette('Set3', n_colors=max(1, len(annotation_values))).as_hex(),
+    ))
+    track_count = 2 if annotation_col else 1
+    ax_top.set_xlim(-0.5, n_cols - 0.5)
+    ax_top.set_ylim(track_count + 0.65, -0.65)
+    for x, dataset in enumerate(ordered_datasets):
+        ax_top.add_patch(mpatches.Rectangle(
+            (x - 0.48, 0.15), 0.96, 0.72,
+            facecolor=dataset_colors[dataset], edgecolor='white', lw=0.4,
+        ))
+        if annotation_col:
+            annotation = annotation_lookup.get(dataset, 'unknown')
+            ax_top.add_patch(mpatches.Rectangle(
+                (x - 0.48, 1.05), 0.96, 0.72,
+                facecolor=annotation_colors.get(annotation, '#bdbdbd'),
+                edgecolor='white', lw=0.4,
+            ))
+        ax_top.text(x, -0.02, dataset, ha='center', va='bottom', fontsize=8.5, rotation=25)
+    ax_top.text(n_cols - 0.35, 0.5, 'Dataset', ha='left', va='center', fontsize=8.5)
+    if annotation_col:
+        ax_top.text(n_cols - 0.35, 1.4, str(annotation_col), ha='left', va='center', fontsize=8.5)
+    ax_top.axis('off')
+
+    observed_row_groups = row_order_table['row_group'].drop_duplicates().tolist()
+    row_group_handles = [
+        mpatches.Patch(
+            facecolor=group_palette.get(group, '#bdbdbd'),
+            edgecolor='none',
+            label=str(group).replace('_', ' '),
+        )
+        for group in observed_row_groups
+    ]
+    if row_group_handles:
+        figure.legend(
+            handles=row_group_handles,
+            title='Row direction',
+            loc='lower left',
+            bbox_to_anchor=(0.025, 0.025),
+            frameon=False,
+            fontsize=7.5,
+            title_fontsize=8,
+            ncol=min(2, len(row_group_handles)),
+        )
+    if annotation_col and annotation_values:
+        annotation_handles = [
+            mpatches.Patch(
+                facecolor=annotation_colors[value], edgecolor='none', label=str(value)
+            )
+            for value in annotation_values
+        ]
+        figure.legend(
+            handles=annotation_handles,
+            title=str(annotation_col),
+            loc='lower left',
+            bbox_to_anchor=(0.235, 0.025),
+            frameon=False,
+            fontsize=7.5,
+            title_fontsize=8,
+            ncol=min(2, len(annotation_handles)),
+        )
+
+    title = custom_title or 'Multi-Dataset Clustered Bubble Matrix'
+    figure.suptitle(title, y=0.975, fontsize=14, fontweight='bold')
+    colorbar_ax = figure.add_axes([0.43, 0.065, 0.24, 0.018])
+    colorbar = figure.colorbar(
+        plt.cm.ScalarMappable(norm=norm, cmap=colormap),
+        cax=colorbar_ax, orientation='horizontal'
+    )
+    colorbar.set_label(effect_label or str(effect_col), fontsize=9)
+    colorbar.ax.tick_params(labelsize=8)
+    colorbar.outline.set_visible(False)
+
+    size_ax = figure.add_axes([0.70, 0.035, 0.27, 0.075])
+    size_ax.axis('off')
+    size_ax.text(0.0, 0.95, significance_label or f'-log10({significance_col})', fontsize=8.5, va='top')
+    legend_pvalues = [threshold, min(threshold / 5.0, 0.01), min(threshold / 50.0, 0.001)]
+    legend_pvalues = list(dict.fromkeys(max(value, 1e-300) for value in legend_pvalues))
+    for index, pvalue in enumerate(legend_pvalues):
+        score = min(-np.log10(pvalue), float(max_significance_score))
+        size = float(min_bubble_size) + (
+            float(max_bubble_size) - float(min_bubble_size)
+        ) * np.sqrt(score / max(float(max_significance_score), 1e-9))
+        x = 0.10 + index * 0.28
+        size_ax.scatter([x], [0.42], s=size, color='#777777', edgecolors='none')
+        size_ax.text(x, 0.02, f'{pvalue:g}', ha='center', va='bottom', fontsize=7.5)
+    size_ax.set_xlim(0, 1)
+    size_ax.set_ylim(0, 1)
+
+    normalized_audit = work.drop(columns=['_abs_effect']).copy()
+    normalized_audit['displayed'] = normalized_audit['label'].isin(ordered_labels)
+    normalized_audit['display_order'] = normalized_audit['label'].map(
+        {label: index + 1 for index, label in enumerate(ordered_labels)}
+    )
+    normalized_audit['significance_column'] = significance_col
+    normalized_audit['effect_column'] = effect_col
+    normalized_audit['significance_threshold'] = threshold
+    normalized_audit['significance_operator'] = operator
+    manifest = pd.DataFrame([{
+        'input_rows': int(len(source)),
+        'deduplicated_rows': int(len(work)),
+        'displayed_entities': int(len(ordered_labels)),
+        'dataset_count': int(n_cols),
+        'plotted_bubbles': int(len(plotted_rows)),
+        'significant_bubbles': int(plotted_rows['is_significant'].sum()),
+        'effect_col': effect_col,
+        'significance_col': significance_col,
+        'significance_operator': operator,
+        'significance_threshold': threshold,
+        'selection_strategy': normalized_selection,
+        'annotation_track_shown': bool(annotation_col),
+        'row_label_fontsize': float(label_fontsize),
+        'row_pitch_inches': float(row_pitch),
+        'row_clustering_applied': bool(linkage_matrix is not None),
+        'cluster_method': str(cluster_method),
+        'cluster_metric': str(cluster_metric),
+        'color_limit': abs_limit,
+    }])
+    figure._clustered_bubble_long_table = normalized_audit
+    figure._clustered_bubble_displayed_table = displayed.copy()
+    figure._clustered_bubble_row_order = row_order_table
+    figure._clustered_bubble_render_manifest = manifest
+    figure._clustered_bubble_effect_matrix = (
+        effect_matrix.reindex(ordered_labels).rename_axis(None, axis=1).reset_index()
+    )
+    if output_path:
+        save_figure_with_editable_text(
+            figure, output_path, dpi=int(dpi), bbox_inches='tight'
+        )
+    return figure
+
+
 def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
                                          top_n=30, omics_layers=None,
                                          value_suffix=None, significant_suffix='_significant'):
@@ -12646,7 +13834,9 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
     lower_columns = [str(col).lower() for col in df.columns]
     pathway_table = any(col in lower_columns for col in ('mechanism_id', 'mechanism_name'))
     if not value_suffix:
-        if pathway_table and any(col.endswith('_mean_log2fc') for col in lower_columns):
+        if pathway_table and any(col.endswith('_nes') for col in lower_columns):
+            value_suffix = '_NES'
+        elif pathway_table and any(col.endswith('_mean_log2fc') for col in lower_columns):
             value_suffix = '_mean_log2fc'
         elif pathway_table and any(col.endswith('_evidence_score') for col in lower_columns):
             value_suffix = '_evidence_score'
@@ -12694,33 +13884,40 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
                 value_cols.append((layer, col))
     if omics_layers:
         requested_layers = [str(layer).strip() for layer in omics_layers if str(layer).strip()]
-        requested_lower = {layer.lower(): layer for layer in requested_layers}
+        requested_lower = {layer.lower(): index for index, layer in enumerate(requested_layers)}
         filtered = []
         for layer, col in value_cols:
             if layer.lower() in requested_lower or str(col).lower() in requested_lower:
                 filtered.append((layer, col))
-        value_cols = filtered
-    value_cols = sorted(value_cols, key=lambda item: _omics_corr_layer_sort_key(item[0]))
+        value_cols = sorted(
+            filtered,
+            key=lambda item: requested_lower.get(
+                item[0].lower(), requested_lower.get(str(item[1]).lower(), len(requested_lower))
+            ),
+        )
+    else:
+        value_cols = sorted(value_cols, key=lambda item: _omics_corr_layer_sort_key(item[0]))
     if not value_cols:
         raise ValueError(
             'Multi-Omics Evidence Heatmap needs per-omics columns ending with '
-            '_log2fc, _mean_log2fc, or _evidence_score.'
+            '_log2fc, _mean_log2fc, _NES, or _evidence_score.'
         )
 
     working = df.copy()
     score_cols = []
     for col in (
-        'candidate_omics_count', 'significant_omics_count', 'observed_omics_count',
+        'dataset_support_count', 'candidate_omics_count', 'significant_omics_count', 'observed_omics_count',
         'omics_support_count', 'combined_rank_score', 'mechanism_score',
-        'mean_abs_log2fc', 'max_abs_log2fc'
+        'mean_abs_log2fc', 'max_abs_log2fc', 'mean_abs_effect', 'max_abs_effect'
     ):
         if col in working.columns:
             working[col] = pd.to_numeric(working[col], errors='coerce')
             score_cols.append(col)
     sort_cols = [
         col for col in (
-            'omics_support_count', 'candidate_omics_count', 'significant_omics_count',
-            'mechanism_score', 'combined_rank_score', 'mean_abs_log2fc', 'max_abs_log2fc'
+            'dataset_support_count', 'omics_support_count', 'candidate_omics_count', 'significant_omics_count',
+            'mechanism_score', 'combined_rank_score', 'mean_abs_effect', 'max_abs_effect',
+            'mean_abs_log2fc', 'max_abs_log2fc'
         ) if col in score_cols
     ]
     if sort_cols:
@@ -12736,12 +13933,19 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
         if sig_col:
             sig_flags[layer] = working[sig_col].map(_multiomics_heatmap_bool).fillna(False)
 
+    # Agent table loading uses pandas nullable Float64 columns. Their pd.NA
+    # values produce an object ndarray, which NumPy isfinite/seaborn cannot
+    # consume. Normalize every heatmap cell to a plain float64/NaN matrix.
+    matrix = matrix.astype('float64')
+
     labels = working[label_col].fillna(working[feature_col]).astype(str).tolist()
     labels = [label if label.strip() and label.strip().lower() not in ('nan', 'none') else str(working.loc[idx, feature_col]) for label, idx in zip(labels, working.index)]
     matrix.index = labels
     sig_flags.index = labels
     pathway_mode = pathway_table
-    directional_mode = value_suffix_lower.endswith('log2fc')
+    directional_mode = value_suffix_lower.endswith('log2fc') or value_suffix_lower.endswith('nes')
+    nes_mode = value_suffix_lower.endswith('nes')
+    intersection_mode = 'intersection_mode' in working.columns
     percentile_mode = bool(
         pathway_mode
         and not directional_mode
@@ -12750,14 +13954,22 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
     )
     matrix.attrs['value_suffix'] = value_suffix
     matrix.attrs['value_label'] = (
+        'GSEA NES' if pathway_mode and nes_mode else
         'Mean log2FC' if pathway_mode and directional_mode else
         'Pathway evidence percentile' if percentile_mode else
         'Pathway evidence score' if pathway_mode else
         'log2FC'
     )
-    matrix.attrs['row_label'] = 'Pathway mechanism' if pathway_mode else 'Candidate feature'
+    matrix.attrs['row_label'] = (
+        'Intersecting pathway' if pathway_mode and intersection_mode else
+        'Pathway mechanism' if pathway_mode else
+        'Intersecting feature' if intersection_mode else
+        'Candidate feature'
+    )
     matrix.attrs['pathway_mode'] = pathway_mode
     matrix.attrs['directional_mode'] = directional_mode
+    matrix.attrs['nes_mode'] = nes_mode
+    matrix.attrs['intersection_mode'] = intersection_mode
 
     metadata_cols = [col for col in (
         'feature_key', 'representative_feature', 'priority_class', 'candidate_omics',
@@ -12765,7 +13977,9 @@ def _prepare_multiomics_evidence_heatmap(data, feature_col=None, label_col=None,
         'combined_rank_score', 'mechanism_id', 'mechanism_name',
         'mechanism_rank', 'mechanism_score', 'mechanism_priority',
         'omics_support', 'omics_support_count', 'is_three_omics_common',
-        'evidence_score_method'
+        'evidence_score_method', 'dataset_support_count', 'required_dataset_count',
+        'intersection_threshold', 'dataset_support', 'membership_signature',
+        'intersection_mode', 'intersection_basis', 'direction_source'
     ) if col in working.columns]
     metadata = working[metadata_cols].copy() if metadata_cols else pd.DataFrame(index=working.index)
     metadata.index = labels
@@ -12778,7 +13992,8 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
                                      value_suffix=None,
                                      max_label_length=36, title_fontsize=14,
                                      label_fontsize=10, tick_fontsize=9,
-                                     annotation_fontsize=7, ax=None):
+                                     annotation_fontsize=7, ax=None,
+                                     show_row_labels=None, cell_linewidth=None):
     """Draw a publication-style multi-omics evidence heatmap from a wide evidence matrix."""
     matrix, sig_flags, metadata = _prepare_multiomics_evidence_heatmap(
         data,
@@ -12789,32 +14004,102 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
         value_suffix=value_suffix,
     )
     if matrix.empty:
-        raise ValueError('No valid log2FC values were found for the evidence heatmap.')
+        raise ValueError('No valid signed effect values were found for the evidence heatmap.')
+    matrix_attrs = dict(matrix.attrs)
+    matrix = matrix.astype('float64')
+    matrix.attrs.update(matrix_attrs)
     pathway_mode = bool(matrix.attrs.get('pathway_mode'))
     directional_mode = bool(matrix.attrs.get('directional_mode'))
+    nes_mode = bool(matrix.attrs.get('nes_mode'))
+    intersection_mode = bool(matrix.attrs.get('intersection_mode'))
     value_label = matrix.attrs.get('value_label', 'log2FC')
     row_label = matrix.attrs.get('row_label', 'Candidate feature')
     if cmap is None:
         cmap = 'RdBu_r'
 
+    row_linkage = None
+    original_row_labels = matrix.index.astype(str).tolist()
     if cluster_rows and matrix.shape[0] > 2:
         try:
             from scipy.cluster.hierarchy import linkage, leaves_list
             values = matrix.astype(float).fillna(0.0).values
             if np.nanstd(values) > 0:
-                order = leaves_list(linkage(values, method='average', metric='euclidean'))
+                row_linkage = linkage(values, method='average', metric='euclidean')
+                order = leaves_list(row_linkage)
                 matrix = matrix.iloc[order]
                 sig_flags = sig_flags.iloc[order]
                 if not metadata.empty:
                     metadata = metadata.iloc[order]
         except Exception:
-            pass
+            row_linkage = None
 
     row_count, layer_count = matrix.shape
+    # Dense all-feature heatmaps need a different rendering mode from short,
+    # labelled heatmaps. A fixed 0.9-point border is taller than an individual
+    # row once thousands of genes are drawn and can cover the colour tiles.
+    # Hide labels and remove borders automatically for dense matrices while
+    # preserving the complete matrix and row dendrogram.
+    if show_row_labels is None:
+        show_row_labels = row_count <= 200
+    else:
+        show_row_labels = bool(show_row_labels)
+    if cell_linewidth is None:
+        if row_count > 200:
+            effective_cell_linewidth = 0.0
+        elif row_count > 80:
+            effective_cell_linewidth = 0.25
+        else:
+            effective_cell_linewidth = 0.9
+    else:
+        effective_cell_linewidth = max(float(cell_linewidth), 0.0)
     fig_width = max(7.4, min(15.5, 3.4 + 1.55 * layer_count + 0.12 * max_label_length))
     fig_height = max(4.6, min(17.0, 2.6 + 0.34 * row_count))
+    dendrogram_axis = None
+    row_label_axis = None
     if ax is None:
-        fig, axis = plt.subplots(figsize=(fig_width, fig_height))
+        if row_linkage is not None:
+            from scipy.cluster.hierarchy import dendrogram
+            fig = plt.figure(figsize=(fig_width, fig_height))
+            if show_row_labels:
+                # Keep the dendrogram, row names, and colour matrix in three
+                # independent axes. Heatmap tick labels extend to the left and
+                # previously occupied the dendrogram axis, so long pathway
+                # names could be crossed by cluster branches.
+                row_label_width = max(2.1, min(4.6, 0.105 * max_label_length))
+                heatmap_width = max(4.8, 1.45 * layer_count)
+                grid = fig.add_gridspec(
+                    1, 3,
+                    width_ratios=[1.35, row_label_width, heatmap_width],
+                    wspace=0.035,
+                    left=0.035, right=0.98, bottom=0.08, top=0.94,
+                )
+                dendrogram_axis = fig.add_subplot(grid[0, 0])
+                row_label_axis = fig.add_subplot(grid[0, 1])
+                axis = fig.add_subplot(grid[0, 2])
+            else:
+                grid = fig.add_gridspec(
+                    1, 2, width_ratios=[1.25, 8.0], wspace=0.12,
+                    left=0.04, right=0.98, bottom=0.08, top=0.94,
+                )
+                dendrogram_axis = fig.add_subplot(grid[0, 0])
+                axis = fig.add_subplot(grid[0, 1])
+            dendrogram(
+                row_linkage,
+                orientation='left',
+                ax=dendrogram_axis,
+                no_labels=True,
+                color_threshold=0,
+                above_threshold_color='#4A5568',
+                link_color_func=lambda _index: '#4A5568',
+            )
+            dendrogram_axis.invert_yaxis()
+            dendrogram_axis.axis('off')
+            # Explicit clipping is a second guard against branches entering
+            # the dedicated pathway-name gutter in vector exports.
+            for collection in dendrogram_axis.collections:
+                collection.set_clip_on(True)
+        else:
+            fig, axis = plt.subplots(figsize=(fig_width, fig_height))
     else:
         axis = ax
         fig = ax.get_figure()
@@ -12862,7 +14147,11 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
         ]
     else:
         ytick_labels = [_multiomics_heatmap_truncate(label, max_label_length) for label in matrix.index]
-    xtick_labels = [str(col).replace('_', ' ').title() for col in matrix.columns]
+    xtick_labels = (
+        [str(col) for col in matrix.columns]
+        if intersection_mode else
+        [str(col).replace('_', ' ').title() for col in matrix.columns]
+    )
     heatmap = sns.heatmap(
         matrix.astype(float),
         ax=axis,
@@ -12871,7 +14160,7 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
         vmin=vmin,
         vmax=vmax,
         mask=matrix.isna(),
-        linewidths=0.9,
+        linewidths=effective_cell_linewidth,
         linecolor='white',
         annot=annotations if show_values else False,
         fmt='',
@@ -12879,15 +14168,82 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
         cbar_kws={'label': value_label, 'shrink': 0.72, 'pad': 0.025},
     )
     default_title = (
+        'Strict Pathway Intersection NES Heatmap' if pathway_mode and intersection_mode and nes_mode else
+        'Strict Pathway Intersection Direction Heatmap' if pathway_mode and intersection_mode else
+        'Strict Feature Intersection Direction Heatmap' if intersection_mode else
         'Multi-Omics Pathway log2FC Heatmap' if pathway_mode and directional_mode else
         'Multi-Omics Pathway Evidence Heatmap' if pathway_mode else
         'Multi-Omics Evidence Heatmap'
     )
-    axis.set_title(custom_title or default_title, fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', pad=16)
-    axis.set_xlabel('Omics layer', fontsize=label_fontsize, fontfamily='Arial', labelpad=10)
-    axis.set_ylabel(row_label, fontsize=label_fontsize, fontfamily='Arial', labelpad=10)
-    axis.set_xticklabels(xtick_labels, rotation=28, ha='right', fontsize=tick_fontsize, fontfamily='Arial')
-    axis.set_yticklabels(ytick_labels, rotation=0, fontsize=tick_fontsize, fontfamily='Arial')
+    display_title = custom_title or default_title
+    if row_count > 200 and not re.search(r'\bn\s*=\s*[0-9,]+', str(display_title), flags=re.IGNORECASE):
+        display_title = f'{display_title} (n={row_count:,})'
+    axis.set_title(display_title, fontsize=title_fontsize, fontweight='bold', fontfamily='Arial', pad=16)
+    axis.set_xlabel(
+        'Dataset' if intersection_mode else 'Omics layer',
+        fontsize=label_fontsize,
+        fontfamily='Arial',
+        labelpad=10,
+    )
+    axis.set_ylabel(
+        '' if row_linkage is not None else row_label,
+        fontsize=label_fontsize,
+        fontfamily='Arial',
+        labelpad=10,
+    )
+    axis.set_xticks(np.arange(layer_count, dtype=float) + 0.5)
+    axis.set_xticklabels(
+        xtick_labels, rotation=28, ha='right',
+        fontsize=tick_fontsize, fontfamily='Arial'
+    )
+    # Seaborn automatically thins ticks for large matrices. Passing every
+    # row label to that shortened locator raises a FixedLocator mismatch.
+    # Set matched tick positions explicitly and thin only the visible labels.
+    max_visible_row_labels = 100 if fig_height >= 16 else 70
+    if not show_row_labels:
+        visible_row_indices = np.array([], dtype=int)
+    elif row_count <= max_visible_row_labels:
+        visible_row_indices = np.arange(row_count, dtype=int)
+    else:
+        visible_row_indices = np.unique(np.linspace(
+            0, row_count - 1, max_visible_row_labels, dtype=int
+        ))
+    if len(visible_row_indices):
+        adaptive_row_fontsize = max(
+            5.5,
+            min(float(tick_fontsize), 540.0 / max(len(visible_row_indices), 1)),
+        )
+        if row_label_axis is not None:
+            axis.set_yticks([])
+            axis.set_yticklabels([])
+            row_label_axis.set_xlim(0.0, 1.0)
+            row_label_axis.set_ylim(float(row_count), 0.0)
+            row_label_axis.set_xticks([])
+            row_label_axis.set_yticks([])
+            row_label_axis.set_facecolor('white')
+            for spine in row_label_axis.spines.values():
+                spine.set_visible(False)
+            for index in visible_row_indices:
+                row_label_axis.text(
+                    0.98,
+                    float(index) + 0.5,
+                    ytick_labels[index],
+                    ha='right',
+                    va='center',
+                    fontsize=adaptive_row_fontsize,
+                    fontfamily='Arial',
+                    linespacing=0.92,
+                    clip_on=True,
+                )
+        else:
+            axis.set_yticks(visible_row_indices.astype(float) + 0.5)
+            axis.set_yticklabels(
+                [ytick_labels[index] for index in visible_row_indices],
+                rotation=0, fontsize=adaptive_row_fontsize, fontfamily='Arial'
+            )
+    else:
+        axis.set_yticks([])
+        axis.set_yticklabels([])
     axis.tick_params(axis='both', length=0)
     for spine in axis.spines.values():
         spine.set_visible(False)
@@ -12895,7 +14251,11 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
     if cbar is not None:
         cbar.ax.tick_params(labelsize=max(7, tick_fontsize - 1))
         cbar.set_label(value_label, fontsize=label_fontsize, fontfamily='Arial')
-    if pathway_mode and directional_mode and show_values:
+    if pathway_mode and nes_mode and show_values:
+        note = 'Cell color/number = GSEA NES; red = positive enrichment, blue = negative enrichment; * = significant pathway in that dataset; blank = unavailable NES.'
+    elif pathway_mode and nes_mode:
+        note = 'Cell color = GSEA NES; red = positive enrichment, blue = negative enrichment, white = zero; blank = unavailable NES.'
+    elif pathway_mode and directional_mode and show_values:
         note = 'Cell color/number = mean log2FC of unique mapped candidates; red = positive, blue = negative; * = significant feature support; blank = no mapped log2FC.'
     elif pathway_mode and directional_mode:
         note = 'Cell color = mean log2FC of unique mapped candidates; red = positive, blue = negative, white = zero; blank = no mapped log2FC.'
@@ -12907,6 +14267,12 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
         note = 'Cell color = log2FC; numbers show log2FC; * = significant/candidate in that omics layer; blank cell = not measured, not mapped, or missing log2FC.'
     else:
         note = 'Cell color = log2FC; blank cell = not measured, not mapped, or missing log2FC.'
+    if intersection_mode:
+        note += ' Rows satisfy the recorded dataset-intersection mode and membership basis; see the selection/member audit tables for exact membership.'
+    if row_linkage is not None:
+        note += ' Rows are hierarchically clustered with average linkage and Euclidean distance; the left dendrogram records the displayed order.'
+    if row_count > 200:
+        note += f' All {row_count:,} displayed rows are retained in the colour matrix and clustering.'
     if not metadata.empty and 'priority_class' in metadata.columns:
         priority_count = metadata['priority_class'].dropna().astype(str).nunique()
         if priority_count:
@@ -12925,8 +14291,35 @@ def plot_multiomics_evidence_heatmap(data, output_path=None, feature_col=None, l
     fig._multiomics_evidence_heatmap_matrix = matrix
     fig._multiomics_evidence_heatmap_metadata = metadata
     fig._multiomics_evidence_heatmap_show_values = bool(show_values)
+    fig._multiomics_evidence_heatmap_row_order = pd.DataFrame({
+        'display_order': np.arange(1, len(matrix) + 1, dtype=int),
+        'row_label': matrix.index.astype(str),
+    })
+    dendrogram_bbox = dendrogram_axis.get_position() if dendrogram_axis is not None else None
+    row_label_bbox = row_label_axis.get_position() if row_label_axis is not None else None
+    heatmap_bbox = axis.get_position()
+    fig._multiomics_evidence_heatmap_render_manifest = pd.DataFrame([{
+        'displayed_rows': int(len(matrix)),
+        'dataset_count': int(matrix.shape[1]),
+        'row_clustering_requested': bool(cluster_rows),
+        'row_clustering_applied': bool(row_linkage is not None),
+        'cluster_method': 'average' if row_linkage is not None else '',
+        'cluster_metric': 'euclidean' if row_linkage is not None else '',
+        'input_row_count': int(len(original_row_labels)),
+        'visible_row_label_count': int(len(visible_row_indices)),
+        'row_labels_shown': bool(show_row_labels),
+        'cell_linewidth': float(effective_cell_linewidth),
+        'row_label_layout': 'dedicated_gutter' if row_label_axis is not None else 'heatmap_ticks',
+        'dendrogram_right': float(dendrogram_bbox.x1) if dendrogram_bbox is not None else np.nan,
+        'row_label_left': float(row_label_bbox.x0) if row_label_bbox is not None else np.nan,
+        'row_label_right': float(row_label_bbox.x1) if row_label_bbox is not None else np.nan,
+        'heatmap_left': float(heatmap_bbox.x0),
+    }])
+    fig._multiomics_evidence_heatmap_dendrogram_axis = dendrogram_axis
+    fig._multiomics_evidence_heatmap_row_label_axis = row_label_axis
     fig._vis_skip_auto_layout = True
-    fig.tight_layout(rect=[0.02, 0.055, 0.98, 0.98])
+    if row_linkage is None or ax is not None:
+        fig.tight_layout(rect=[0.02, 0.055, 0.98, 0.98])
     if output_path:
         _save_publication_figure(fig, output_path, preferred_dpi=1200, bbox_inches='tight', pad_inches=0.25)
     return fig
@@ -13273,7 +14666,8 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
                            max_pairs=6, show_labels=True, show_regression=True,
                            show_grid=True, colors=None, point_size=58,
                            point_alpha=0.82, title_fontsize=14, label_fontsize=11,
-                           tick_fontsize=9, legend_fontsize=9, ax=None):
+                           tick_fontsize=9, legend_fontsize=9,
+                           correlation_method='pearson', ax=None):
     """Draw pairwise cross-omics log2FC concordance scatter plots."""
     pairs = _omics_corr_prepare_pairs(
         data,
@@ -13342,6 +14736,9 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
         False: 'Not both candidates',
     }
     summary_rows = []
+    correlation_method = str(correlation_method or 'pearson').strip().casefold()
+    if correlation_method not in ('pearson', 'spearman'):
+        raise ValueError('correlation_method must be pearson or spearman.')
     flat_axes = axes.flatten()
     legend_items = {}
     omics_label_connectors_used = False
@@ -13349,15 +14746,21 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
         axis = flat_axes[idx]
         sub = pairs[pairs['_corr_pair'] == pair_name].copy()
         sub['_corr_abs_mean'] = (sub['_corr_x'].abs() + sub['_corr_y'].abs()) / 2.0
-        r, p = _omics_corr_value_stats(sub['_corr_x'], sub['_corr_y'])
-        summary_rows.append({
+        r, p = _omics_corr_value_stats(
+            sub['_corr_x'], sub['_corr_y'], method=correlation_method
+        )
+        summary_row = {
             'omics_pair': pair_name,
             'n_features': int(len(sub)),
             'item_type': item_type,
             'value_type': value_label,
-            'pearson_r': r,
-            'pearson_pvalue': p,
-        })
+            'correlation_method': correlation_method,
+            'pearson_r': r if correlation_method == 'pearson' else np.nan,
+            'pearson_pvalue': p if correlation_method == 'pearson' else np.nan,
+            'spearman_rho': r if correlation_method == 'spearman' else np.nan,
+            'spearman_pvalue': p if correlation_method == 'spearman' else np.nan,
+        }
+        summary_rows.append(summary_row)
         axis.set_facecolor('white')
         if color_col and color_col in sub.columns:
             unique_groups = []
@@ -13441,9 +14844,10 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
         y_label = f'{value_label} - {_shorten_plot_text(y_layer, 20)}' if y_layer else f'{value_label} - Y omics'
         axis.set_xlabel(x_label, fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
         axis.set_ylabel(y_label, fontsize=label_fontsize, fontfamily='Arial', labelpad=8)
+        coefficient_label = 'ρ' if correlation_method == 'spearman' else 'r'
         stats_text = f'n={len(sub)}'
         if not pd.isna(r):
-            stats_text += f'\nr={r:.2f}'
+            stats_text += f'\n{coefficient_label}={r:.2f}'
         if not pd.isna(p):
             stats_text += f'\np={p:.2g}'
         axis.text(
@@ -13543,8 +14947,14 @@ def plot_omics_correlation(data, output_path=None, x_col=None, y_col=None, pair_
     if pathway_mode:
         fig.text(
             0.5, 0.012,
-            'Pearson r compares within-omics pathway evidence percentile ranks across pathways; this is not sample-level pathway activity correlation.',
-            ha='center', va='bottom', fontsize=max(7, tick_fontsize - 1),
+            (
+                f'{correlation_method.title()} correlation compares matched pathway NES values across omics; '
+                '\nthis is not sample-level pathway activity correlation.'
+                if value_label == 'Pathway NES'
+                else f'{correlation_method.title()} correlation compares within-omics pathway evidence percentile ranks across pathways; '
+                '\nthis is not sample-level pathway activity correlation.'
+            ),
+            ha='center', va='bottom', multialignment='center', fontsize=max(7, tick_fontsize - 1),
             fontfamily='Arial', color='#4A5568',
         )
         bottom_margin = 0.17 if legend_items else 0.08
@@ -13710,7 +15120,7 @@ def plot_multi_heatmap_sidebyside(datasets, group_configs=None, labels=None,
     regulation_type : str or None
         调控类型筛选
     rank_by : str
-        Top N 排名指标：log2fc 或 padj
+        Top N 排名指标：log2fc、padj 或 pvalue
     both_top_mode : str
         Both 模式：overall 或 per_direction
     
@@ -13876,7 +15286,7 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
     custom_cmap : colormap or None
         自定义热图色条
     rank_by : str
-        Top N 排名指标：log2fc 或 padj
+        Top N 排名指标：log2fc、padj 或 pvalue
     both_top_mode : str
         Both 模式：overall 或 per_direction
     
@@ -13960,6 +15370,8 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
         if 'log2fc' in df.columns:
             rank_frame = pd.DataFrame(index=df.index)
             rank_frame['log2fc'] = pd.to_numeric(df['log2fc'], errors='coerce')
+            if 'pvalue' in df.columns:
+                rank_frame['pvalue'] = pd.to_numeric(df['pvalue'], errors='coerce')
             if 'padj' in df.columns:
                 rank_frame['padj'] = pd.to_numeric(df['padj'], errors='coerce')
             ranking_frames.append(rank_frame)
@@ -14016,12 +15428,14 @@ def plot_multi_heatmap_merged(datasets, group_configs=None, labels=None,
         ax.text(0.5, 0.5, 'No overlapping genes found', ha='center', va='center')
         return fig
     
-    # Top N 筛选：多数据集使用平均 log2FC 与最小 padj 聚合排名。
+    # Top N 筛选：多数据集使用平均 log2FC 与最小 p/padj 聚合排名。
     if top_n:
         aggregated_rank = None
         if ranking_frames:
             combined_rank = pd.concat(ranking_frames, axis=0)
             rank_aggregation = {'log2fc': 'mean'}
+            if 'pvalue' in combined_rank.columns:
+                rank_aggregation['pvalue'] = 'min'
             if 'padj' in combined_rank.columns:
                 rank_aggregation['padj'] = 'min'
             aggregated_rank = combined_rank.groupby(level=0, sort=False).agg(rank_aggregation)
@@ -14366,10 +15780,150 @@ def create_patchwork(plot_func, datasets, grid=None, titles=None,
     return fig
 
 
+def _resolve_overlay_group_labels(datasets, labels):
+    """Prefer concise omics names over duplicated result-file stems."""
+    resolved = [
+        str(labels[idx]).strip() if idx < len(labels) and str(labels[idx]).strip()
+        else f'Group {idx + 1}'
+        for idx in range(len(datasets))
+    ]
+    normalized = [label.casefold() for label in resolved]
+    duplicate_counts = {
+        value: normalized.count(value) for value in set(normalized)
+    }
+    generic_stems = {
+        'differential_all_results', 'differential_significant_results',
+        'pvalue_results', 'significant_pvalue_results', 'volcano_plot_data',
+    }
+    for idx, df in enumerate(datasets):
+        current_key = resolved[idx].casefold()
+        should_replace = (
+            duplicate_counts.get(current_key, 0) > 1
+            or current_key in generic_stems
+        )
+        if not should_replace:
+            continue
+        omics_col = next(
+            (col for col in df.columns if str(col).strip().lower() == 'omics_type'),
+            None,
+        )
+        if omics_col is not None:
+            omics_values = [
+                str(value).strip()
+                for value in df[omics_col].dropna().unique()
+                if str(value).strip().casefold() not in {'', 'nan', 'none', 'null'}
+            ]
+            if len(omics_values) == 1:
+                resolved[idx] = omics_values[0].replace('_', ' ').title()
+                continue
+        if duplicate_counts.get(current_key, 0) > 1:
+            resolved[idx] = f'Group {idx + 1}'
+    return resolved
+
+
+def _select_overlay_intersection_top_keys(
+        datasets, pval_col, pvalue_threshold, log2fc_threshold, top_n,
+        regulation_type='Both', rank_by='log2fc', both_top_mode='overall'):
+    """Select conservative Top N keys that are significant in every dataset.
+
+    Effect-size ranking uses the smallest absolute log2FC across groups. P-value
+    ranking uses the largest (least favorable) value across groups. This keeps
+    one exceptionally strong omics layer from masking a weak layer.
+    """
+    significant_frames = []
+    for df in datasets:
+        if pval_col not in df.columns or 'log2fc' not in df.columns:
+            return set()
+        significant = df[
+            (df[pval_col] < pvalue_threshold)
+            & (df['log2fc'].abs() > log2fc_threshold)
+        ].copy()
+        significant_frames.append(significant)
+
+    if not significant_frames:
+        return set()
+    common_keys = set(significant_frames[0]['_overlay_gene_key'].astype(str))
+    for frame in significant_frames[1:]:
+        common_keys &= set(frame['_overlay_gene_key'].astype(str))
+    if not common_keys:
+        return set()
+
+    summary_rows = []
+    for gene_key in sorted(common_keys):
+        group_rows = []
+        for frame in significant_frames:
+            matches = frame[frame['_overlay_gene_key'].astype(str) == gene_key]
+            if matches.empty:
+                group_rows = []
+                break
+            group_rows.append(matches.sort_values(pval_col, kind='mergesort').iloc[0])
+        if not group_rows:
+            continue
+
+        fold_changes = [float(row['log2fc']) for row in group_rows]
+        all_up = all(value > 0 for value in fold_changes)
+        all_down = all(value < 0 for value in fold_changes)
+        regulation = str(regulation_type or 'Both')
+        if regulation == 'Up-regulated' and not all_up:
+            continue
+        if regulation == 'Down-regulated' and not all_down:
+            continue
+        if (
+            regulation == 'Both'
+            and _normalize_both_top_mode(both_top_mode) == 'per_direction'
+            and not (all_up or all_down)
+        ):
+            continue
+
+        conservative_effect = min(abs(value) for value in fold_changes)
+        if all_down:
+            conservative_effect *= -1
+        elif not all_up:
+            conservative_effect *= 1 if fold_changes[0] >= 0 else -1
+
+        row_data = {
+            '_overlay_gene_key': gene_key,
+            'log2fc': conservative_effect,
+            '_intersection_direction': (
+                'up' if all_up else 'down' if all_down else 'discordant'
+            ),
+        }
+        for metric in ('padj', 'pvalue'):
+            values = []
+            for row in group_rows:
+                try:
+                    value = float(row.get(metric, np.nan))
+                except (TypeError, ValueError):
+                    value = np.nan
+                values.append(value)
+            row_data[metric] = max(values) if all(np.isfinite(values)) else np.nan
+        summary_rows.append(row_data)
+
+    if not summary_rows:
+        return set()
+    summary = pd.DataFrame(summary_rows)
+    effective_rank = _normalize_top_rank_metric(rank_by)
+    if effective_rank in {'padj', 'pvalue'} and not summary[effective_rank].notna().all():
+        summary = summary.drop(columns=[effective_rank])
+        effective_rank = 'log2fc'
+    selected = _select_top_ranked_rows(
+        summary,
+        top_n=top_n,
+        regulation_type=regulation_type,
+        rank_by=effective_rank,
+        both_top_mode=both_top_mode,
+    )
+    return set(selected['_overlay_gene_key'].astype(str))
+
+
 def create_overlay(datasets, labels=None, figsize=(10, 8), 
                    plot_type='volcano', identifier_column=None,
                    pvalue_threshold=0.05, log2fc_threshold=1.0,
-                   group_colors=None, down_colors=None, overlap_color=None, **kwargs):
+                   group_colors=None, down_colors=None, overlap_color=None,
+                   significance_col='padj', plot_method='Default', top_n=10,
+                   selected_genes=None, regulation_type='Both',
+                   rank_by='log2fc', both_top_mode='overall',
+                   top_n_scope='each_group', **kwargs):
     """
     多组数据叠加显示：用不同颜色区分各组独有和共有的数据点
     
@@ -14384,11 +15938,19 @@ def create_overlay(datasets, labels=None, figsize=(10, 8),
     plot_type : str
         图表类型：'volcano', 'heatmap', 'box', 'bar'
     identifier_column : str, optional
-        用于识别元素身份的列名。如果为 None，使用 DataFrame 索引
+        用于识别元素身份的列名。如果为 None，自动识别基因/特征列或文本索引
     pvalue_threshold : float
         p值阈值
     log2fc_threshold : float
         log2FC阈值
+    plot_method : str
+        标注模式：'Default'、'Specific Genes Volcano' 或 'Top N Genes'
+    top_n : int
+        Top N 模式下每个数据集标注的显著基因数量
+    selected_genes : list of str, optional
+        Specific Genes 模式下需要标注的基因
+    top_n_scope : str
+        Top N 来源：'each_group'、'intersection' 或 'group:<index>'
     **kwargs :
         其他绘图参数
     
@@ -14417,7 +15979,14 @@ def create_overlay(datasets, labels=None, figsize=(10, 8),
     if plot_type == 'volcano':
         return _overlay_volcano(datasets, labels, figsize, identifier_column,
                                group_colors, down_colors, overlap_color,
-                               pvalue_threshold, log2fc_threshold, **kwargs)
+                               pvalue_threshold, log2fc_threshold,
+                               significance_col=significance_col,
+                               plot_method=plot_method, top_n=top_n,
+                               selected_genes=selected_genes,
+                               regulation_type=regulation_type,
+                               rank_by=rank_by, both_top_mode=both_top_mode,
+                               top_n_scope=top_n_scope,
+                               **kwargs)
     else:
         # 其他图表类型暂用简单叠加
         fig, ax = plt.subplots(figsize=figsize)
@@ -14428,7 +15997,12 @@ def create_overlay(datasets, labels=None, figsize=(10, 8),
 
 def _overlay_volcano(datasets, labels, figsize, identifier_column,
                      group_colors, down_colors, overlap_color,
-                     pvalue_threshold=0.05, log2fc_threshold=1.0, **kwargs):
+                     pvalue_threshold=0.05, log2fc_threshold=1.0,
+                     significance_col='padj', plot_method='Default', top_n=10,
+                     selected_genes=None, regulation_type='Both',
+                     rank_by='log2fc', both_top_mode='overall',
+                     top_n_scope='each_group',
+                     highlight_point_size=50, gene_label_fontsize=9, **kwargs):
     """
     多组火山图叠加：不同组用不同颜色，共有基因按交集组合用不同颜色，
     区分上调（log2fc > threshold）和下调（log2fc < -threshold）基因
@@ -14436,10 +16010,44 @@ def _overlay_volcano(datasets, labels, figsize, identifier_column,
     import matplotlib.pyplot as plt
     import matplotlib.patches as mpatches
     import numpy as np
-    from itertools import combinations
-    
+
     fig, ax = plt.subplots(figsize=figsize)
     n = len(datasets)
+    labels = _resolve_overlay_group_labels(datasets, labels)
+    group_tags = [f'G{idx + 1}' for idx in range(n)]
+
+    # CSV/Excel files are loaded with a RangeIndex, so using the row number as
+    # the identifier would create false overlaps. Resolve a readable feature
+    # column first and keep a case-insensitive key for matching and annotation.
+    prepared_datasets = []
+    invalid_identifiers = {'', 'nan', 'none', 'null', '<na>'}
+    for dataset_idx, source_df in enumerate(datasets):
+        detected_label_column = _volcano_gene_label_column(source_df)
+        has_text_index = (
+            source_df.index.dtype == 'object'
+            or source_df.index.dtype.name == 'string'
+        )
+        df = _ensure_volcano_gene_name_column(source_df.copy())
+        if identifier_column and identifier_column in df.columns:
+            identities = df[identifier_column].astype(str).str.strip()
+            fallback = df['gene_name'].astype(str).str.strip()
+            invalid_mask = identities.str.lower().isin(invalid_identifiers)
+            identities = identities.where(~invalid_mask, fallback)
+        else:
+            identities = df['gene_name'].astype(str).str.strip()
+        df['_overlay_gene_label'] = identities
+        if not identifier_column and detected_label_column is None and not has_text_index:
+            # Generated Feature_1 labels are local row labels, not biological
+            # identifiers, and therefore must never imply cross-file overlap.
+            df['_overlay_gene_key'] = [
+                f'{dataset_idx}::{identity.casefold()}' for identity in identities
+            ]
+        else:
+            df['_overlay_gene_key'] = identities.str.casefold()
+        if 'log2fc' in df.columns:
+            df['log2fc'] = pd.to_numeric(df['log2fc'], errors='coerce')
+        prepared_datasets.append(df)
+    datasets = prepared_datasets
     
     # 默认下调颜色（对比度较高的冷色系）
     if down_colors is None:
@@ -14455,10 +16063,7 @@ def _overlay_volcano(datasets, labels, figsize, identifier_column,
     # 获取每组的基因集合
     gene_sets = []
     for df in datasets:
-        if identifier_column and identifier_column in df.columns:
-            genes = set(df[identifier_column].astype(str))
-        else:
-            genes = set(df.index.astype(str))
+        genes = set(df['_overlay_gene_key'])
         gene_sets.append(genes)
     
     # 确定每个基因属于哪些组（用 frozenset 表示成员关系）
@@ -14496,23 +16101,61 @@ def _overlay_volcano(datasets, labels, figsize, identifier_column,
         unique = {gene for gene, mem in gene_membership.items() if mem == frozenset([i])}
         unique_genes_per_group.append(unique)
     
-    # 检测p值列名
-    pval_col = 'padj'
+    # Use the significance metric selected on the visualization page.
+    pval_col = _normalize_volcano_significance_column(significance_col)
+    for df in datasets:
+        if pval_col in df.columns:
+            df[pval_col] = pd.to_numeric(df[pval_col], errors='coerce')
+
+    significant_gene_sets = []
+    for df in datasets:
+        if pval_col not in df.columns or 'log2fc' not in df.columns:
+            significant_gene_sets.append(set())
+            continue
+        significant_mask = (
+            (df[pval_col] < pvalue_threshold)
+            & (df['log2fc'].abs() > log2fc_threshold)
+        )
+        significant_gene_sets.append(
+            set(df.loc[significant_mask, '_overlay_gene_key'].astype(str))
+        )
+
+    # Keep each group's actual coordinates. A shared biological identifier can
+    # have very different effects across omics layers and must not be collapsed
+    # to whichever dataset happens to appear first.
+    plotted_gene_points = {}
+
+    def remember_drawn_points(frame, group_idx):
+        if frame is None or frame.empty:
+            return
+        for _, row in frame.iterrows():
+            key = str(row.get('_overlay_gene_key', '')).strip().casefold()
+            try:
+                fold_change = float(row.get('log2fc', np.nan))
+                significance = float(row.get(pval_col, np.nan))
+            except (TypeError, ValueError):
+                continue
+            if not key or not (np.isfinite(fold_change) and np.isfinite(significance)):
+                continue
+            plotted_gene_points.setdefault((key, group_idx), {
+                'x': fold_change,
+                'y': -np.log10(max(significance, 1e-300)),
+                'label': str(row.get('_overlay_gene_label', key)).strip(),
+                'group_idx': group_idx,
+            })
     
     # 为每组绘制独有基因
     for i, df in enumerate(datasets):
-        if identifier_column and identifier_column in df.columns:
-            gene_col = df[identifier_column].astype(str)
-        else:
-            gene_col = df.index.astype(str)
+        gene_col = df['_overlay_gene_key']
         
         # 确保有必要的列
-        if 'padj' not in df.columns or 'log2fc' not in df.columns:
+        if pval_col not in df.columns or 'log2fc' not in df.columns:
             continue
         
         # 独有基因
         mask_unique = gene_col.isin(unique_genes_per_group[i])
         df_unique = df[mask_unique.values] if hasattr(mask_unique, 'values') else df[mask_unique]
+        remember_drawn_points(df_unique, i)
         
         if len(df_unique) > 0:
             neg_log10p = -np.log10(df_unique[pval_col].clip(lower=1e-300))
@@ -14542,51 +16185,236 @@ def _overlay_volcano(datasets, labels, figsize, identifier_column,
         # 图例条目
         up_color = group_colors[i % len(group_colors)] if group_colors else '#E74C3C'
         dn_color = down_colors[i % len(down_colors)] if down_colors else '#3498DB'
-        legend_handles.append(mpatches.Patch(color=up_color, label=f'{labels[i]} Up'))
-        legend_handles.append(mpatches.Patch(color=dn_color, label=f'{labels[i]} Down'))
+        legend_handles.append(mpatches.Patch(
+            color=up_color, label=f'{group_tags[i]} {labels[i]} Up'
+        ))
+        legend_handles.append(mpatches.Patch(
+            color=dn_color, label=f'{group_tags[i]} {labels[i]} Down'
+        ))
     
     # 绘制各交集组合的基因
+    significant_intersection_keys = set()
+    partial_significant_points = set()
     for combo in sorted_overlaps:
         combo_color = overlap_color_map[combo]
         # 获取属于该交集组合的基因
         combo_genes = {gene for gene, mem in gene_membership.items() if mem == combo}
+        fully_significant_genes = {
+            gene for gene in combo_genes
+            if all(gene in significant_gene_sets[idx] for idx in combo)
+        }
+        significant_intersection_keys.update(fully_significant_genes)
+        for group_idx in combo:
+            partial_significant_points.update(
+                (gene, group_idx)
+                for gene in combo_genes - fully_significant_genes
+                if gene in significant_gene_sets[group_idx]
+            )
         
         if not combo_genes:
             continue
         
-        # 使用第一个参与该交集的数据集的数据来绘制
-        first_group_idx = min(combo)
-        df_ref = datasets[first_group_idx]
-        if identifier_column and identifier_column in df_ref.columns:
-            gene_col = df_ref[identifier_column].astype(str)
-        else:
-            gene_col = df_ref.index.astype(str)
-        
-        if 'padj' not in df_ref.columns or 'log2fc' not in df_ref.columns:
+        # Represent each shared gene once, using the first participating group
+        # as the coordinate and base-color reference.
+        coordinate_group_idx = min(combo)
+        df_ref = datasets[coordinate_group_idx]
+        if pval_col not in df_ref.columns or 'log2fc' not in df_ref.columns:
             continue
-        
+        gene_col = df_ref['_overlay_gene_key']
         mask_combo = gene_col.isin(combo_genes)
         df_combo = df_ref[mask_combo.values] if hasattr(mask_combo, 'values') else df_ref[mask_combo]
+        remember_drawn_points(df_combo, coordinate_group_idx)
+
+        if len(df_combo) == 0:
+            continue
+        neg_log10p_combo = -np.log10(df_combo[pval_col].clip(lower=1e-300))
+        combo_gene_keys = df_combo['_overlay_gene_key'].astype(str)
+        ns_combo_mask = (
+            (df_combo[pval_col] >= pvalue_threshold)
+            | (df_combo['log2fc'].abs() <= log2fc_threshold)
+        )
+        if ns_combo_mask.sum() > 0:
+            ax.scatter(
+                df_combo.loc[ns_combo_mask, 'log2fc'],
+                neg_log10p_combo[ns_combo_mask],
+                c='#CCCCCC', alpha=0.3, s=15, edgecolors='none'
+            )
+        fully_sig_combo_mask = (
+            ~ns_combo_mask & combo_gene_keys.isin(fully_significant_genes)
+        )
+        if fully_sig_combo_mask.sum() > 0:
+            ax.scatter(
+                df_combo.loc[fully_sig_combo_mask, 'log2fc'],
+                neg_log10p_combo[fully_sig_combo_mask],
+                c=combo_color, alpha=0.7, s=25, edgecolors='none', zorder=5
+            )
+
+        partial_sig_mask = ~ns_combo_mask & ~fully_sig_combo_mask
+        partial_up_mask = partial_sig_mask & (
+            df_combo['log2fc'] > log2fc_threshold
+        )
+        partial_down_mask = partial_sig_mask & (
+            df_combo['log2fc'] < -log2fc_threshold
+        )
+        if partial_up_mask.sum() > 0:
+            ax.scatter(
+                df_combo.loc[partial_up_mask, 'log2fc'],
+                neg_log10p_combo[partial_up_mask],
+                c=group_colors[coordinate_group_idx % len(group_colors)],
+                alpha=0.6, s=20, edgecolors='none', zorder=4,
+            )
+        if partial_down_mask.sum() > 0:
+            ax.scatter(
+                df_combo.loc[partial_down_mask, 'log2fc'],
+                neg_log10p_combo[partial_down_mask],
+                c=down_colors[coordinate_group_idx % len(down_colors)],
+                alpha=0.6, s=20, edgecolors='none', zorder=4,
+            )
         
-        if len(df_combo) > 0:
-            neg_log10p_combo = -np.log10(df_combo[pval_col].clip(lower=1e-300))
-            
-            # Not significant
-            ns_combo_mask = (df_combo[pval_col] >= pvalue_threshold) | (df_combo['log2fc'].abs() <= log2fc_threshold)
-            if ns_combo_mask.sum() > 0:
-                ax.scatter(df_combo.loc[ns_combo_mask, 'log2fc'], neg_log10p_combo[ns_combo_mask],
-                          c='#CCCCCC', alpha=0.3, s=15, edgecolors='none')
-            
-            # Significant shared genes (用交集颜色)
-            sig_combo_mask = ~ns_combo_mask
-            if sig_combo_mask.sum() > 0:
-                ax.scatter(df_combo.loc[sig_combo_mask, 'log2fc'], neg_log10p_combo[sig_combo_mask],
-                          c=combo_color, alpha=0.7, s=25, edgecolors='none', zorder=5)
-        
-        # 交集图例标签
-        combo_labels = [labels[idx] for idx in sorted(combo)]
-        legend_label = ' ∩ '.join(combo_labels)
-        legend_handles.append(mpatches.Patch(color=combo_color, label=legend_label))
+        if fully_significant_genes:
+            combo_tags = [group_tags[idx] for idx in sorted(combo)]
+            legend_label = 'Significant intersection: ' + ' ∩ '.join(combo_tags)
+            legend_handles.append(mpatches.Patch(
+                color=combo_color, label=legend_label
+            ))
+
+    # Resolve requested labels after all scatter layers are built. Specific
+    # genes may be non-significant. Ranking can still come from a chosen group,
+    # while shared-gene coordinates are deliberately resolved to the first
+    # participating group so every biological identifier is drawn only once.
+    label_points = set()
+    normalized_method = str(plot_method or 'Default').strip()
+    if normalized_method == 'Specific Genes Volcano':
+        requested_keys = {
+            str(gene).strip().casefold()
+            for gene in (selected_genes or [])
+            if str(gene).strip()
+        }
+        alias_names = {
+            'gene_name', 'gene', 'gene_id', 'geneid', 'gene symbol',
+            'gene_symbol', 'genesymbol', 'symbol', 'feature_name',
+            'feature_id', 'protein', 'protein_name', 'metabolite',
+            'metabolite_name',
+        }
+        for group_idx, df in enumerate(datasets):
+            alias_columns = [
+                col for col in df.columns
+                if str(col).strip().lower() in alias_names
+            ]
+            for _, row in df.iterrows():
+                aliases = {
+                    str(row.get('_overlay_gene_label', '')).strip().casefold(),
+                    str(row.get('_overlay_gene_key', '')).strip().casefold(),
+                }
+                aliases.update(
+                    str(row.get(col, '')).strip().casefold()
+                    for col in alias_columns
+                )
+                if aliases & requested_keys:
+                    label_points.add((
+                        str(row['_overlay_gene_key']).casefold(),
+                        group_idx,
+                    ))
+    elif normalized_method == 'Top N Genes':
+        normalized_scope = str(top_n_scope or 'each_group').strip().lower()
+        if normalized_scope == 'intersection':
+            selected_keys = _select_overlay_intersection_top_keys(
+                datasets,
+                pval_col=pval_col,
+                pvalue_threshold=pvalue_threshold,
+                log2fc_threshold=log2fc_threshold,
+                top_n=top_n,
+                regulation_type=regulation_type,
+                rank_by=rank_by,
+                both_top_mode=both_top_mode,
+            )
+            for gene_key in selected_keys:
+                for group_idx in range(len(datasets)):
+                    label_points.add((gene_key, group_idx))
+        else:
+            selected_group_indices = list(range(len(datasets)))
+            if normalized_scope.startswith('group:'):
+                try:
+                    selected_idx = int(normalized_scope.split(':', 1)[1])
+                except (TypeError, ValueError):
+                    selected_idx = -1
+                selected_group_indices = (
+                    [selected_idx] if 0 <= selected_idx < len(datasets) else []
+                )
+            for group_idx in selected_group_indices:
+                df = datasets[group_idx]
+                if pval_col not in df.columns or 'log2fc' not in df.columns:
+                    continue
+                significant = df[
+                    (df[pval_col] < pvalue_threshold)
+                    & (df['log2fc'].abs() > log2fc_threshold)
+                ].copy()
+                selected = _select_top_ranked_rows(
+                    significant,
+                    top_n=top_n,
+                    regulation_type=regulation_type,
+                    rank_by=rank_by,
+                    both_top_mode=both_top_mode,
+                )
+                label_points.update(
+                    (str(key).casefold(), group_idx)
+                    for key in selected['_overlay_gene_key']
+                )
+
+    annotation_records = []
+    if label_points:
+        annotation_targets = {}
+        for gene_key, source_group_idx in label_points:
+            membership = gene_membership.get(
+                gene_key, frozenset([source_group_idx])
+            )
+            coordinate_group_idx = (
+                min(membership) if len(membership) > 1 else source_group_idx
+            )
+            annotation_targets.setdefault(
+                (gene_key, coordinate_group_idx), set()
+            ).add(source_group_idx)
+        specific_mode = normalized_method == 'Specific Genes Volcano'
+        for (gene_key, group_idx), source_group_indices in sorted(
+                annotation_targets.items()):
+            point = plotted_gene_points.get((gene_key, group_idx))
+            if point is None:
+                continue
+            display_label = point['label']
+            if point['x'] > log2fc_threshold:
+                outline_color = group_colors[group_idx % len(group_colors)]
+            elif point['x'] < -log2fc_threshold:
+                outline_color = down_colors[group_idx % len(down_colors)]
+            else:
+                outline_color = '#555555'
+            ax.scatter(
+                [point['x']], [point['y']], s=highlight_point_size,
+                facecolors='none', edgecolors=outline_color, linewidths=1.2,
+                zorder=7,
+            )
+            annotation = ax.annotate(
+                display_label,
+                xy=(point['x'], point['y']),
+                xytext=(5, 5), textcoords='offset points',
+                fontsize=gene_label_fontsize,
+                fontweight='bold' if specific_mode else 'normal',
+                bbox=dict(
+                    boxstyle='round,pad=0.3',
+                    facecolor='yellow' if specific_mode else 'white',
+                    edgecolor=outline_color,
+                    alpha=0.7,
+                ),
+                zorder=8,
+            )
+            annotation_records.append({
+                'gene': point['label'],
+                'group': labels[group_idx],
+                'group_idx': group_idx,
+                'source_group_indices': sorted(source_group_indices),
+                'x': point['x'],
+                'y': point['y'],
+                'text': annotation.get_text(),
+            })
     
     # Not significant 图例
     legend_handles.append(mpatches.Patch(color='#CCCCCC', label='Not Significant'))
@@ -14601,14 +16429,42 @@ def _overlay_volcano(datasets, labels, figsize, identifier_column,
     
     # 设置标签和标题
     ax.set_xlabel('log2(Fold Change)', fontsize=11)
-    ax.set_ylabel('-log10(adjusted p-value)', fontsize=11)
-    ax.set_title('Multi-Group Volcano Plot', fontsize=13, fontweight='bold')
+    significance_label = 'raw p-value' if pval_col == 'pvalue' else 'adjusted p-value'
+    ax.set_ylabel(f'-log10({significance_label})', fontsize=11)
+    plot_title = 'Multi-Group Volcano Plot'
+    normalized_scope = str(top_n_scope or 'each_group').strip().lower()
+    if normalized_method == 'Top N Genes':
+        if normalized_scope == 'intersection':
+            plot_title += f' - Top {top_n} Significant Intersection'
+        elif normalized_scope.startswith('group:'):
+            try:
+                title_group_idx = int(normalized_scope.split(':', 1)[1])
+            except (TypeError, ValueError):
+                title_group_idx = -1
+            if 0 <= title_group_idx < len(labels):
+                plot_title += f' - Top {top_n} ({labels[title_group_idx]})'
+        else:
+            plot_title += f' - Top {top_n} per Group'
+    elif normalized_method == 'Specific Genes Volcano':
+        plot_title += ' - Specific Genes'
+    ax.set_title(plot_title, fontsize=13, fontweight='bold')
     
     # 图例
     ax.legend(handles=legend_handles, loc='upper right', fontsize=9, framealpha=0.9)
     legend = ax.get_legend()
     if legend:
         legend.set_draggable(True)
+
+    fig._multi_group_volcano_annotations = annotation_records
+    fig._multi_group_volcano_top_n_scope = str(top_n_scope or 'each_group')
+    fig._multi_group_volcano_coordinate_policy = 'first_group'
+    fig._multi_group_volcano_group_labels = list(labels)
+    fig._multi_group_volcano_significant_intersection_keys = set(
+        significant_intersection_keys
+    )
+    fig._multi_group_volcano_partial_significant_points = set(
+        partial_significant_points
+    )
     
     fig.tight_layout(pad=1.5)
     return fig

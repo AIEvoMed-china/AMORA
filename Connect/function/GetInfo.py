@@ -7,6 +7,8 @@ import os
 import tempfile
 import contextlib
 import io
+import hashlib
+from collections import OrderedDict
 
 # Keep PyDESeq2/joblib stable inside the desktop app.  The default loky
 # process backend can leave transient joblib memmap folders behind on Windows,
@@ -31,9 +33,147 @@ os.environ.setdefault('JOBLIB_TEMP_FOLDER', _JOBLIB_TEMP)
 
 from pydeseq2.dds import DeseqDataSet
 from pydeseq2.ds import DeseqStats
+try:
+    from function.matrix_io import validate_feature_identifiers
+except ImportError:
+    try:
+        from Connect.function.matrix_io import validate_feature_identifiers
+    except ImportError:
+        from matrix_io import validate_feature_identifiers
+try:
+    from function.deseq2_shrinkage import (
+        LFC_SHRINKAGE_NONE,
+        apply_deseq2_lfc_shrinkage,
+    )
+except ImportError:
+    try:
+        from Connect.function.deseq2_shrinkage import (
+            LFC_SHRINKAGE_NONE,
+            apply_deseq2_lfc_shrinkage,
+        )
+    except ImportError:
+        from deseq2_shrinkage import (
+            LFC_SHRINKAGE_NONE,
+            apply_deseq2_lfc_shrinkage,
+        )
 #成功版本
 # 检查是否是PyInstaller打包的frozen应用
 _IS_FROZEN = getattr(sys, 'frozen', False)
+
+# Repeated contrasts from the same multi-level DESeq2 design should reuse the
+# fitted dispersion/size-factor model.  Keep a small in-process LRU cache so a
+# tissue-wide control/1w/2w/4w/8w fit is shared by its four contrast calls
+# without retaining an unbounded number of large DeseqDataSet objects.
+_DESEQ2_MODEL_CACHE = OrderedDict()
+_DESEQ2_MODEL_CACHE_MAX = 4
+
+
+def _deseq2_model_fingerprint(counts, metadata, design_formula):
+    digest = hashlib.sha256()
+    digest.update(str(design_formula).encode('utf-8'))
+    digest.update(repr(list(counts.index)).encode('utf-8'))
+    digest.update(repr(list(counts.columns)).encode('utf-8'))
+    digest.update(pd.util.hash_pandas_object(counts, index=True).values.tobytes())
+    metadata_for_hash = metadata.copy()
+    for column in metadata_for_hash.columns:
+        metadata_for_hash[column] = metadata_for_hash[column].astype(str)
+    digest.update(repr(list(metadata_for_hash.columns)).encode('utf-8'))
+    digest.update(pd.util.hash_pandas_object(metadata_for_hash, index=True).values.tobytes())
+    return digest.hexdigest()
+
+
+def _get_cached_deseq2_model(model_cache_key, fingerprint):
+    if not model_cache_key:
+        return None
+    key = (str(model_cache_key), str(fingerprint))
+    cached = _DESEQ2_MODEL_CACHE.get(key)
+    if cached is not None:
+        _DESEQ2_MODEL_CACHE.move_to_end(key)
+    return cached
+
+
+def _put_cached_deseq2_model(model_cache_key, fingerprint, dds):
+    if not model_cache_key:
+        return
+    key = (str(model_cache_key), str(fingerprint))
+    _DESEQ2_MODEL_CACHE[key] = dds
+    _DESEQ2_MODEL_CACHE.move_to_end(key)
+    while len(_DESEQ2_MODEL_CACHE) > _DESEQ2_MODEL_CACHE_MAX:
+        _DESEQ2_MODEL_CACHE.popitem(last=False)
+
+
+def _extract_deseq2_normalized_counts(dds, counts_data):
+    """Return PyDESeq2 normalized counts aligned as features x samples."""
+    sample_names = [str(value) for value in counts_data.columns]
+    feature_names = [str(value) for value in counts_data.index]
+    dds_sample_names = [str(value) for value in dds.obs_names]
+    dds_feature_names = [str(value) for value in dds.var_names]
+
+    layers = getattr(dds, 'layers', None)
+    if layers is not None and 'normed_counts' in layers:
+        normed_values = layers['normed_counts']
+        if hasattr(normed_values, 'toarray'):
+            normed_values = normed_values.toarray()
+        normed_values = np.asarray(normed_values, dtype=float)
+        expected_shape = (len(dds_sample_names), len(dds_feature_names))
+        if normed_values.shape != expected_shape:
+            raise RuntimeError(
+                'PyDESeq2 normed_counts has an unexpected shape: '
+                f'{normed_values.shape}, expected {expected_shape}.'
+            )
+        normalized_counts = pd.DataFrame(
+            normed_values,
+            index=dds_sample_names,
+            columns=dds_feature_names,
+        ).T
+    else:
+        # Compatibility path for PyDESeq2 releases that expose size factors
+        # without retaining the normalized-count layer.
+        obs = getattr(dds, 'obs', None)
+        if obs is None or 'size_factors' not in obs:
+            raise RuntimeError(
+                'PyDESeq2 did not expose normed_counts or size_factors; '
+                'normalized counts cannot be exported safely.'
+            )
+        size_factors = pd.Series(
+            pd.to_numeric(obs['size_factors'], errors='coerce').to_numpy(dtype=float),
+            index=dds_sample_names,
+        )
+        aligned_size_factors = size_factors.reindex(sample_names)
+        if (
+            aligned_size_factors.isna().any()
+            or (~np.isfinite(aligned_size_factors.to_numpy(dtype=float))).any()
+            or (aligned_size_factors <= 0).any()
+        ):
+            raise RuntimeError(
+                'PyDESeq2 size_factors are missing, non-finite, or non-positive; '
+                'normalized counts cannot be exported safely.'
+            )
+        numeric_counts = counts_data.apply(pd.to_numeric, errors='coerce').copy()
+        numeric_counts.index = feature_names
+        numeric_counts.columns = sample_names
+        normalized_counts = numeric_counts.div(aligned_size_factors, axis='columns')
+
+    missing_samples = sorted(set(sample_names) - set(normalized_counts.columns))
+    missing_features = sorted(set(feature_names) - set(normalized_counts.index))
+    if missing_samples or missing_features:
+        raise RuntimeError(
+            'PyDESeq2 normalized counts are not aligned with the analysis matrix '
+            f'(missing samples={missing_samples[:5]}, '
+            f'missing features={missing_features[:5]}).'
+        )
+
+    normalized_counts = normalized_counts.reindex(
+        index=feature_names,
+        columns=sample_names,
+    )
+    if not np.isfinite(normalized_counts.to_numpy(dtype=float)).all():
+        raise RuntimeError(
+            'PyDESeq2 normalized counts contain non-finite values and cannot be exported.'
+        )
+    normalized_counts.index = counts_data.index
+    normalized_counts.columns = counts_data.columns
+    return normalized_counts
 
 # 在frozen应用中，强制禁用joblib的多进程以避免弹出多个窗口
 if _IS_FROZEN:
@@ -165,7 +305,16 @@ def apply_pycombat_norm(expression_df, batch_info, conditions=None, progress_cal
 
     return corrected_df
 
-def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值，排序并返回结果
+def GetPValue(data, conditions=None, contrast=None, batch_info=None,
+              p_adjust_method='BH', covariate_metadata=None,
+              continuous_covariates=None, categorical_covariates=None,
+              covariate_sample_column=None,
+              standardize_covariates=True, min_total_count=10,
+              min_nonzero_samples=None,
+              model_cache_key=None,
+              lfc_shrinkage=LFC_SHRINKAGE_NONE,
+              lfc_shrinkage_adapt=True,
+              lfc_shrinkage_coefficient=None):#计算p值，排序并返回结果
     """
     计算p值、log2FC和排序并返回结果
     
@@ -179,8 +328,15 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值
         对比设置，格式为 ['condition', test_group, control_group]
     batch_info : dict, optional
         批次信息，格式为 {batch_name: [sample1, sample2, ...]}，用于批次校正
+    lfc_shrinkage : str, optional
+        ``none``（默认）或 ``pydeseq2_adaptive_map``。启用时仅收缩
+        log2FC/lfcSE；Wald stat、pvalue 和 padj 始终保留未收缩结果。
+    lfc_shrinkage_adapt : bool, optional
+        是否由拟合的 LFC 自适应估计重尾先验尺度，默认 True。
     """
     # 如果没有提供条件，使用默认设置
+    validate_feature_identifiers(data.index, data.index.name or 'GeneID')
+
     if conditions is None:
         # 默认设置（与原代码保持一致）
         conditions = {
@@ -205,10 +361,10 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值
     
     # 过滤掉含有 -1 值的基因（缺失数据）
     # -1 表示该基因在某些样本中不存在，应该完全忽略
-    if -1 in counts_data.values:
-        mask = ~(counts_data == -1).any(axis=1)
-        counts_data = counts_data[mask]
-        filtered_count = (~mask).sum()
+    missing_row_mask = (counts_data == -1).any(axis=1)
+    if missing_row_mask.any():
+        counts_data = counts_data.loc[~missing_row_mask]
+        filtered_count = int(missing_row_mask.sum())
         print(f"GetPValue: Filtered out {filtered_count} genes with missing data (-1). Remaining: {len(counts_data)}")
     
     # 获取基因 ID 信息 - 优先使用 DataFrame 的 index 作为 geneid
@@ -229,29 +385,22 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值
     })
     sample_info = sample_info.set_index('sample')
     
-    # 如果提供了批次信息，添加批次列到sample_info
-    design_factors = "condition"
-    if batch_info is not None:
-        # 创建样本到批次的映射
-        sample_to_batch = {}
-        for batch_name, batch_samples in batch_info.items():
-            for sample in batch_samples:
-                sample_to_batch[sample] = batch_name
-        
-        # 为每个样本添加批次信息
-        batch_column = []
-        for sample in samples:
-            if sample in sample_to_batch:
-                batch_column.append(sample_to_batch[sample])
-            else:
-                raise ValueError(f"样本 {sample} 未在批次配置中找到")
-        
-        sample_info['batch'] = batch_column
-        # 使用多因子设计：先校正批次效应，再比较条件
-        design_factors = ["batch", "condition"]
-    
-    # 转置计数数据以符合DeseqDataSet的要求
-    counts_data_t = counts_data.T
+    try:
+        from function.covariate_design import prepare_covariates, build_linear_design, covariate_formula
+    except ImportError:
+        from Connect.function.covariate_design import prepare_covariates, build_linear_design, covariate_formula
+    prepared_covariates = prepare_covariates(
+        covariate_metadata,
+        samples,
+        continuous_covariates=continuous_covariates,
+        categorical_covariates=categorical_covariates,
+        sample_column=covariate_sample_column,
+        standardize=standardize_covariates,
+        batch_info=batch_info,
+    )
+    for column in prepared_covariates.metadata.columns:
+        sample_info[column] = prepared_covariates.metadata[column]
+    design_formula = covariate_formula(prepared_covariates)
     
     # 如果没有提供对比组，使用默认的'ad'和'h'
     if contrast is None:
@@ -265,31 +414,108 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值
                 contrast = ['condition', condition_list[1], condition_list[0]]
             else:
                 raise ValueError("至少需要两种条件来计算p值")
-    
-    # 创建参考水平
-    ref_level = ['condition', contrast[2]]
-    
-    # 创建DeseqDataSet对象
-    # 在PyInstaller打包的应用中禁用多进程以避免弹出多个窗口
-    dds = DeseqDataSet(
-        counts=counts_data_t,
-        metadata=sample_info,
-        design_factors=design_factors,
-        ref_level=ref_level,
-        n_cpus=1
+
+    design_diagnostics = build_linear_design(
+        prepared_covariates,
+        sample_conditions,
+        reference_group=contrast[2],
+    ).report
+
+    # Sparse genes can make PyDESeq2's gene-wise weighted design singular,
+    # especially when a stratified model contains several covariates. Require
+    # enough observed counts to estimate every design coefficient and retain
+    # a conventional minimum total count before dispersion fitting.
+    requested_min_total = max(0, int(min_total_count or 0))
+    if min_nonzero_samples in (None, ''):
+        required_nonzero = max(2, int(design_diagnostics['design_rank']))
+    else:
+        required_nonzero = max(1, int(min_nonzero_samples))
+    numeric_counts = counts_data.apply(pd.to_numeric, errors='coerce').fillna(0)
+    prefilter_mask = (
+        (numeric_counts.sum(axis=1) >= requested_min_total) &
+        ((numeric_counts > 0).sum(axis=1) >= required_nonzero)
+    )
+    input_feature_count = len(counts_data)
+    counts_data = counts_data.loc[prefilter_mask]
+    if counts_data.empty:
+        raise ValueError(
+            'DESeq2 prefilter removed every feature; lower min_total_count or '
+            'min_nonzero_samples after reviewing the count matrix.'
+        )
+    gene_ids = counts_data.index.values
+    counts_data_t = counts_data.T
+    print(
+        'GetPValue: DESeq2 prefilter retained '
+        f'{len(counts_data)}/{input_feature_count} features '
+        f'(min_total_count={requested_min_total}, '
+        f'min_nonzero_samples={required_nonzero}).'
     )
     
-    # 执行DESeq2分析
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        dds.deseq2()
+    # 创建参考水平
+    sample_info['condition'] = pd.Categorical(
+        sample_info['condition'],
+        categories=[contrast[2]] + [
+            value for value in pd.unique(sample_info['condition']) if value != contrast[2]
+        ],
+    )
+    
+    model_fingerprint = _deseq2_model_fingerprint(
+        counts_data_t, sample_info, design_formula
+    )
+    dds = _get_cached_deseq2_model(model_cache_key, model_fingerprint)
+    if dds is None:
+        # 创建DeseqDataSet对象。在PyInstaller打包的应用中禁用多进程，
+        # 以避免弹出多个窗口。
+        dds = DeseqDataSet(
+            counts=counts_data_t,
+            metadata=sample_info,
+            design=design_formula,
+            n_cpus=1
+        )
+
+        # 一个 model_cache_key 对应一次完整多水平拟合；后续 contrast
+        # 只运行 DeseqStats，不重新估计 size factor 或 dispersion。
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            dds.deseq2()
+        _put_cached_deseq2_model(model_cache_key, model_fingerprint, dds)
+        model_cache_status = 'miss' if model_cache_key else 'disabled'
+    else:
+        model_cache_status = 'hit'
     
     # 执行统计分析
     stat_res = DeseqStats(dds, contrast=contrast, n_cpus=1)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         stat_res.summary()
+
+    # Preserve the unshrunk Wald result for inference, then optionally apply
+    # PyDESeq2's heavy-tailed adaptive MAP prior to the requested coefficient.
+    # lfc_shrink() leaves p-values unchanged by design; all exported p-values,
+    # adjusted p-values, and Wald statistics below come from the raw fit.
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        shrinkage = apply_deseq2_lfc_shrinkage(
+            stat_res,
+            factor=str(contrast[0]),
+            numerator=str(contrast[1]),
+            denominator=str(contrast[2]),
+            method=lfc_shrinkage,
+            adapt=bool(lfc_shrinkage_adapt),
+            requested_coefficient=lfc_shrinkage_coefficient,
+        )
     
-    # 获取结果
-    results = stat_res.results_df
+    # 获取结果。PyDESeq2 提供原始 p 值和默认 BH padj；这里保留 BH
+    # 兼容性，并允许用户选择纯 Python 的 BY 校正。
+    results = shrinkage['raw_results'].copy()
+    shrunk_results = shrinkage['shrunk_results']
+    try:
+        from Connect.function.advanced_statistics import adjust_pvalues
+    except ImportError:
+        try:
+            from function.advanced_statistics import adjust_pvalues
+        except ImportError:
+            from advanced_statistics import adjust_pvalues
+    results['padj'], adjustment_diagnostics = adjust_pvalues(
+        results['pvalue'].to_numpy(), method=p_adjust_method
+    )
     
     # 确保results的索引与基因ID正确对应
     # 只有当results的长度与gene_ids匹配时才替换索引
@@ -299,28 +525,27 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值
         # 如果长度不匹配，添加警告但继续处理
         import warnings
         warnings.warn(f"结果数量({len(results)})与基因ID数量({len(gene_ids)})不匹配")
+    if shrunk_results is not None:
+        shrunk_results = shrunk_results.copy()
+        if len(shrunk_results) == len(gene_ids):
+            shrunk_results.index = gene_ids
+        else:
+            raise RuntimeError(
+                'Shrunk DESeq2 result count does not match the raw Wald result: '
+                f'{len(shrunk_results)} vs {len(gene_ids)}.'
+            )
+    shrink_converged = shrinkage['converged'].copy()
+    if len(shrink_converged) == len(gene_ids):
+        shrink_converged.index = gene_ids
     
     # 现在对结果进行排序，这样索引（基因ID）会与数据一起排序
     results_sorted = results.sort_values('padj', ascending=True)
     
-    # 计算每组的标准化后的值（使用DESeq2的size factors）
-    # 获取size factors - 尝试不同的属性名
-    try:
-        # 尝试使用size_factors属性
-        size_factors = dds.size_factors
-    except AttributeError:
-        try:
-            # 尝试使用sizeFactors方法
-            size_factors = dds.sizeFactors()
-        except AttributeError:
-            # 如果都失败，使用默认值1（不进行标准化）
-            size_factors = pd.Series([1.0] * len(all_columns), index=all_columns)
-    
-    # 计算标准化后的计数
-    normalized_counts = counts_data.copy()
-    for sample in all_columns:
-        if sample in size_factors.index:
-            normalized_counts[sample] = normalized_counts[sample] / size_factors[sample]
+    # Export the exact normalized-count matrix produced by the fitted PyDESeq2
+    # model. PyDESeq2 0.5 stores it in ``layers['normed_counts']`` and stores
+    # size factors in ``obs['size_factors']``; it does not expose the legacy
+    # ``dds.size_factors``/``dds.sizeFactors()`` attributes.
+    normalized_counts = _extract_deseq2_normalized_counts(dds, counts_data)
     
     # 计算log2FC值（基于标准化后的数据）
     # 从contrast中获取测试组和对照组
@@ -347,17 +572,88 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值
     # 创建log2fc的Series，并确保索引与results_sorted匹配
     log2fc_series = pd.Series(log2fc, index=gene_ids)
     
-    # 选择需要的列并添加geneid列和log2fc列
-    AllendSel = results_sorted[[ 'pvalue', 'padj']].copy()
+    # PyDESeq2's canonical effect size is the negative-binomial GLM/Wald
+    # coefficient named ``log2FoldChange``.  Never replace or backfill it with
+    # a ratio of normalized group means: those quantities differ whenever the
+    # fitted model includes dispersion, covariates, or unbalanced samples.
+    if 'log2FoldChange' not in results_sorted.columns:
+        raise RuntimeError(
+            'PyDESeq2 did not return log2FoldChange; the standard model log2FC '
+            'cannot be produced safely.'
+        )
+    model_columns = [
+        column for column in ('log2FoldChange', 'lfcSE', 'stat', 'pvalue', 'padj')
+        if column in results_sorted.columns
+    ]
+    AllendSel = results_sorted[model_columns].copy()
     AllendSel['geneid'] = AllendSel.index
+    AllendSel['p_adjust_method'] = adjustment_diagnostics['method']
+    AllendSel['analysis_method'] = 'pydeseq2_covariate' if prepared_covariates.terms else 'pydeseq2'
+    AllendSel['model_formula'] = design_formula
+    AllendSel['design_rank'] = design_diagnostics['design_rank']
+    AllendSel['residual_df'] = design_diagnostics['residual_df']
+    AllendSel['prefilter_min_total_count'] = requested_min_total
+    AllendSel['prefilter_min_nonzero_samples'] = required_nonzero
+    AllendSel['prefilter_input_features'] = input_feature_count
+    AllendSel['prefilter_tested_features'] = len(counts_data)
+    AllendSel['deseq2_fit_group_count'] = len(conditions)
+    AllendSel['deseq2_fit_groups'] = '|'.join(map(str, conditions.keys()))
+    AllendSel['deseq2_joint_model'] = bool(len(conditions) > 2)
+    AllendSel['deseq2_model_cache_status'] = model_cache_status
+    AllendSel['deseq2_model_cache_key'] = str(model_cache_key or '')
+    AllendSel['deseq2_model_fingerprint'] = model_fingerprint
     
     # 添加log2fc列
     # 确保log2fc_series与AllendSel的索引匹配
     if set(AllendSel.index).issubset(set(log2fc_series.index)):
-        AllendSel['log2fc'] = AllendSel.index.map(log2fc_series)
+        AllendSel['descriptive_log2_mean_ratio'] = AllendSel.index.map(log2fc_series)
     else:
         # 如果索引不匹配，使用位置索引
-        AllendSel['log2fc'] = log2fc[:len(AllendSel)]
+        AllendSel['descriptive_log2_mean_ratio'] = log2fc[:len(AllendSel)]
+    model_log2fc = pd.to_numeric(AllendSel['log2FoldChange'], errors='coerce')
+    AllendSel['model_log2fc'] = model_log2fc
+    AllendSel['log2fc_raw'] = model_log2fc
+    AllendSel['lfcSE_raw'] = pd.to_numeric(AllendSel.get('lfcSE'), errors='coerce')
+    AllendSel['wald_stat'] = pd.to_numeric(AllendSel.get('stat'), errors='coerce')
+    AllendSel['pvalue_source'] = 'unshrunk PyDESeq2 Wald test'
+    AllendSel['lfc_shrinkage_method'] = shrinkage['method']
+    AllendSel['lfc_shrinkage_coefficient'] = shrinkage['coefficient']
+    AllendSel['lfc_shrinkage_adapt'] = bool(
+        shrinkage['method'] != LFC_SHRINKAGE_NONE and shrinkage['adapt']
+    )
+    if shrunk_results is not None:
+        shrunk_sorted = shrunk_results.reindex(AllendSel.index)
+        AllendSel['log2fc_shrunk'] = pd.to_numeric(
+            shrunk_sorted.get('log2FoldChange'), errors='coerce'
+        )
+        AllendSel['lfcSE_shrunk'] = pd.to_numeric(
+            shrunk_sorted.get('lfcSE'), errors='coerce'
+        )
+        AllendSel['lfc_shrink_converged'] = shrink_converged.reindex(AllendSel.index)
+        AllendSel['lfc_shrinkage_status'] = 'not_estimable'
+        AllendSel.loc[
+            AllendSel['lfc_shrink_converged'].eq(True).fillna(False),
+            'lfc_shrinkage_status',
+        ] = 'converged'
+        AllendSel.loc[
+            AllendSel['lfc_shrink_converged'].eq(False).fillna(False),
+            'lfc_shrinkage_status',
+        ] = 'not_converged'
+        AllendSel['log2fc'] = AllendSel['log2fc_shrunk']
+        AllendSel['log2fc_source'] = (
+            'PyDESeq2 adaptive MAP heavy-tailed Cauchy-prior log2FoldChange'
+        )
+    else:
+        AllendSel['log2fc_shrunk'] = np.nan
+        AllendSel['lfcSE_shrunk'] = np.nan
+        AllendSel['lfc_shrink_converged'] = pd.Series(
+            pd.NA, index=AllendSel.index, dtype='boolean'
+        )
+        AllendSel['lfc_shrinkage_status'] = 'not_requested'
+        AllendSel['log2fc'] = model_log2fc
+        AllendSel['log2fc_source'] = (
+            'PyDESeq2 log2FoldChange (Wald GLM coefficient)'
+        )
     
     # 计算每组的标准化后平均值
     for condition_name, sample_list in conditions.items():
@@ -377,7 +673,11 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None):#计算p值
 
     try:
         import gc
-        del dds, stat_res, results, results_sorted, normalized_counts, counts_data_t
+        # A cached dds must remain alive for later contrasts in the same joint
+        # model.  Non-cached models can be released immediately.
+        if not model_cache_key:
+            del dds
+        del stat_res, results, results_sorted, normalized_counts, counts_data_t
         gc.collect()
     except Exception:
         pass
@@ -391,7 +691,14 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
                         do_posthoc=True,                # 是否执行事后检验
                         progress_callback=None,
                         test_method=None,               # 旧参数向后兼容
-                        batch_correction_method='design'):
+                        batch_correction_method='design',
+                        p_adjust_method='BH',
+                        reference_group=None,
+                        covariate_metadata=None,
+                        continuous_covariates=None,
+                        categorical_covariates=None,
+                        covariate_sample_column=None,
+                        standardize_covariates=True):
     """
     多组比较 p 值计算（Omnibus + Post-hoc 分离模式）
     
@@ -423,7 +730,7 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
         - geneid: 基因ID
         - omnibus_stat: 总体检验统计量
         - omnibus_pvalue: 总体检验 p 值
-        - omnibus_padj: BH 校正后的 p 值
+        - omnibus_padj: 指定方法校正后的 p 值
         - {groupA}_vs_{groupB}_log2fc: 两两 log2FC（仅当 do_posthoc=True）
         - {groupA}_vs_{groupB}_pvalue: 两两 p 值（仅当 do_posthoc=True）
         - {groupA}_vs_{groupB}_padj: 两两校正 p 值（仅当 do_posthoc=True）
@@ -454,6 +761,11 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
             print(msg)
     
     # 1. 提取所有样本列
+    identifier_values = data['GeneID'] if 'GeneID' in data.columns else (
+        data['geneid'] if 'geneid' in data.columns else data.index
+    )
+    validate_feature_identifiers(identifier_values, 'GeneID')
+
     all_samples = []
     sample_to_condition = {}
     for cond_name, samples in conditions.items():
@@ -473,17 +785,17 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
     counts_df.index = gene_ids
     
     # 过滤掉含有 -1 值的基因（缺失数据）
-    if -1 in counts_df.values:
-        mask = ~(counts_df == -1).any(axis=1)
-        counts_df = counts_df[mask]
+    missing_row_mask = (counts_df == -1).any(axis=1)
+    if missing_row_mask.any():
+        counts_df = counts_df.loc[~missing_row_mask]
         gene_ids = counts_df.index.values
-        filtered_count = (~mask).sum()
+        filtered_count = int(missing_row_mask.sum())
         _log(f"GetMultiGroupPValue: Filtered out {filtered_count} genes with missing data (-1). Remaining: {len(counts_df)}")
     
     # 3. 判断数据类型（原始计数 vs 已归一化）
     max_val = counts_df.max().max()
     is_raw_count = (not is_log2) and (max_val > 100) and (
-        counts_df.dtypes.apply(lambda x: np.issubdtype(x, np.integer)).any() or
+        counts_df.dtypes.apply(pd.api.types.is_integer_dtype).any() or
         (counts_df % 1 == 0).all().all()
     )
     
@@ -494,6 +806,32 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
     use_pycombat = bool(batch_info) and batch_correction_method == 'pycombat'
     use_design_batch = bool(batch_info) and not use_pycombat
 
+    try:
+        from function.covariate_design import prepare_covariates, build_linear_design, covariate_formula
+    except ImportError:
+        from Connect.function.covariate_design import prepare_covariates, build_linear_design, covariate_formula
+    prepared_covariates = prepare_covariates(
+        covariate_metadata,
+        all_samples,
+        continuous_covariates=continuous_covariates,
+        categorical_covariates=categorical_covariates,
+        sample_column=covariate_sample_column,
+        standardize=standardize_covariates,
+        batch_info=batch_info if use_design_batch else None,
+    )
+    selected_reference = str(reference_group or condition_names[0])
+    linear_design = build_linear_design(
+        prepared_covariates,
+        [sample_to_condition[sample] for sample in all_samples],
+        reference_group=selected_reference,
+    )
+    has_covariates = bool(prepared_covariates.terms)
+    if has_covariates and omnibus_method == 'kruskal':
+        raise ValueError(
+            'Kruskal-Wallis does not support covariates. Use ANOVA/ANCOVA or '
+            "Welch's ANOVA/robust ANCOVA, or disable optional covariates."
+        )
+
     if is_raw_count:
         # ========== DESeq2 路径（原始计数数据）==========
         _log('Running DESeq2 normalization...')
@@ -502,24 +840,24 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
         metadata = pd.DataFrame({
             'condition': [sample_to_condition[s] for s in all_samples]
         }, index=all_samples)
-        
-        if use_design_batch:
-            sample_to_batch = {}
-            for batch_name, batch_samples in batch_info.items():
-                for s in batch_samples:
-                    sample_to_batch[s] = batch_name
-            metadata['batch'] = [sample_to_batch.get(s, 'batch1') for s in all_samples]
+        metadata['condition'] = pd.Categorical(
+            metadata['condition'],
+            categories=[selected_reference] + [
+                value for value in condition_names if value != selected_reference
+            ],
+        )
+        for column in prepared_covariates.metadata.columns:
+            metadata[column] = prepared_covariates.metadata[column]
         
         # 转置数据（pydeseq2 需要 samples x genes）
         counts_t = counts_df.T.astype(int)
         counts_t.index = all_samples
         
         # 创建 DESeq2 数据集
-        design_factors = ["batch", "condition"] if use_design_batch else "condition"
         dds = DeseqDataSet(
             counts=counts_t,
             metadata=metadata,
-            design_factors=design_factors,
+            design=covariate_formula(prepared_covariates),
             refit_cooks=True,
             n_cpus=1
         )
@@ -544,6 +882,9 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
                 conditions,
                 progress_callback=_log
             )
+        elif has_covariates:
+            analysis_df = np.log2(analysis_df + 1.0)
+            _log('Covariate-adjusted omnibus testing uses log2(normalized count + 1).')
     else:
         # ========== 已归一化数据路径 ==========
         if not is_log2:
@@ -562,6 +903,10 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
     omnibus_stats = []
     omnibus_pvalues = []
     
+    full_x = linear_design.matrix
+    reduced_x = linear_design.reduced_matrix
+    full_xtx_inv = np.linalg.inv(full_x.T @ full_x)
+    group_indices = list(linear_design.group_columns.values())
     for gene in gene_ids:
         groups = []
         for cond_name in condition_names:
@@ -574,7 +919,31 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
                     groups.append(group_values)
         
         try:
-            if len(groups) >= 2 and all(len(g) >= 2 for g in groups):
+            if has_covariates:
+                y = analysis_df.loc[gene, all_samples].to_numpy(dtype=float)
+                if not np.isfinite(y).all():
+                    raise ValueError('Per-gene missing values are incompatible with the covariate design.')
+                beta = full_xtx_inv @ full_x.T @ y
+                residuals = y - full_x @ beta
+                df_res = full_x.shape[0] - full_x.shape[1]
+                if omnibus_method == 'welch_anova':
+                    leverage = np.sum((full_x @ full_xtx_inv) * full_x, axis=1)
+                    adjusted = residuals / np.maximum(1.0 - leverage, np.finfo(float).eps)
+                    meat = full_x.T @ ((adjusted ** 2)[:, None] * full_x)
+                    covariance = full_xtx_inv @ meat @ full_xtx_inv
+                    group_beta = beta[group_indices]
+                    group_covariance = covariance[np.ix_(group_indices, group_indices)]
+                    stat_val = float(group_beta.T @ np.linalg.pinv(group_covariance) @ group_beta / len(group_indices))
+                    p_val = float(stats.f.sf(stat_val, len(group_indices), df_res))
+                else:
+                    reduced_beta = np.linalg.lstsq(reduced_x, y, rcond=None)[0]
+                    reduced_residuals = y - reduced_x @ reduced_beta
+                    rss_full = float(residuals @ residuals)
+                    rss_reduced = float(reduced_residuals @ reduced_residuals)
+                    numerator_df = full_x.shape[1] - reduced_x.shape[1]
+                    stat_val = max(0.0, ((rss_reduced - rss_full) / numerator_df) / (rss_full / df_res)) if rss_full > 0 else 0.0
+                    p_val = float(stats.f.sf(stat_val, numerator_df, df_res))
+            elif len(groups) >= 2 and all(len(g) >= 2 for g in groups):
                 if omnibus_method == 'anova':
                     stat_val, p_val = stats.f_oneway(*groups)
                 elif omnibus_method == 'welch_anova':
@@ -599,8 +968,19 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
         omnibus_stats.append(stat_val)
         omnibus_pvalues.append(p_val)
     
-    # Omnibus FDR correction
-    _, omnibus_padj, _, _ = multipletests(omnibus_pvalues, method='fdr_bh', is_sorted=False)
+    # Omnibus multiple-testing correction. BH remains the backward-compatible
+    # default; BY is an additive pure-Python option.
+    try:
+        from Connect.function.advanced_statistics import adjust_pvalues
+    except ImportError:
+        try:
+            from function.advanced_statistics import adjust_pvalues
+        except ImportError:
+            from advanced_statistics import adjust_pvalues
+    omnibus_padj, adjustment_diagnostics = adjust_pvalues(
+        omnibus_pvalues,
+        method=p_adjust_method,
+    )
     
     # 构建结果 DataFrame
     results_df = pd.DataFrame({'geneid': gene_ids})
@@ -612,13 +992,31 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
     results_df['omnibus_stat'] = omnibus_stats
     results_df['omnibus_pvalue'] = omnibus_pvalues
     results_df['omnibus_padj'] = omnibus_padj
+    results_df['p_adjust_method'] = adjustment_diagnostics['method']
+    results_df['analysis_method'] = (
+        ('robust_ancova_hc3' if omnibus_method == 'welch_anova' else 'ancova')
+        if has_covariates else omnibus_method
+    )
+    results_df['model_formula'] = '~ ' + ' + '.join(linear_design.column_names[1:])
+    results_df['design_rank'] = linear_design.report['design_rank']
+    results_df['residual_df'] = linear_design.report['residual_df']
     
     # ========== Post-hoc Test ==========
     if do_posthoc:
         _log(f'Running post-hoc test: {posthoc_method}...')
-        
-        if posthoc_method == 'tukey':
-            _run_posthoc_tukey(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs)
+        if has_covariates:
+            _run_posthoc_covariate_ols(
+                results_df, analysis_df, gene_ids, all_samples,
+                comparison_pairs, linear_design,
+                robust=(omnibus_method == 'welch_anova'),
+                p_adjust_method=p_adjust_method,
+            )
+        elif posthoc_method == 'tukey':
+            _run_posthoc_tukey(
+                results_df, analysis_df, gene_ids, conditions,
+                condition_names, comparison_pairs,
+                p_adjust_method=p_adjust_method,
+            )
         elif posthoc_method == 'games_howell':
             _run_posthoc_games_howell(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs)
         elif posthoc_method == 'dunn':
@@ -638,84 +1036,165 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
     return results_df, dds
 
 
-def _run_posthoc_tukey(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs):
-    """Tukey HSD post-hoc test"""
-    from statsmodels.stats.multicomp import pairwise_tukeyhsd
-    from statsmodels.stats.multitest import multipletests
+def _run_posthoc_covariate_ols(results_df, analysis_df, gene_ids, sample_order,
+                               comparison_pairs, linear_design, robust=False,
+                               p_adjust_method='BH'):
+    """Model-based adjusted pairwise contrasts for ANCOVA designs."""
+    from scipy import stats
     import numpy as np
-    
-    all_pvalues = []
-    pair_results = {pair_key: {'log2fc': [], 'pvalue': []} for pair_key in 
-                    [f"{a}_vs_{b}" for a, b in comparison_pairs]}
-    
+
+    full_x = linear_design.matrix
+    xtx_inv = np.linalg.inv(full_x.T @ full_x)
+    df_res = full_x.shape[0] - full_x.shape[1]
+    pair_results = {
+        f'{group_a}_vs_{group_b}': {'log2fc': [], 'pvalue': []}
+        for group_a, group_b in comparison_pairs
+    }
+
+    def contrast_vector(group_a, group_b):
+        vector = np.zeros(full_x.shape[1], dtype=float)
+        if group_a != linear_design.reference_group:
+            vector[linear_design.group_columns[group_a]] += 1.0
+        if group_b != linear_design.reference_group:
+            vector[linear_design.group_columns[group_b]] -= 1.0
+        return vector
+
+    contrasts = {
+        pair: contrast_vector(*pair) for pair in comparison_pairs
+    }
     for gene in gene_ids:
-        # Collect all values and labels for this gene
-        all_values = []
-        all_labels = []
-        group_means = {}
-        for cond_name in condition_names:
-            valid_samples = [s for s in conditions[cond_name] if s in analysis_df.columns]
-            if valid_samples:
-                vals = analysis_df.loc[gene, valid_samples].values.astype(float)
-                vals = vals[~np.isnan(vals)]
-                all_values.extend(vals)
-                all_labels.extend([cond_name] * len(vals))
-                group_means[cond_name] = np.mean(vals) if len(vals) > 0 else 0.0
-        
-        # Run Tukey HSD
-        gene_pvals = {}
-        if len(set(all_labels)) >= 2 and len(all_values) >= 3:
-            try:
-                import numpy as _np
-                result = pairwise_tukeyhsd(endog=_np.array(all_values), 
-                                          groups=_np.array(all_labels), alpha=0.05)
-                # Extract p-values for each pair
-                for i, (g1, g2, _, pval) in enumerate(
-                    zip(result._results_table.data[1:] if hasattr(result, '_results_table') else [],
-                        [], [], [])):
-                    pass  # fallback below
-                # Use reject and pvalues attributes
-                group_names_in_result = list(set(all_labels))
-                from itertools import combinations as _comb
-                result_pairs = list(_comb(sorted(group_names_in_result), 2))
-                if hasattr(result, 'pvalues'):
-                    for idx_p, (g1, g2) in enumerate(result_pairs):
-                        if idx_p < len(result.pvalues):
-                            gene_pvals[(g1, g2)] = result.pvalues[idx_p]
-                            gene_pvals[(g2, g1)] = result.pvalues[idx_p]
-            except Exception:
-                pass
-        
-        for cond_a, cond_b in comparison_pairs:
-            pair_key = f"{cond_a}_vs_{cond_b}"
-            log2fc = group_means.get(cond_a, 0) - group_means.get(cond_b, 0)
-            pair_results[pair_key]['log2fc'].append(log2fc)
-            # Try to find the p-value from tukey result
-            pval = gene_pvals.get((cond_a, cond_b), gene_pvals.get((cond_b, cond_a), 1.0))
-            pair_results[pair_key]['pvalue'].append(pval)
-            all_pvalues.append(pval)
-    
-    # FDR correction across all pairwise p-values
-    if all_pvalues:
-        valid_mask = np.array([not np.isnan(p) for p in all_pvalues])
-        if valid_mask.sum() > 0:
-            valid_pvals = np.array(all_pvalues)[valid_mask]
-            _, padj_vals, _, _ = multipletests(valid_pvals, method='fdr_bh')
-            all_padj = np.full(len(all_pvalues), np.nan)
-            all_padj[valid_mask] = padj_vals
+        y = analysis_df.loc[gene, sample_order].to_numpy(dtype=float)
+        beta = xtx_inv @ full_x.T @ y
+        residuals = y - full_x @ beta
+        if robust:
+            leverage = np.sum((full_x @ xtx_inv) * full_x, axis=1)
+            adjusted = residuals / np.maximum(1.0 - leverage, np.finfo(float).eps)
+            meat = full_x.T @ ((adjusted ** 2)[:, None] * full_x)
+            covariance = xtx_inv @ meat @ xtx_inv
         else:
-            all_padj = np.full(len(all_pvalues), np.nan)
-    else:
-        all_padj = np.array([])
-    
-    # Assign results
-    idx = 0
+            s2 = float(residuals @ residuals) / df_res
+            covariance = s2 * xtx_inv
+        for pair, contrast in contrasts.items():
+            estimate = float(contrast @ beta)
+            variance = float(contrast @ covariance @ contrast)
+            se = np.sqrt(max(variance, 0.0))
+            statistic = estimate / se if se > 0 else 0.0
+            pvalue = float(2 * stats.t.sf(abs(statistic), df_res)) if se > 0 else 1.0
+            key = f'{pair[0]}_vs_{pair[1]}'
+            pair_results[key]['log2fc'].append(estimate)
+            pair_results[key]['pvalue'].append(pvalue)
+
+    try:
+        from function.advanced_statistics import adjust_pvalues
+    except ImportError:
+        from Connect.function.advanced_statistics import adjust_pvalues
+    for key, values in pair_results.items():
+        pvalues = np.asarray(values['pvalue'], dtype=float)
+        padj, _ = adjust_pvalues(pvalues, method=p_adjust_method)
+        results_df[f'{key}_log2fc'] = values['log2fc']
+        results_df[f'{key}_pvalue'] = values['pvalue']
+        results_df[f'{key}_padj'] = padj
+
+
+def _run_posthoc_tukey(results_df, analysis_df, gene_ids, conditions,
+                       condition_names, comparison_pairs,
+                       p_adjust_method='BH'):
+    """Vectorized Tukey HSD with feature-wise missing-value support."""
+    from scipy.stats import studentized_range
+
+    gene_ids = list(gene_ids)
     n_genes = len(gene_ids)
-    for pair_key in pair_results:
+    means = {}
+    counts = {}
+    residual_ss = np.zeros(n_genes, dtype=float)
+    total_counts = np.zeros(n_genes, dtype=int)
+    present_groups = np.zeros(n_genes, dtype=int)
+
+    for condition in condition_names:
+        samples = [sample for sample in conditions[condition] if sample in analysis_df.columns]
+        if samples:
+            values = analysis_df.loc[gene_ids, samples].to_numpy(
+                dtype=float, copy=True, na_value=np.nan
+            )
+            if values.ndim == 1:
+                values = values.reshape(n_genes, 1)
+        else:
+            values = np.empty((n_genes, 0), dtype=float)
+        finite = np.isfinite(values)
+        group_counts = finite.sum(axis=1).astype(int)
+        group_sums = np.where(finite, values, 0.0).sum(axis=1)
+        group_means = np.divide(
+            group_sums,
+            group_counts,
+            out=np.zeros(n_genes, dtype=float),
+            where=group_counts > 0,
+        )
+        centered = np.where(finite, values - group_means[:, None], 0.0)
+        residual_ss += np.square(centered).sum(axis=1)
+        total_counts += group_counts
+        present_groups += (group_counts > 0).astype(int)
+        means[condition] = group_means
+        counts[condition] = group_counts
+
+    residual_df = total_counts - present_groups
+    mse = np.divide(
+        residual_ss,
+        residual_df,
+        out=np.full(n_genes, np.nan, dtype=float),
+        where=residual_df > 0,
+    )
+
+    pair_results = {}
+    for condition_a, condition_b in comparison_pairs:
+        pair_key = f'{condition_a}_vs_{condition_b}'
+        mean_difference = means[condition_a] - means[condition_b]
+        n_a = counts[condition_a]
+        n_b = counts[condition_b]
+        valid = (
+            (n_a > 0) & (n_b > 0) & (present_groups >= 2) &
+            (residual_df > 0) & np.isfinite(mse)
+        )
+        standard_error = np.full(n_genes, np.nan, dtype=float)
+        standard_error[valid] = np.sqrt(
+            mse[valid] * 0.5 * (1.0 / n_a[valid] + 1.0 / n_b[valid])
+        )
+        pvalues = np.ones(n_genes, dtype=float)
+        positive_se = valid & (standard_error > np.finfo(float).eps)
+        if positive_se.any():
+            q_statistic = np.abs(mean_difference[positive_se]) / standard_error[positive_se]
+            pvalues[positive_se] = studentized_range.sf(
+                q_statistic,
+                present_groups[positive_se],
+                residual_df[positive_se],
+            )
+        zero_se = valid & ~positive_se
+        pvalues[zero_se & (np.abs(mean_difference) > np.finfo(float).eps)] = 0.0
+        pair_results[pair_key] = {
+            'log2fc': mean_difference,
+            'pvalue': np.clip(pvalues, 0.0, 1.0),
+        }
+
+    if pair_results:
+        try:
+            from function.advanced_statistics import adjust_pvalues
+        except ImportError:
+            from Connect.function.advanced_statistics import adjust_pvalues
+        pair_keys = list(pair_results)
+        all_pvalues = np.concatenate([
+            pair_results[key]['pvalue'] for key in pair_keys
+        ])
+        all_padj, _ = adjust_pvalues(all_pvalues, method=p_adjust_method)
+        all_padj = np.asarray(all_padj, dtype=float)
+    else:
+        pair_keys = []
+        all_padj = np.array([], dtype=float)
+
+    for pair_index, pair_key in enumerate(pair_keys):
+        start = pair_index * n_genes
+        stop = start + n_genes
         results_df[f'{pair_key}_log2fc'] = pair_results[pair_key]['log2fc']
         results_df[f'{pair_key}_pvalue'] = pair_results[pair_key]['pvalue']
-        results_df[f'{pair_key}_padj'] = all_padj[idx:idx + n_genes].tolist() if len(all_padj) > 0 else [1.0] * n_genes
-        idx += n_genes
+        results_df[f'{pair_key}_padj'] = all_padj[start:stop]
 
 
 def _run_posthoc_games_howell(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs):

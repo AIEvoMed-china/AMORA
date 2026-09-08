@@ -18,8 +18,21 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
 
 import pandas as pd
 
+try:
+    from function.deseq2_shrinkage import (
+        LFC_SHRINKAGE_PYDESEQ2_ADAPTIVE_MAP,
+        apply_deseq2_lfc_shrinkage,
+        resolve_deseq2_shrinkage_coefficient,
+    )
+except ImportError:
+    from Connect.function.deseq2_shrinkage import (
+        LFC_SHRINKAGE_PYDESEQ2_ADAPTIVE_MAP,
+        apply_deseq2_lfc_shrinkage,
+        resolve_deseq2_shrinkage_coefficient,
+    )
 
-MODEL_CACHE_SCHEMA = 3
+
+MODEL_CACHE_SCHEMA = 4
 _MODEL_MEMORY_CACHE: Dict[str, Dict[str, Any]] = {}
 
 PYDESEQ2_ENGINE_CAPABILITIES = {
@@ -27,7 +40,7 @@ PYDESEQ2_ENGINE_CAPABILITIES = {
     "r_deseq2_exact_parity": False,
     "local_dispersion_fallback": False,
     "apeglm_shrinkage": False,
-    "lfc_shrinkage": "pydeseq2_MAP",
+    "lfc_shrinkage": LFC_SHRINKAGE_PYDESEQ2_ADAPTIVE_MAP,
     "multiple_testing": "Benjamini-Hochberg as implemented by PyDESeq2",
 }
 
@@ -159,21 +172,11 @@ def _write_disk_cache(key: str, result: Dict[str, Any]) -> None:
 
 
 def _coefficient_name(available: Sequence[str], requested: str, factor: str, numerator: str) -> str:
-    if requested in available:
-        return requested
-    candidates = (
-        f"{factor}[T.{numerator}]",
-        f"{factor}_{numerator}_vs_",
-        f"{factor}_{numerator}",
-    )
-    matches = [
-        name for name in available
-        if any(candidate.casefold() in str(name).casefold() for candidate in candidates)
-    ]
-    if len(matches) == 1:
-        return str(matches[0])
-    raise ValueError(
-        f"Could not resolve shrinkage coefficient {requested!r}; available coefficients: {list(available)}"
+    return resolve_deseq2_shrinkage_coefficient(
+        available,
+        factor=factor,
+        numerator=numerator,
+        requested=requested,
     )
 
 
@@ -264,6 +267,7 @@ def run_pydeseq2_model(
 
     raw_results: Dict[str, pd.DataFrame] = {}
     shrunk_results: Dict[str, pd.DataFrame] = {}
+    resolved_shrinkage_coefficients: Dict[str, str] = {}
     for name, contrast in contrasts.items():
         if len(contrast) != 3:
             raise ValueError(f"Contrast {name!r} must contain factor, numerator, and denominator.")
@@ -279,19 +283,72 @@ def run_pydeseq2_model(
             warnings.simplefilter("always")
             stats.summary()
         analysis_warnings.extend(str(item.message) for item in caught)
-        raw_results[name] = stats.results_df.copy()
+        raw_result = stats.results_df.copy()
+        raw_result['log2fc_raw'] = pd.to_numeric(
+            raw_result.get('log2FoldChange'), errors='coerce'
+        )
+        raw_result['lfcSE_raw'] = pd.to_numeric(raw_result.get('lfcSE'), errors='coerce')
+        raw_result['wald_stat'] = pd.to_numeric(raw_result.get('stat'), errors='coerce')
+        raw_result['pvalue_source'] = 'unshrunk PyDESeq2 Wald test'
+        raw_result['lfc_shrinkage_method'] = 'none'
+        raw_result['log2fc'] = raw_result['log2fc_raw']
+        raw_result['log2fc_source'] = 'unshrunk PyDESeq2 Wald GLM coefficient'
+        raw_results[name] = raw_result
         if name in shrink_coefficients:
-            coefficient = _coefficient_name(
-                coefficient_names,
-                str(shrink_coefficients[name]),
-                factor,
-                numerator,
-            )
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                stats.lfc_shrink(coeff=coefficient)
+                shrinkage = apply_deseq2_lfc_shrinkage(
+                    stats,
+                    factor=factor,
+                    numerator=numerator,
+                    denominator=str(contrast[2]),
+                    method=LFC_SHRINKAGE_PYDESEQ2_ADAPTIVE_MAP,
+                    adapt=True,
+                    requested_coefficient=str(shrink_coefficients[name]),
+                    available_coefficients=coefficient_names,
+                )
             analysis_warnings.extend(str(item.message) for item in caught)
-            shrunk_results[name] = stats.results_df.copy()
+            coefficient = str(shrinkage['coefficient'])
+            resolved_shrinkage_coefficients[name] = coefficient
+            shrunk_result = shrinkage['shrunk_results'].copy()
+            shrunk_result['log2fc_raw'] = raw_result['log2fc_raw'].reindex(
+                shrunk_result.index
+            )
+            shrunk_result['lfcSE_raw'] = raw_result['lfcSE_raw'].reindex(
+                shrunk_result.index
+            )
+            shrunk_result['wald_stat'] = raw_result['wald_stat'].reindex(
+                shrunk_result.index
+            )
+            shrunk_result['log2fc_shrunk'] = pd.to_numeric(
+                shrunk_result.get('log2FoldChange'), errors='coerce'
+            )
+            shrunk_result['lfcSE_shrunk'] = pd.to_numeric(
+                shrunk_result.get('lfcSE'), errors='coerce'
+            )
+            shrunk_result['log2fc'] = shrunk_result['log2fc_shrunk']
+            shrunk_result['lfc_shrinkage_method'] = (
+                LFC_SHRINKAGE_PYDESEQ2_ADAPTIVE_MAP
+            )
+            shrunk_result['lfc_shrinkage_coefficient'] = coefficient
+            shrunk_result['lfc_shrinkage_adapt'] = True
+            shrunk_result['lfc_shrink_converged'] = shrinkage['converged'].reindex(
+                shrunk_result.index
+            )
+            shrunk_result['lfc_shrinkage_status'] = 'not_estimable'
+            shrunk_result.loc[
+                shrunk_result['lfc_shrink_converged'].eq(True).fillna(False),
+                'lfc_shrinkage_status',
+            ] = 'converged'
+            shrunk_result.loc[
+                shrunk_result['lfc_shrink_converged'].eq(False).fillna(False),
+                'lfc_shrinkage_status',
+            ] = 'not_converged'
+            shrunk_result['pvalue_source'] = 'unshrunk PyDESeq2 Wald test'
+            shrunk_result['log2fc_source'] = (
+                'PyDESeq2 adaptive MAP heavy-tailed Cauchy-prior log2FoldChange'
+            )
+            shrunk_results[name] = shrunk_result
 
     analysis_contract = {
         "operation": "differential_expression",
@@ -302,7 +359,15 @@ def run_pydeseq2_model(
         "design_source": "solver_default",
         "contrasts": {name: list(value) for name, value in contrasts.items()},
         "contrast_source": "inferred_from_data",
-        "shrinkage_method": "pydeseq2_MAP" if shrink_coefficients else "none",
+        "shrinkage_method": (
+            LFC_SHRINKAGE_PYDESEQ2_ADAPTIVE_MAP if shrink_coefficients else "none"
+        ),
+        "shrinkage_adapt": bool(shrink_coefficients),
+        "shrinkage_coefficients_requested": dict(shrink_coefficients),
+        "shrinkage_coefficients_resolved": resolved_shrinkage_coefficients,
+        "shrinkage_inference_policy": (
+            "Wald statistics, p-values, and adjusted p-values remain unshrunk"
+        ),
         "sample_count": int(counts.shape[0]),
         "gene_count": int(counts.shape[1]),
     }

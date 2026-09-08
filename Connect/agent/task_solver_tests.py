@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from Connect.agent.task_solver import solve_task_bundle
+from Connect.agent.task_solver import solve_task_bundle, _read_custom_go_gmt_gene_sets
 from Connect.agent.answer_verifier import compare_answers
 from Connect.agent.task_understanding import find_task_instruction_files
 from Connect.function.pca_variance import _duplicate_aware_sample_order
@@ -90,6 +90,9 @@ class TaskSolverSimpleStatisticsTests(unittest.TestCase):
         self.assertEqual(statistic["details"]["degrees_of_freedom"], 4)
         self.assertEqual(pvalue["status"], "answered")
         self.assertRegex(pvalue["answer"], r"^\d\.\d{6}e[+-]\d+$")
+        assessment = pvalue["details"]["significance_assessment"]
+        self.assertTrue(assessment["query_was_not_filtered"])
+        self.assertAlmostEqual(assessment["actual_value"], float(pvalue["answer"]))
 
     def test_duplicate_gene_rows_are_aggregated_transparently(self):
         rows = """gene_id,m6A,DEG
@@ -162,6 +165,47 @@ g5,m6A Hypo,Down
         self.assertEqual(result["details"]["significance_rule"]["threshold"], 0.05)
         self.assertTrue(result["audit_manifest"]["assumptions"])
 
+    def test_unrestricted_nonsignificant_pvalue_is_returned_with_warning(self):
+        result = self._solve(
+            "What is the adjusted p-value for ENO1?",
+            "gene,adj.P.Val\nENO1,0.2\n",
+        )
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["answer"], "0.2")
+        assessment = result["details"]["significance_assessment"]
+        self.assertTrue(assessment["outside_significant_range"])
+        self.assertTrue(assessment["query_was_not_filtered"])
+        self.assertEqual(assessment["actual_value"], 0.2)
+        self.assertIn("outside the conventional significance range", result["evidence"])
+        self.assertIn("0.2", result["evidence"])
+
+    def test_unrestricted_ranking_keeps_nonsignificant_rows_and_reports_values(self):
+        result = self._solve(
+            "What are the top 2 most downregulated genes by statistical significance?",
+            "gene,log2fc,pvalue,padj\nG1,-2.0,0.08,0.16\nG2,-1.0,0.20,0.30\n",
+        )
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["answer"], "G1, G2")
+        self.assertFalse(result["details"]["significance_range_was_explicit"])
+        self.assertEqual(result["details"]["non_significant_rows_in_report"], 2)
+        self.assertIn("without an implicit significance filter", result["evidence"])
+        self.assertIn(
+            "outside the conventional significance range",
+            result["details"]["answer_text"],
+        )
+
+    def test_explicit_pvalue_range_remains_a_strict_filter(self):
+        result = self._solve(
+            "Return ENO1 only if its adjusted p-value < 0.05.",
+            "gene,adj.P.Val\nENO1,0.2\n",
+        )
+        self.assertEqual(result["status"], "no_significant_result")
+        self.assertEqual(result["answer"], "")
+        assessment = result["details"]["significance_assessment"]
+        self.assertTrue(assessment["range_was_explicitly_requested"])
+        self.assertTrue(assessment["outside_requested_range"])
+        self.assertEqual(assessment["actual_value"], 0.2)
+
     def test_unparameterized_mirna_workflow_is_not_routed(self):
         percentage = self._solve_strict(
             "What percentage of miRNAs show significant differential expression between patient and control groups before multiple testing correction?",
@@ -206,6 +250,17 @@ g5,m6A Hypo,Down
             METHYLATION_ROWS,
         )
         self.assertFalse(result["read_answer_keys"])
+
+    def test_custom_go_gmt_reader_preserves_exact_user_resource(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            gmt = Path(temp_dir) / "GO_Biological_Process_2021.gmt"
+            gmt.write_text(
+                "negative regulation of epithelial cell proliferation (GO:0050680)\t\tCDKN1C\tCDKN2B\n",
+                encoding="utf-8",
+            )
+            path, gene_sets = _read_custom_go_gmt_gene_sets([gmt])
+            self.assertEqual(path, gmt)
+            self.assertEqual(gene_sets["negative regulation of epithelial cell proliferation (GO:0050680)"], ["CDKN1C", "CDKN2B"])
 
     def test_result_cache_reuses_content_and_rebinds_current_files(self):
         with tempfile.TemporaryDirectory() as cache_dir, tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir:

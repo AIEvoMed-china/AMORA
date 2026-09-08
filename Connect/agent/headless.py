@@ -18,9 +18,14 @@ from .outcomes import build_completion_summary
 from .schemas import AGENT_TOOL_SCHEMAS, list_tool_schemas
 from .task_understanding import (
     assess_task_feasibility,
+    build_source_resolution_execution_report,
     inspect_task_bundle,
     inspect_task_collection,
+    inspect_selected_task_collection,
+    inspect_selected_task_files,
+    normalize_path_list,
     read_text_file,
+    read_text_files,
     understand_user_request,
 )
 
@@ -33,15 +38,21 @@ SENTINEL_PATHS = {
     "ATTACHED_FILES",
     "ATTACHED_INPUT",
     "ATTACHED_INPUTS",
+    "SELECTED_SOURCES",
     "LAST_QUESTION_FILE",
     "LAST_TASK_DIR",
     "LAST_TASK_COLLECTION_ROOT",
     "LAST_TASK_DIRS",
     "LAST_TEXT_FILE",
     "LAST_PVALUE_RESULT",
+    "LAST_FISHER_RESULT",
+    "LAST_FISHER_SIGNIFICANT_RESULT",
     "LAST_ENRICHMENT_RESULT",
     "LAST_REACTOME_RESULT",
     "LAST_GSEA_RESULT",
+    "LAST_METABOLITE_MSEA_RESULT",
+    "LAST_METABOLITE_MSEA_MAPPED_STATISTICS",
+    "LAST_METABOLITE_MSEA_GMT",
     "LAST_TABLE_FILE",
     "LAST_NETWORK_RESULT",
     "LAST_PATHWAY_MAPPING",
@@ -57,6 +68,9 @@ SENTINEL_PATHS = {
     "LAST_MULTIOMICS_NETWORK_EDGES",
     "LAST_MULTIOMICS_VENN",
     "LAST_MULTIOMICS_UPSET",
+    "LAST_MULTIOMICS_FIGURE_PLAN",
+    "LAST_MULTIOMICS_FIGURE_MANIFEST",
+    "LAST_MULTIOMICS_PLOT_FILES",
 }
 
 
@@ -65,14 +79,21 @@ FILE_ARG_KEYS = {
     "task_dir",
     "authorized_roots",
     "file_path",
+    "rna_file",
+    "protein_file",
+    "annotation_file",
+    "secondary_file",
     "input_file",
     "input_files",
+    "file_paths",
     "data_files",
     "question_file",
     "answers_file",
     "task_answers_file",
     "output_dir",
     "gmt_file",
+    "mapping_file",
+    "full_de_file",
     "pvalue_file",
     "image_files",
 }
@@ -81,6 +102,7 @@ FILE_ARG_KEYS = {
 READ_ONLY_TOOLS = {
     "understand_user_request",
     "read_text_file",
+    "read_text_files",
     "inspect_task_bundle",
     "inspect_task_collection",
     "assess_task_feasibility",
@@ -275,6 +297,32 @@ class Gene2DiseaseHeadlessRunner:
             return state.get("last_text_file", "")
         if upper == "LAST_TEXT_CONTENT":
             return state.get("last_text_content", "")
+        if upper == "SELECTED_SOURCES":
+            selection = state.get("last_source_selection") or {}
+            return ";".join(
+                str(path) for path in selection.get("selected_paths") or [] if str(path).strip()
+            )
+        if upper.startswith("SOURCE_ROLE:"):
+            role = token.split(":", 1)[1].strip().casefold()
+            paths = [
+                str(binding.get("resolved_path") or "")
+                for binding in state.get("last_source_bindings", [])
+                if str(binding.get("role") or "").casefold() == role
+                and str(binding.get("resolved_path") or "").strip()
+            ]
+            return ";".join(dict.fromkeys(paths))
+        if upper.startswith("SOURCE_BINDING:"):
+            binding_key = token.split(":", 1)[1].strip().casefold()
+            paths = [
+                str(binding.get("resolved_path") or "")
+                for binding in state.get("last_source_bindings", [])
+                if binding_key in {
+                    str(binding.get("binding_id") or "").casefold(),
+                    str(binding.get("source_hint") or "").casefold(),
+                }
+                and str(binding.get("resolved_path") or "").strip()
+            ]
+            return ";".join(dict.fromkeys(paths))
         return value
 
     def _format_read_only_input_files(self, input_files: Optional[Iterable[str]]) -> str:
@@ -299,6 +347,10 @@ class Gene2DiseaseHeadlessRunner:
             state["last_requirement_understanding"] = result
             state["last_requirement_spec"] = result.get("requirement_spec") or {}
             state["last_source_resolution"] = result.get("source_resolution") or {}
+            state["last_source_selection"] = (result.get("source_resolution") or {}).get("selection_manifest") or {}
+            state["last_source_binding_manifest"] = (result.get("source_resolution") or {}).get("binding_manifest") or {}
+            state["last_source_bindings"] = list(state["last_source_binding_manifest"].get("resolved_bindings") or [])
+            resolution_report = build_source_resolution_execution_report(result.get("source_resolution") or {})
             collections = (result.get("input_context") or {}).get("task_collections") or []
             if collections:
                 first_collection = collections[0]
@@ -309,6 +361,13 @@ class Gene2DiseaseHeadlessRunner:
                     for task in first_collection.get("tasks") or []
                     if task.get("task_dir")
                 ]
+                state["last_task_units"] = list(first_collection.get("tasks") or [])
+                state["last_instruction_files"] = list(dict.fromkeys(
+                    str(path)
+                    for task in state["last_task_units"]
+                    for path in (task.get("source_instruction_files") or [task.get("primary_instruction_file")])
+                    if str(path or "").strip()
+                ))
             bundles = (result.get("input_context") or {}).get("task_bundles") or []
             if bundles:
                 first_bundle = bundles[0]
@@ -322,22 +381,160 @@ class Gene2DiseaseHeadlessRunner:
                     if item.get("path")
                 ]
             return {
+                # Requirement resolution itself succeeded even when a requested
+                # source is missing; unmet_items truthfully carries that gap so
+                # best-effort execution can still process the available files.
+                "status": "completed",
                 "message": (
                     "User request understood: "
                     f"{(result.get('intent_summary') or {}).get('primary_intent', 'unknown')}."
                 ),
                 "data": result,
                 "files": [],
+                "coverage": resolution_report["coverage"],
+                "unmet_items": resolution_report["unmet_items"],
                 "state_updates": {
                     "last_requirement_understanding": result,
                     "last_requirement_spec": state.get("last_requirement_spec", {}),
                     "last_source_resolution": state.get("last_source_resolution", {}),
+                    "last_source_selection": state.get("last_source_selection", {}),
+                    "last_source_binding_manifest": state.get("last_source_binding_manifest", {}),
+                    "last_source_bindings": state.get("last_source_bindings", []),
                     "last_task_dir": state.get("last_task_dir", ""),
                     "last_question_file": state.get("last_question_file", ""),
                     "last_text_content": state.get("last_text_content", ""),
                     "last_data_files": state.get("last_data_files", []),
                     "last_task_collection_root": state.get("last_task_collection_root", ""),
                     "last_task_dirs": state.get("last_task_dirs", []),
+                    "last_task_units": state.get("last_task_units", []),
+                    "last_instruction_files": state.get("last_instruction_files", []),
+                },
+            }
+
+        if tool == "read_text_files":
+            selection = state.get("last_source_selection") or {}
+            if selection.get("enforce_coverage"):
+                file_paths = list(selection.get("selected_paths") or [])
+            else:
+                file_paths = (
+                    args.get("file_paths")
+                    or selection.get("selected_paths")
+                    or state.get("last_input_files", [])
+                )
+            result = read_text_files(
+                file_paths,
+                pattern=str(args.get("pattern") or "*.txt"),
+                recursive=bool(args.get("recursive", selection.get("recursive", False))),
+                per_file_max_chars=int(args.get("per_file_max_chars") or 20000),
+                total_context_budget=int(args.get("total_context_budget") or 80000),
+                source_bindings=args.get("source_bindings") or state.get("last_source_bindings", []),
+            )
+            state["last_text_documents"] = result.get("documents") or []
+            state["last_text_files"] = result.get("consumed_paths") or []
+            if result.get("documents"):
+                state["last_text_file"] = result["documents"][-1].get("file_path", "")
+                state["last_text_content"] = "\n\n".join(
+                    f"[{item.get('file_name', '')}]\n{item.get('content', '')}"
+                    for item in result.get("documents") or []
+                )
+            completed_items = [
+                {
+                    "id": f"read_text_{index}",
+                    "goal": f"Read {item.get('file_name', '')}",
+                    "status": "completed",
+                    "message": f"Read {item.get('total_chars', 0)} characters.",
+                }
+                for index, item in enumerate(result.get("documents") or [], 1)
+            ]
+            unmet = [
+                {
+                    "id": f"read_failed_{index}",
+                    "goal": f"Read {item.get('file_path', '')}",
+                    "status": "failed",
+                    "reason": item.get("error", "Text file could not be read."),
+                }
+                for index, item in enumerate(result.get("failures") or [], 1)
+            ]
+            for index, missing in enumerate(selection.get("missing_explicit_sources") or [], 1):
+                unmet.append({
+                    "id": f"missing_source_{index}",
+                    "goal": f"Read {missing}",
+                    "status": "failed",
+                    "reason_code": "explicit_source_missing",
+                    "reason": "The explicitly requested source was not found in the authorized input set.",
+                })
+            for index, ambiguous in enumerate(selection.get("ambiguous_explicit_sources") or [], 1):
+                unmet.append({
+                    "id": f"ambiguous_source_{index}",
+                    "goal": f"Resolve {ambiguous.get('declared_value', '')}",
+                    "status": "needs_input",
+                    "reason_code": "explicit_source_ambiguous",
+                    "reason": "The explicitly requested source matched more than one input file.",
+                })
+            for index, position in enumerate(selection.get("out_of_range_indices") or [], 1):
+                unmet.append({
+                    "id": f"file_position_out_of_range_{index}",
+                    "goal": f"Read file at one-based position {position}",
+                    "status": "failed",
+                    "reason_code": "source_index_out_of_range",
+                    "reason": "The requested file position is outside the naturally sorted candidate set.",
+                })
+            binding_manifest = state.get("last_source_binding_manifest") or {}
+            for index, binding in enumerate(binding_manifest.get("missing_bindings") or [], 1):
+                unmet.append({
+                    "id": f"missing_binding_{index}",
+                    "goal": f"Bind {binding.get('source_hint', '')} as {binding.get('role', 'custom')}",
+                    "status": "failed",
+                    "reason_code": "source_binding_missing",
+                    "reason": "The file named in the user-declared role binding was not found.",
+                })
+            for index, binding in enumerate(binding_manifest.get("ambiguous_bindings") or [], 1):
+                unmet.append({
+                    "id": f"ambiguous_binding_{index}",
+                    "goal": f"Bind {binding.get('source_hint', '')} as {binding.get('role', 'custom')}",
+                    "status": "needs_input",
+                    "reason_code": "source_binding_ambiguous",
+                    "reason": "The file-role binding matched more than one file.",
+                })
+            inventory_truncated = bool(
+                ((state.get("last_source_resolution") or {}).get("summary") or {}).get("inventory_truncated")
+            )
+            coverage_complete = bool(result.get("coverage_complete"))
+            if selection.get("enforce_coverage"):
+                coverage_complete = coverage_complete and bool(selection.get("selection_complete"))
+            if binding_manifest.get("binding_count"):
+                coverage_complete = coverage_complete and bool(binding_manifest.get("binding_complete"))
+            coverage_complete = coverage_complete and not inventory_truncated
+            requested_count = selection.get("expected_count")
+            if requested_count in (None, ""):
+                requested_count = int(result.get("requested_count") or 0) + len(selection.get("missing_explicit_sources") or [])
+            return {
+                "status": "completed" if coverage_complete else "failed",
+                "message": (
+                    f"Read {result.get('read_count', 0)}/{requested_count} selected text file(s)."
+                ),
+                "data": result,
+                "files": [],
+                "completed_items": completed_items,
+                "completed_deliverable_count": int(result.get("read_count") or 0),
+                "unmet_items": unmet,
+                "coverage": {
+                    "requested_count": requested_count,
+                    "consumed_count": result.get("read_count", 0),
+                    "coverage_complete": coverage_complete,
+                    "requested_paths": [str(path) for path in file_paths] if isinstance(file_paths, list) else normalize_path_list(file_paths),
+                    "consumed_paths": result.get("consumed_paths") or [],
+                    "missing_explicit_sources": selection.get("missing_explicit_sources") or [],
+                    "ambiguous_explicit_sources": selection.get("ambiguous_explicit_sources") or [],
+                    "inventory_truncated": inventory_truncated,
+                    "binding_complete": binding_manifest.get("binding_complete", True),
+                    "resolved_bindings": binding_manifest.get("resolved_bindings") or [],
+                },
+                "state_updates": {
+                    "last_text_documents": state.get("last_text_documents", []),
+                    "last_text_files": state.get("last_text_files", []),
+                    "last_text_file": state.get("last_text_file", ""),
+                    "last_text_content": state.get("last_text_content", ""),
                 },
             }
 
@@ -365,19 +562,25 @@ class Gene2DiseaseHeadlessRunner:
 
         if tool == "inspect_task_bundle":
             task_dir = args.get("task_dir") or args.get("file_path") or state.get("last_task_dir")
-            result = inspect_task_bundle(
-                task_dir,
-                max_files=int(args.get("max_files") or 300),
+            task_paths = normalize_path_list(task_dir)
+            exact_selected_files = len(task_paths) > 1 and all(Path(path).is_file() for path in task_paths)
+            inspector = inspect_selected_task_files if exact_selected_files else inspect_task_bundle
+            result = inspector(
+                task_paths if exact_selected_files else task_dir,
                 include_text_preview=bool(args.get("include_text_preview", True)),
                 max_text_chars=int(args.get("max_text_chars") or 6000),
                 include_table_profiles=bool(args.get("include_table_profiles", True)),
                 max_profile_files=int(args.get("max_profile_files") or 100),
                 max_preview_rows=int(args.get("max_preview_rows") or 5),
                 user_request=state.get("last_user_request", ""),
+                **({} if exact_selected_files else {"max_files": int(args.get("max_files") or 300)}),
             )
             state["last_task_dir"] = result.get("task_dir", "")
             state["last_question_file"] = result.get("question_file", "")
             state["last_data_files"] = [item.get("path", "") for item in result.get("data_files") or [] if item.get("path")]
+            state["last_instruction_files"] = [
+                item.get("path", "") for item in result.get("instruction_files") or [] if item.get("path")
+            ]
             if result.get("question_preview"):
                 state["last_text_content"] = result.get("question_preview", "")
             return {
@@ -392,6 +595,7 @@ class Gene2DiseaseHeadlessRunner:
                     "last_question_file": state.get("last_question_file", ""),
                     "last_data_files": state.get("last_data_files", []),
                     "last_text_content": state.get("last_text_content", ""),
+                    "last_instruction_files": state.get("last_instruction_files", []),
                 },
             }
 
@@ -403,16 +607,21 @@ class Gene2DiseaseHeadlessRunner:
                 or state.get("last_task_collection_root")
                 or state.get("last_task_dir")
             )
-            result = inspect_task_collection(
-                task_root,
-                max_tasks=int(args.get("max_tasks") or 300),
-                max_files_per_task=int(args.get("max_files_per_task") or 300),
+            task_paths = normalize_path_list(task_root)
+            exact_selected_files = len(task_paths) > 1 and all(Path(path).is_file() for path in task_paths)
+            inspector = inspect_selected_task_collection if exact_selected_files else inspect_task_collection
+            result = inspector(
+                task_paths if exact_selected_files else task_root,
                 include_text_preview=bool(args.get("include_text_preview", True)),
                 max_text_chars=int(args.get("max_text_chars") or 2500),
                 include_table_profiles=bool(args.get("include_table_profiles", True)),
                 max_profile_files_per_task=int(args.get("max_profile_files_per_task") or 100),
                 max_preview_rows=int(args.get("max_preview_rows") or 5),
                 user_request=state.get("last_user_request", ""),
+                **({} if exact_selected_files else {
+                    "max_tasks": int(args.get("max_tasks") or 300),
+                    "max_files_per_task": int(args.get("max_files_per_task") or 300),
+                }),
             )
             state["last_task_collection"] = result
             state["last_task_collection_root"] = result.get("root_dir", "")
@@ -422,6 +631,13 @@ class Gene2DiseaseHeadlessRunner:
                 if task.get("task_dir")
             ]
             tasks = result.get("tasks") or []
+            state["last_task_units"] = list(tasks)
+            state["last_instruction_files"] = list(dict.fromkeys(
+                str(path)
+                for task in tasks
+                for path in (task.get("source_instruction_files") or [task.get("primary_instruction_file")])
+                if str(path or "").strip()
+            ))
             if len(tasks) == 1:
                 first_task = tasks[0]
                 state["last_task_dir"] = first_task.get("task_dir", "")
@@ -449,6 +665,8 @@ class Gene2DiseaseHeadlessRunner:
                     "last_question_file": state.get("last_question_file", ""),
                     "last_data_files": state.get("last_data_files", []),
                     "last_text_content": state.get("last_text_content", ""),
+                    "last_task_units": state.get("last_task_units", []),
+                    "last_instruction_files": state.get("last_instruction_files", []),
                 },
             }
 
@@ -483,7 +701,22 @@ class Gene2DiseaseHeadlessRunner:
         progress: List[str] = []
         for index, step in enumerate(plan.get("steps") or [], 1):
             tool = str(step.get("tool", "")).strip()
-            args = self._resolve_read_only_value(step.get("args") or {}, state, input_files or [])
+            raw_args = dict(step.get("args") or {})
+            selection = state.get("last_source_selection") or {}
+            if (
+                tool == "read_text_file"
+                and selection.get("enforce_coverage")
+                and int(selection.get("selected_count") or 0) > 1
+            ):
+                tool = "read_text_files"
+                raw_args = {
+                    "file_paths": "SELECTED_SOURCES",
+                    "pattern": raw_args.get("pattern") or "*.txt",
+                    "recursive": bool(raw_args.get("recursive", selection.get("recursive", False))),
+                    "per_file_max_chars": int(raw_args.get("max_chars") or raw_args.get("per_file_max_chars") or 20000),
+                    "total_context_budget": int(raw_args.get("total_context_budget") or 80000),
+                }
+            args = self._resolve_read_only_value(raw_args, state, input_files or [])
             progress.append(f"[{index}/{len(plan.get('steps') or [])}] {tool}")
             result = self._execute_read_only_step(tool, args, state)
             result.setdefault("status", "completed")
@@ -638,7 +871,10 @@ class Gene2DiseaseHeadlessRunner:
         if key not in FILE_ARG_KEYS:
             return
         for path in self._normalize_file_list(value):
-            if str(path).strip().upper() in SENTINEL_PATHS:
+            upper_path = str(path).strip().upper()
+            if upper_path in SENTINEL_PATHS or upper_path.startswith(
+                ("SOURCE_ROLE:", "SOURCE_BINDING:", "STEP_RESULT:")
+            ):
                 continue
             yield path
 
@@ -662,7 +898,8 @@ class Gene2DiseaseHeadlessRunner:
         normalized: List[str] = []
         seen = set()
         for item in paths:
-            if str(item).strip().upper() in SENTINEL_PATHS:
+            upper_item = str(item).strip().upper()
+            if upper_item in SENTINEL_PATHS or upper_item.startswith(("SOURCE_ROLE:", "SOURCE_BINDING:")):
                 normalized.append(str(item).strip())
                 continue
             path = os.path.normpath(str(item).strip())

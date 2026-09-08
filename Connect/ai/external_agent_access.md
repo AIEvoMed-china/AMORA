@@ -43,6 +43,12 @@ Read task instruction text without treating it as a data table:
 python gene2disease_cli.py call read_text_file --args-json "{""file_path"":""C:\path\to\task\question.txt""}" --pretty
 ```
 
+Read every TXT file in a selected directory and return a coverage manifest:
+
+```powershell
+python gene2disease_cli.py call read_text_files --args-json "{""file_paths"":""C:\path\to\flat_tasks"",""pattern"":""*.txt"",""recursive"":false}" --allow-external-paths --pretty
+```
+
 Inspect a task folder before choosing analysis tools:
 
 ```powershell
@@ -66,6 +72,12 @@ Run a multi-step plan:
 ```powershell
 python gene2disease_cli.py run-plan plan.json --pretty
 ```
+
+Gene-wise Cox and pathway crosstalk are also callable through this same bridge
+as `run_gene_cox_analysis` and `run_pathway_crosstalk`. Cox takes normalized
+expression plus aligned clinical metadata; crosstalk takes paired GSEA/DE
+dataset definitions or a prebuilt long evidence table. Use `list-tools` for the
+complete current schemas and parameter constraints.
 
 By default, the CLI only allows file paths under the Gene2DiseaseTools workspace.
 Use `--allow-external-paths` only when an external agent intentionally needs to

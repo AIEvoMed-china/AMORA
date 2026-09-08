@@ -126,6 +126,12 @@ def _load_gmt_collection(gmt_file: str, collection: str) -> Dict[str, list]:
                         continue
                     term = parts[0].strip()
                     stable_id = parts[1].strip()
+                    # Reactome_2022 GMT commonly embeds the stable ID in the
+                    # pathway name and leaves the description field empty.
+                    embedded = re.search(r"\b(R-[A-Z]{3}-\d+)\b", term, flags=re.IGNORECASE)
+                    if embedded:
+                        stable_id = embedded.group(1).upper()
+                        term = term[:embedded.start()].strip() or term
                     if re.fullmatch(r"R-[A-Z]{3}-\d+", stable_id, flags=re.IGNORECASE):
                         term = f"{stable_id.upper()}|{term}"
                     if infer_gene_set_collection(term, default=collection) != collection:

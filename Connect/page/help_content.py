@@ -292,7 +292,7 @@ def _raw_data_supplement(resource_path_func, lang):
             f"点击 {_target('raw_data', 'load_data', 'Load Data')} 后检查 Data Column Settings：确认 ID 列、样本列、数值列和缺失值处理是否正确。",
             f"在 {_target('raw_data', 'sample_grouping', 'Sample Grouping')} 内建立分组。可手动分配样本，也可导入分组文件；分组完成后检查组名和样本数。",
             "在 Contrast Setting 中选择比较方向，例如 treat vs control；方向会影响 log2FC 的正负号。",
-            "在 Differential Expression/Abundance Test 中选择统计方法，按数据类型使用 t-test、ANOVA、DESeq2、非参数检验或批次校正。",
+            "在 Differential Expression/Abundance Test 中选择统计方法。原有 ANOVA、Welch、Kruskal 保留；多组总体 p 值可以选择 BH 或更保守的 BY 校正。原始整数 count 的两组比较继续使用 PyDESeq2。",
             f"点击 {_target('raw_data', 'run_analysis', 'Run Differential Analysis')} 运行。完成后导出完整差异结果、筛选结果和 plot-ready 文件。",
             "把导出的显著基因列表送到 Gene Set Annotation，把完整差异表送到 Gene Set Enrichment Analysis 或 Scientific Visualization。",
         ]
@@ -307,7 +307,7 @@ def _raw_data_supplement(resource_path_func, lang):
             f"Click {_target('raw_data', 'load_data', 'Load Data')} and verify ID columns, sample columns, numeric columns, and missing-value handling.",
             f"Create groups in {_target('raw_data', 'sample_grouping', 'Sample Grouping')} by manual assignment, auto-detection, or a group file.",
             "Set the contrast direction, such as treat vs control; this direction controls the sign of log2FC.",
-            "Choose a statistical method such as t-test, ANOVA, DESeq2, non-parametric tests, or batch correction.",
+            "Choose a statistical method. ANOVA, Welch, and Kruskal remain available, with BH or the more conservative BY adjustment for omnibus p values. Two-group raw integer counts continue to use PyDESeq2. For independent strata, load a group design with Sample, Group, and Stratum columns, enable Stratified Fisher Combination, and select the stratum column.",
             f"Click {_target('raw_data', 'run_analysis', 'Run Differential Analysis')}, then export full, filtered, and plot-ready results.",
             "Send significant genes to Gene Set Annotation and the full ranked table to enrichment or visualization.",
         ]
@@ -354,7 +354,9 @@ def _raw_data_supplement(resource_path_func, lang):
             "statistical_test_method",
             "Statistical Test Method",
             [
-                ("Test method", "Selects the statistical engine used for p values.", "Use t-test for simple two-group normalized data, ANOVA for multiple groups, and DESeq2-style analysis for count-like omics data."),
+                ("Test method", "Selects the statistical engine used for p values.", "Use t-test for simple two-group normalized data, ANOVA for multiple groups, and PyDESeq2 for raw integer RNA-seq counts."),
+                ("BH / BY", "Chooses how omnibus p values are corrected across features.", "BH is the default; select BY for a more conservative correction under arbitrary dependence."),
+                ("Stratified Fisher Combination", "Runs the selected test independently in each stratum and Fisher-combines gene-aligned raw p values.", "Use only for independent strata such as sex or cohort. Provide at least 2 strata and at least 2 samples per selected group within every stratum."),
                 ("p value / adjusted p value", "Controls significance filtering and downstream exports.", "Use adjusted p value for final biological interpretation when available."),
                 ("log2FC threshold", "Controls effect-size filtering.", "Use a larger threshold for stricter candidate lists."),
             ],
@@ -405,8 +407,8 @@ def _gene_list_supplement(resource_path_func, lang):
             f"在 {_target('gene_list', 'add_gene_file', 'Browse...')} 或 From Cache 选择基因列表，然后点击 {_target('gene_list', 'load_gene_list', 'Load Data')}。",
             "检查加载日志，确认基因数量、重复项和空值；必要时回到差异结果中重新筛选。",
             f"点击 {_target('gene_list', 'query_diseases', 'Query Disease Associations')} 获得疾病关联、证据来源和网络绘图数据。",
-            f"点击 {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} 获得 GO/KEGG 通路映射；可按关键词过滤通路。",
-            "保存 pathway mapping、GMT、疾病关联表和 network-ready 数据。GMT 可继续进入富集分析，网络数据可进入 Scientific Visualization。",
+            f"点击 {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} 获得 GO、KEGG 和 Reactome 通路映射；Reactome 可选择内置 V97 注释或官方在线富集。",
+            "保存 pathway mapping、Reactome 摘要、GMT、疾病关联表和 network-ready 数据。Reactome overlap GMT 仅表示本次输入的交集，正式富集应使用完整基因集。",
         ]
         caption = "Gene Set Annotation 输入区：加载基因列表后可分别执行疾病关联和通路注释。"
     else:
@@ -416,8 +418,8 @@ def _gene_list_supplement(resource_path_func, lang):
             f"Select the gene list with {_target('gene_list', 'add_gene_file', 'Browse...')} or From Cache, then click {_target('gene_list', 'load_gene_list', 'Load Data')}.",
             "Check the loading log for gene count, duplicates, and empty values.",
             f"Click {_target('gene_list', 'query_diseases', 'Query Disease Associations')} for disease evidence and network-ready data.",
-            f"Click {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} for GO/KEGG pathway mappings and optional keyword filtering.",
-            "Save pathway mappings, GMT files, disease tables, and network-ready data for downstream enrichment and visualization.",
+            f"Click {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} for GO, KEGG, and Reactome mappings; Reactome can use bundled V97 annotations, official online enrichment, or annotation-only official batches without global P-values/FDR for more than 5,000 identifiers.",
+            "Save pathway mappings, Reactome summaries, GMT files, disease tables, and network-ready data. The Reactome overlap GMT contains only submitted genes; use the full collection for enrichment.",
         ]
         caption = "Gene Set Annotation input area for disease and pathway annotation."
     examples = [
@@ -464,8 +466,9 @@ def _gene_list_supplement(resource_path_func, lang):
             "Pathway Annotation Query",
             [
                 ("Pathway keyword filter", "Restricts pathway output to a topic.", "Use apoptosis, immune, metabolism, or other pathway keywords when needed."),
-                ("Query Pathway Annotations", "Maps loaded genes to GO/KEGG/pathway records.", "Click it after the gene list is loaded; leave the keyword empty for a full scan."),
-                ("Save pathway results", "Exports pathway mapping and GMT-like downstream files.", "Use GMT output in Gene Set Enrichment Analysis."),
+                ("Reactome mode", "Selects reproducible bundled annotation or optional official online enrichment.", "Use bundled V97 for offline mapping; online mode adds p-value/FDR and falls back locally if the service is unavailable."),
+                ("Query Pathway Annotations", "Maps loaded genes to GO/KEGG/Reactome records.", "Click it after the gene list is loaded; leave the keyword empty for a full scan."),
+                ("Save pathway results", "Exports pathway mappings, Reactome summary/metadata, and overlap GMT files.", "Use the bundled full Reactome GMT—not the query-overlap GMT—for formal enrichment."),
             ],
             "Load upregulated genes, leave the filter blank, click Query Pathway Annotations, then save the GMT for enrichment.",
         ),
@@ -544,6 +547,7 @@ def _pathway_supplement(resource_path_func, lang):
             f"在 {_target('pathway', 'gmt_file', 'Gene Set GMT File')} 选择 Gene Set Annotation 导出的 GMT 或公共基因集 GMT。",
             f"在 {_target('pathway', 'method_settings', 'Analysis Method')} 中选择 GSEA、GSVA 或 ssGSEA；GSEA 通常适合有 log2FC 排序的差异结果。",
             f"在 {_target('pathway', 'threshold_settings', 'Threshold / FDR Settings')} 设置 FDR、p value 或展示阈值。",
+            "通路去冗余是可选后处理，默认关闭。只有需要精简展示时才勾选：GO 使用 Wang 语义相似度，KEGG/Reactome/自定义基因集使用基因重叠；原始富集统计不会被重算。",
             f"点击 {_target('pathway', 'run_enrichment', 'Run Enrichment Analysis')} 运行，并在结果区检查显著通路、NES、p value 和 FDR。",
             "保存 Gene Set Enrichment Results 和 Save Plotting Data。后者可直接用于气泡图、山脊图、上下调通路图或网络通路图。",
         ]
@@ -555,6 +559,7 @@ def _pathway_supplement(resource_path_func, lang):
             f"Choose a GMT file in {_target('pathway', 'gmt_file', 'Gene Set GMT File')}, either exported from Gene Set Annotation or downloaded from public gene sets.",
             f"Select GSEA, GSVA, or ssGSEA in {_target('pathway', 'method_settings', 'Analysis Method')}. GSEA is suited to log2FC-ranked differential results.",
             f"Set FDR, p value, or display thresholds in {_target('pathway', 'threshold_settings', 'Threshold / FDR Settings')}.",
+            "Pathway redundancy reduction is optional and disabled by default. Enable it only for a simplified view: GO uses Wang semantic similarity, while KEGG/Reactome/custom sets use gene overlap; raw enrichment statistics are not recomputed.",
             f"Click {_target('pathway', 'run_enrichment', 'Run Enrichment Analysis')} and review significant pathways, NES, p values, and FDR.",
             "Save enrichment results and plotting data for bubble, ridge, up/down pathway, and pathway network charts.",
         ]
@@ -600,6 +605,17 @@ def _pathway_supplement(resource_path_func, lang):
                 ("Progress / log output", "Shows analysis status and warnings.", "Check it for missing genes, empty gene sets, or column-detection problems."),
             ],
             "After loading files and choosing GSEA, click Run Enrichment Analysis and wait for the result table to populate.",
+        ),
+        (
+            "optional_redundancy",
+            "Optional Pathway Redundancy Reduction",
+            [
+                ("Remove redundant pathways", "Explicitly enables post-enrichment simplification.", "Leave it unchecked for the unchanged full result."),
+                ("Auto", "Uses GO Wang similarity or gene overlap according to the collection.", "Use it when one run contains known GO or pathway gene sets."),
+                ("Wang cutoff", "Controls GO semantic-similarity pruning.", "The default 0.70 removes only pairs with similarity strictly above 0.70."),
+                ("Jaccard / Overlap", "Controls KEGG/Reactome/custom gene-set redundancy.", "Defaults are Jaccard 0.25 or Overlap 0.50 with at least three shared genes."),
+            ],
+            "Run enrichment unchanged by leaving the option off; enable Auto only when a representative-pathway view is required.",
         ),
         (
             "enrichment_results",
@@ -666,10 +682,10 @@ def _vis_supplement(resource_path_func, lang):
             "Column Settings",
             [
                 ("Gene / label column", "Defines the text label used in the chart.", "Use gene_name or pathway_name when available."),
-                ("p value / FDR column", "Defines significance values.", "Use adjusted p value for final plots when present."),
+                ("p value / FDR column", "Defines significance values.", "Choose padj/FDR for confirmatory plots or raw pvalue for exploratory plots."),
                 ("Effect or score column", "Defines the plotted magnitude.", "Use log2FC for volcano plots and NES or enrichment score for pathway plots."),
             ],
-            "For a volcano plot, set gene_name as label, padj as adjusted p value, and log2fc as the effect column.",
+            "For a volcano plot, set gene_name as label, choose padj or pvalue as the significance metric, and use log2fc as the effect column.",
         ),
         (
             "parameter_settings",
@@ -680,7 +696,7 @@ def _vis_supplement(resource_path_func, lang):
                 ("Label controls", "Control which points, pathways, or genes receive text labels.", "Label only the most important features to avoid clutter."),
                 ("Generate Plot", "Draws the chart in the preview area.", "Click it after loading data and checking columns."),
             ],
-            "For a volcano plot, set |log2FC| >= 1, adjusted p value <= 0.05, label the top 10 genes, then click Generate Plot.",
+            "For a volcano plot, choose padj or raw pvalue, set its threshold plus |log2FC| >= 1, label the top 10 genes, then click Generate Plot.",
         ),
         (
             "display_settings",

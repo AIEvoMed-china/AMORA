@@ -24,6 +24,17 @@ import pandas as pd
 from scipy.stats import hypergeom
 from statsmodels.stats.multitest import multipletests
 
+try:
+    from function.pathway_redundancy import (
+        wang_semantic_values as _shared_wang_semantic_values,
+        wang_similarity as _shared_wang_similarity,
+    )
+except ImportError:
+    from Connect.function.pathway_redundancy import (
+        wang_semantic_values as _shared_wang_semantic_values,
+        wang_similarity as _shared_wang_similarity,
+    )
+
 
 RESOURCE_URLS = {
     "gene_info.gz": "https://ftp.ncbi.nlm.nih.gov/gene/DATA/GENE_INFO/Mammalia/Homo_sapiens.gene_info.gz",
@@ -237,31 +248,11 @@ def _ancestors(term: str, parents: Mapping[str, Sequence[tuple[str, float]]], me
 
 
 def _wang_values(term: str, parents: Mapping[str, Sequence[tuple[str, float]]]) -> Dict[str, float]:
-    values: Dict[str, float] = {term: 1.0}
-    queue = [term]
-    while queue:
-        child = queue.pop()
-        child_value = values[child]
-        for parent, weight in parents.get(child, ()):
-            candidate = child_value * float(weight)
-            if candidate > values.get(parent, 0.0):
-                values[parent] = candidate
-                queue.append(parent)
-    return values
+    return _shared_wang_semantic_values(term, parents)
 
 
 def _wang_similarity(left: str, right: str, parents: Mapping[str, Sequence[tuple[str, float]]], memo: Dict[str, Dict[str, float]]) -> float:
-    left_values = memo.get(left)
-    if left_values is None:
-        left_values = _wang_values(left, parents)
-        memo[left] = left_values
-    right_values = memo.get(right)
-    if right_values is None:
-        right_values = _wang_values(right, parents)
-        memo[right] = right_values
-    common = set(left_values).intersection(right_values)
-    denominator = sum(left_values.values()) + sum(right_values.values())
-    return sum(left_values[node] + right_values[node] for node in common) / denominator if denominator else 0.0
+    return _shared_wang_similarity(left, right, parents, memo)
 
 
 def _simplify_wang(frame: pd.DataFrame, parents: Mapping[str, Sequence[tuple[str, float]]], cutoff: float) -> pd.DataFrame:
@@ -364,6 +355,11 @@ def go_bp_overrepresentation(
             "background": "all supplied tested genes that map through org.Hs.eg.db",
             "ontology": "GO Biological Process",
             "annotation_package": "org.Hs.eg.db 3.21.0",
+            "resource_usages": [{
+                "resource": "GO",
+                "actual_version": "current",
+                "source_label": "current versioned local GO ontology and org.Hs.eg.db annotations",
+            }],
             "multiple_testing": "Benjamini-Hochberg",
             "fdr_threshold": float(fdr_threshold),
             "similarity_method": "local Wang semantic similarity",

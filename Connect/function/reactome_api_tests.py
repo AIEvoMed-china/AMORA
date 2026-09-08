@@ -61,10 +61,35 @@ class ReactomeClientTests(unittest.TestCase):
         client.analyze_identifiers(["TP53", "tp53", "PTEN"], page_size=5)
         method, url, kwargs = session.calls[0]
         self.assertEqual(method, "POST")
-        self.assertTrue(url.endswith("/identifiers/projection"))
+        self.assertTrue(url.endswith("/identifiers/projection/"))
         self.assertEqual(kwargs["data"].decode("utf-8"), "#Genes\nTP53\nPTEN")
         self.assertEqual(kwargs["params"]["pageSize"], 5)
         self.assertEqual(kwargs["params"]["includeDisease"], "true")
+
+    def test_rat_native_analysis_uses_non_projection_endpoint(self):
+        session = _FakeSession([_FakeResponse({"summary": {"token": "rat"}, "pathways": []})])
+        client = ReactomeClient(session=session)
+
+        client.analyze_identifiers(
+            ["ENSRNOG00000020918"], project_to_human=False
+        )
+
+        self.assertTrue(session.calls[0][1].endswith("/identifiers/"))
+        self.assertFalse(session.calls[0][1].endswith("/identifiers/projection/"))
+
+    def test_batch_found_entities_uses_token_detail_endpoint(self):
+        session = _FakeSession([_FakeResponse([
+            {"pathway": "R-RNO-1", "entities": [{"id": "Ccnd1"}]}
+        ])])
+        client = ReactomeClient(session=session)
+
+        result = client.found_entities_for_pathways("abc=", ["R-RNO-1"])
+
+        method, url, kwargs = session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/token/abc%3D/found/all"))
+        self.assertEqual(kwargs["data"].decode("utf-8"), "R-RNO-1")
+        self.assertEqual(result["value"][0]["entities"][0]["id"], "Ccnd1")
 
     def test_analysis_rows_preserve_token_statistics_and_links(self):
         rows = analysis_pathway_rows({

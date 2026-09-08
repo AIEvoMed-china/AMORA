@@ -197,6 +197,7 @@ class GeneralSolverRoutingTests(unittest.TestCase):
                 "_solve_methylation_expression_categories",
                 "_solve_excel_worksheet_group_aggregation",
                 "_solve_gene_length_expression_correlation",
+                "_solve_ranked_differential_result",
                 "_solve_gene_table_lookup",
                 "_solve_pca_pc1",
                 "_detect_external_enrichment_gap",

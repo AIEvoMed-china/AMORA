@@ -28,12 +28,36 @@ TRANSLATIONS = {
         'sidebar_no_temp_files': 'No temp files',
         'sidebar_no_files': 'No files',
 
-        # ===== 5个页面名称 =====
+        # ===== 6个页面名称 =====
         'page_raw_data': 'Data Matrix Analysis',
         'page_gene_list': 'Gene Set Annotation',
         'page_single_gene': 'Single-Gene Association',
         'page_pathway': 'Gene Set Enrichment Analysis',
         'page_vis': 'Scientific Visualization',
+        'rra_title': 'Standard Robust Rank Aggregation (RRA)',
+        'rra_instruction': 'Use one table with an item identifier plus at least two numeric evidence columns, or load multiple already ordered ranking files. Verify every ranking direction and candidate universe N; standard RRA gives every list equal contribution.',
+        'rra_input_group': 'Ranked Evidence Table',
+        'rra_input_mode': 'Input mode:',
+        'rra_mode_wide': 'One table with multiple score columns',
+        'rra_mode_lists': 'Multiple ordered ranking files',
+        'rra_file_label': 'Input table:',
+        'rra_load_table': 'Load Table',
+        'rra_ranked_files': 'Ranked-list files:',
+        'rra_add_ranked_files': 'Add Ranked Files',
+        'rra_load_ranked_files': 'Load Ranked Lists',
+        'rra_config_group': 'RRA Settings',
+        'rra_item_column': 'Item identifier:',
+        'rra_columns_label': 'Ranking columns and direction (select at least two):',
+        'rra_select_numeric': 'Select Numeric',
+        'rra_clear_selection': 'Clear Selection',
+        'rra_universe_size': 'Candidate universe N (0 = observed rows):',
+        'rra_missing_policy': 'Missing items:',
+        'rra_tie_method': 'Ties:',
+        'rra_exact': 'Use exact correction (advanced; numerically unstable)',
+        'rra_fdr': 'BH threshold:',
+        'rra_run': 'Run Standard RRA',
+        'rra_save': 'Save Results',
+        'rra_results_group': 'RRA Results',
 
         # ===== 5个Help名称 =====
         'help_workflow': 'Complete Workflow',
@@ -56,6 +80,8 @@ TRANSLATIONS = {
         'btn_clear': 'Clear',
         'btn_send': 'Send',
         'btn_stop': 'Stop',
+        'btn_pause': 'Pause',
+        'btn_resume': 'Resume',
         'btn_cancel': 'Cancel',
         'btn_clear_chat': 'Clear Chat',
         'btn_load': 'Load',
@@ -148,7 +174,7 @@ TRANSLATIONS = {
         'page2_label_normalization': 'Normalization:',
         'page2_label_missing_filter': 'Missing rate >',
         'page2_label_imputation': 'Imputation:',
-        'page2_preprocess_note': 'Data Matrix Analysis does not apply extra preprocessing automatically; import an already prepared continuous matrix when specialized protein/metabolite preprocessing is required. RNA raw-count DESeq2 runs are left unchanged.',
+        'page2_preprocess_note': 'Data Matrix Analysis does not apply extra preprocessing automatically; import an already prepared continuous matrix when specialized protein/metabolite preprocessing is required. RNA raw-count PyDESeq2 runs are left unchanged.',
         'page2_group_col_info': 'Detected Columns',
         'page2_placeholder_col_info': 'Load data to inspect feature, sample, and result columns.',
         'page2_group_col_settings': 'Sample Grouping',
@@ -185,13 +211,28 @@ TRANSLATIONS = {
         'page2_label_posthoc_test': 'Post-hoc Test:',
         'page2_separator_parametric': '── Parametric ──',
         'page2_separator_nonparametric': '── Non-parametric ──',
-        'page2_method_deseq2': 'DESeq2 (Recommended for raw counts)',
+        'page2_method_deseq2': 'PyDESeq2 (Recommended for raw counts)',
+        'page2_checkbox_deseq2_lfc_shrinkage': 'Apply adaptive MAP LFC shrinkage',
+        'page2_note_deseq2_lfc_shrinkage': 'Uses the PyDESeq2 heavy-tailed adaptive MAP prior; this is not an external R apeglm run. The saved log2fc becomes the shrunken estimate; Wald p-values and padj remain from the unshrunk fit.',
         'page2_method_limma': 'Limma-style (Recommended for normalized data)',
+        'page2_checkbox_limma_lfc_shrinkage': 'Apply predFCm-style predictive EB LFC shrinkage',
+        'page2_note_limma_lfc_shrinkage': 'Applies Gaussian predictive empirical-Bayes shrinkage after eBayes. The saved log2fc becomes the shrunken estimate; moderated t, pvalue, and padj remain from the unshrunk OLS coefficient.',
         'page2_method_ttest_ind': 'Independent samples T-test',
         'page2_method_ttest_paired': 'Paired samples T-test',
         'page2_method_anova': 'One-way ANOVA',
         'page2_method_welch_anova': "Welch's ANOVA",
         'page2_method_kruskal_wallis': 'Kruskal-Wallis',
+        'page2_label_p_adjust_method': 'Omnibus p-value adjustment:',
+        'page2_label_two_group_p_adjust_method': 'P-value adjustment:',
+        'page2_adjust_bh': 'Benjamini-Hochberg (BH)',
+        'page2_adjust_by': 'Benjamini-Yekutieli (BY)',
+        'page2_group_fisher': 'Stratified Fisher Combination (Optional)',
+        'page2_checkbox_fisher': "Run each stratum separately and combine p-values with Fisher's method",
+        'page2_label_fisher_method': 'P-value combination method:',
+        'page2_fisher_method_none': 'Do not combine strata',
+        'page2_fisher_method_fisher': "Fisher's method",
+        'page2_label_fisher_strata': 'Stratum column:',
+        'page2_note_fisher': 'Load a group design file with Sample, Group, and Stratum columns. At least 2 strata and 2 samples per selected group within each stratum are required.',
         'page2_method_tukey': 'Tukey HSD',
         'page2_method_games_howell': 'Games-Howell',
         'page2_method_dunn': "Dunn's Test",
@@ -204,11 +245,21 @@ TRANSLATIONS = {
         'page2_label_batch_method': 'Batch method:',
         'page2_batch_method_design': 'Model design (DESeq2 batch factor)',
         'page2_batch_method_pycombat': 'pyComBat (normalized/log2 matrix)',
-        'page2_batch_note': 'Enter batch info (different from conditions above):\nFormat: batch1=[file1_col1,file1_col2];batch2=[file2_col1,file2_col2]',
+        'page2_batch_import_note': 'Import a Sample/Batch metadata table, or select multiple data matrices (one file per batch). Imported assignments remain editable below.',
+        'page2_batch_file_placeholder': 'Select a batch metadata file or multiple batch data files...',
+        'page2_btn_browse_batch_files': 'Browse File(s)...',
+        'page2_batch_preview_placeholder': 'Imported batch assignments will be previewed here...',
+        'page2_batch_note': 'Or enter batch info manually (different from conditions above):\nFormat: batch1=[file1_col1,file1_col2];batch2=[file2_col1,file2_col2]',
         'page2_batch_placeholder': 'Example: batch1=[file1_Sample1,file1_Sample2];batch2=[file2_Sample1,file2_Sample2]\nEach batch should contain samples from different conditions (use new column names with filename prefix)',
         'page2_btn_calculate': 'Run Differential Expression/Abundance Analysis',
         'page2_save_option_all': 'Export all results',
         'page2_save_option_filter': 'Export threshold-filtered results',
+        'page2_checkbox_significance_filter': 'P value',
+        'page2_significance_metric_adjusted': 'Adjusted P-value (padj/FDR)',
+        'page2_significance_metric_nominal': 'Raw P-value (pvalue)',
+        'page2_label_significance_threshold': 'Threshold:',
+        'page2_checkbox_log2fc_filter': '|log2FC|',
+        'page2_label_filter_operator': '>',
         'page2_label_padj_threshold': 'Adjusted P-value (padj) Threshold:',
         'page2_placeholder_padj': 'adjusted P-value threshold',
         'page2_label_log2fc_threshold': '|log2 fold change (log2FC)| >',
@@ -238,14 +289,35 @@ TRANSLATIONS = {
         'page3_placeholder_results': 'Disease association results will appear here after querying.',
         'page3_group_pathway_query': 'Pathway Annotation Query',
         'page3_label_pathway_analysis': 'Pathway Resource:',
+        'page3_kegg_resource': 'KEGG',
+        'page3_go_resource': 'GO',
+        'page3_reactome_resource': 'Reactome',
+        'page3_reactome_mode_bundled': 'Bundled annotation (V97)',
+        'page3_reactome_mode_online': 'Official online enrichment',
+        'page3_reactome_mode_online_native': 'Official online enrichment (native species)',
+        'page3_reactome_mode_batch_native': 'Official batch annotation (native species; no global P/FDR)',
+        'page3_reactome_mode_online_human': 'Official online enrichment (project to Human)',
+        'page3_label_pathway_input_filter': 'Input Rows:',
+        'page3_checkbox_pathway_input_filter': 'Apply filter',
+        'page3_pathway_input_mode_adjusted': 'Adjusted P/FDR threshold',
+        'page3_pathway_input_mode_nominal': 'Raw P-value threshold',
+        'page3_pathway_input_mode_any_stratum': 'Any stratum raw P-value',
+        'page3_pathway_input_mode_top_n': 'Top N by selected column',
+        'page3_pathway_input_column_auto': 'Auto column',
+        'page3_pathway_input_threshold': 'Threshold:',
+        'page3_pathway_input_top_n': 'Top N:',
         'page3_label_pathway_filter': 'Pathway Filter:',
         'page3_placeholder_pathway_filter': 'Optional: pathway ID, pathway name, GO term, BP, CC, or MF',
         'page3_btn_query_pathways': 'Query Pathway Annotations',
-        'page3_pathway_tip': 'Load a gene list first. Pathway annotations can be queried without running the disease association query.',
+        'page3_label_metabolite_mapping': 'Metabolite Mapping CSV/GMT:',
+        'page3_placeholder_metabolite_mapping': 'Optional: feature-to-KEGG-Compound mapping CSV, or metabolite-to-pathway CSV/GMT',
+        'page3_pathway_tip': 'Load a feature list first. KEGG, GO, and Reactome are independently selectable and are all enabled by default.',
         'page3_group_pathway_gene_mapping': 'Pathway-Gene Mapping',
         'page3_placeholder_pathway_mapping': 'Pathway-gene mappings will appear here after querying.',
         'page3_group_go_annotation': 'GO Annotation',
         'page3_placeholder_go_annotation': 'GO annotations will appear here after querying.',
+        'page3_group_reactome_annotation': 'Reactome Annotation',
+        'page3_placeholder_reactome_annotation': 'Reactome pathway annotations will appear here after querying.',
         'page3_btn_save_pathway_results': 'Export Pathway Mapping',
         'page3_btn_save_results': 'Export Results',
         'page3_btn_save_network_data': 'Export Network Table',
@@ -254,7 +326,7 @@ TRANSLATIONS = {
 
         # ===== Page 4: Gene Set Enrichment Analysis =====
         'page4_title': 'Gene Set Enrichment Analysis',
-        'page4_instruction': 'Load a ranked gene/protein/metabolite feature table and a CSV/GMT pathway-set file. The data table must contain feature IDs plus log2FC, rank_score, signed_rank_score, or a similar signed ranking column. The pathway file can be a CSV table with gene_name/pathway columns, or a GMT file. For metabolome input, members must contain matching metabolite IDs/names, or use a curated metabolite-to-gene/pathway mapping first.',
+        'page4_instruction': 'Load a complete statistical/ranked feature table and a CSV/GMT pathway-set file. GSEA uses all valid ranked genes. ORA may select foreground genes with either raw P or adjusted P/FDR plus an optional |log2FC| threshold. Filtering can be disabled for an already screened list, but Direction=All then requires a larger custom experiment-wide background.',
         'page4_group_upload': 'Input Files',
         'page4_label_data_file': 'Ranked Feature Table:',
         'page4_label_gmt_file': 'Pathway/Gene Set CSV/GMT File:',
@@ -264,6 +336,13 @@ TRANSLATIONS = {
         'page4_radio_gsea': 'GSEA',
         'page4_radio_gsva': 'GSVA / ssGSEA (single-sample GSEA)',
         'page4_group_fdr': 'Significance Threshold',
+        'page4_group_ora_options': 'ORA Foreground and Background',
+        'page4_ora_significance_col': 'ORA P / Adjusted P / FDR Column:',
+        'page4_ora_apply_filter': 'Apply P/FDR and optional |log2FC| gene filtering',
+        'page4_ora_threshold': 'Selected P/FDR <=:',
+        'page4_ora_abs_log2fc': '|log2FC| >=:',
+        'page4_ora_filter_note': 'When filtering is off, P/FDR and |log2FC| thresholds are ignored. Using all rows as foreground requires a larger custom background.',
+        'page4_group_redundancy': 'Optional Pathway Redundancy Reduction',
         'page4_label_threshold_metric': 'Threshold Metric:',
         'page4_label_fdr': 'Threshold Value:',
         'page4_placeholder_fdr': 'Enter threshold value',
@@ -685,6 +764,7 @@ TRANSLATIONS = {
         'msg_chart_saved_to': 'Figure saved to:\n{path}',
         'msg_failed_save_chart': 'Failed to save figure:\n{error}',
         'msg_data_must_contain_padj_log2fc': 'The table must contain log2fc and P value / adjusted P value (padj) / FDR columns.',
+        'msg_data_must_contain_significance_log2fc': 'The table must contain {significance_col} and log2fc columns for the selected significance metric.',
         'msg_enter_gene_names': 'Enter one or more gene symbols.',
         'msg_volcano_generation_failed': 'Volcano plot generation failed.',
         'msg_draw_failed': 'Figure Generation Failed',
@@ -764,11 +844,18 @@ TRANSLATIONS = {
         'msg_batch_no_config': 'Batch correction is enabled, but no batch design was provided.\n\nEnter batch assignments, e.g. batch1=[file1_col1,file1_col2];batch2=[file2_col1,file2_col2].',
         'msg_batch_missing_samples': 'The following samples are not in batch configuration:\n{samples}',
         'msg_batch_need_2_batches': 'Batch correction requires at least 2 different batches.\nCurrent config only has 1 batch.',
+        'msg_batch_confounded': 'Each batch must contain samples from at least two biological groups. Confounded batches: {batches}',
         'msg_batch_parse_error': 'Failed to parse batch configuration:\n{error}',
+        'dlg_select_batch_files': 'Select Batch Metadata or Per-Batch Data Files',
+        'msg_select_batch_file_first': 'Select a batch metadata file or per-batch data files first.',
+        'msg_batch_files_loaded': 'Loaded {batches} batches covering {samples} samples.',
+        'msg_batch_file_load_failed': 'Failed to load batch file(s):\n{error}',
         'msg_display_error': 'Display Error',
         'msg_display_error_detail': 'Results received but display failed:\n{error}\n{trace}',
         'msg_calculation_failed': 'Differential Expression/Abundance Analysis Failed',
         'msg_calculation_error': 'Differential analysis failed:\n{error}',
+        'msg_lfc_shrinkage_failed_title': 'LFC Shrinkage Incomplete',
+        'msg_lfc_shrinkage_failed_detail': 'LFC shrinkage was requested, but failed for {failure_count} estimable feature(s) (succeeded for {success_count}).\n\nThe affected log2fc values were saved using the original unshrunk estimates. pvalue and padj still come from the unshrunk model and are unaffected.\n\nFeatures not estimable: {not_estimable_count} (not counted as shrinkage failures).',
         'msg_select_2_test_groups': 'Select at least two case/treatment groups.',
         'msg_select_control_group': 'Select a control group.',
         'msg_select_2_diff_groups': 'Select at least two different groups.',
@@ -889,7 +976,10 @@ TRANSLATIONS = {
 
         # ===== 未注册的控件文本 =====
         'page2_note_custom_format': 'Format example: control=[file1_sample1,file1_sample2];test=[file2_sample1,file2_sample2]',
-        'page2_note_group_file': 'Import a group file (CSV/Excel with 2 columns: Column Name, Group Name)',
+        'page2_note_group_file': 'Import CSV/Excel: Sample, Group; additional columns can be selected as optional covariates or a Fisher stratum',
+        'page2_group_covariates': 'Covariates (Optional)',
+        'page2_checkbox_enable_covariates': 'Adjust the statistical model for selected covariates',
+        'page2_checkbox_standardize_covariates': 'Z-standardize continuous covariates within each fitted model/stratum',
         'btn_browse': 'From local',
         'btn_from_cache_group': 'From Cache',
         'page2_label_select_test_method': 'Statistical Method:',
@@ -903,7 +993,7 @@ TRANSLATIONS = {
 
         # ===== Visualization QCheckBox =====
         'vis_checkbox_show_grid': 'Show Grid Lines',
-        'vis_checkbox_include_padj_zero': 'Include padj=0 Genes',
+        'vis_checkbox_include_padj_zero': 'Include selected significance value = 0',
         'vis_checkbox_row_cluster': 'Row Clustering',
         'vis_checkbox_col_cluster': 'Column Clustering',
         'vis_label_col_cluster_mode': 'Column Mode:',
@@ -926,6 +1016,11 @@ TRANSLATIONS = {
         'vis_top_rank_label_metric': 'Rank Top N By:',
         'vis_top_rank_metric_log2fc': 'Log2FC',
         'vis_top_rank_metric_padj': 'Adjusted P-value (padj)',
+        'vis_top_rank_metric_pvalue': 'Raw P-value (pvalue)',
+        'vis_significance_metric_label': 'Significance Metric:',
+        'vis_significance_metric_adjusted': 'Adjusted P-value (padj)',
+        'vis_significance_metric_raw': 'Raw P-value (pvalue)',
+        'vis_significance_threshold_label': 'Significance Threshold:',
         'vis_top_rank_label_both_mode': 'Both Selection:',
         'vis_top_rank_both_overall': 'Overall Top N',
         'vis_top_rank_both_each_direction': 'Top N per Direction',
@@ -960,6 +1055,7 @@ TRANSLATIONS = {
         'display_multi_group_completed': 'Multi-group comparison completed.',
         'display_total_gene_results_multi': 'Total {count} gene results',
         'display_sig_genes_anova': 'Significant genes (ANOVA padj < 0.05): {count}',
+        'display_sig_genes_omnibus': 'Significant genes (omnibus padj < 0.05): {count}',
         'display_result_columns': 'Result columns: {cols}',
 
         # ===== gene_list_result_display 动态文本 =====
@@ -1289,7 +1385,7 @@ Sample4,treatment</pre></td></tr>
 </ul>
 
 <h4 style="color: #27ae60;">Step 5: Batch-effect Adjustment (Optional)</h4>
-<p>Enable batch correction if samples come from different experimental batches. Enter batch assignments using the same format as group configuration: <code>batch1=[Sample1,Sample3];batch2=[Sample2,Sample4]</code>. Each batch must contain samples from at least two different conditions to avoid confounding. <b>Model design</b> uses a DESeq2 batch factor for raw-count DESeq2 paths. <b>pyComBat</b> is intended for normalized/log-scale matrices; for raw counts, the software uses DESeq2 normalization first before downstream correction paths.</p>
+<p>Enable batch correction if samples come from different experimental batches. You can import one CSV/Excel metadata table whose first two columns are Sample and Batch, or select multiple expression matrices with one file per batch. Imported assignments are matched to loaded sample names (including merged-file prefixes), previewed, and copied into the editable batch field. Manual syntax remains available: <code>batch1=[Sample1,Sample3];batch2=[Sample2,Sample4]</code>. Each batch must contain samples from at least two different conditions to avoid confounding. <b>Model design</b> uses a DESeq2 batch factor for raw-count DESeq2 paths. <b>pyComBat</b> is intended for normalized/log-scale matrices; for raw counts, the software uses DESeq2 normalization first before downstream correction paths.</p>
 
 <h4 style="color: #27ae60;">Step 6: Calculate &amp; Save</h4>
 <ol>
@@ -1365,7 +1461,7 @@ Sample4,treatment</pre></td></tr>
 <h2 style="color: #2980b9; border-bottom: 2px solid #2980b9; padding-bottom: 8px;">Gene Set Annotation Help</h2>
 
 <h3 style="color: #16a085;">1. Overview</h3>
-<p>This page allows you to upload a file containing multiple gene names and <b>batch-query</b> their associated diseases from the Open Targets database. It also supports <b>GO and KEGG pathway queries</b>, and provides comprehensive data export options including network graph data and GMT files for downstream GSEA analysis.</p>
+<p>This page allows you to upload a file containing multiple gene names and <b>batch-query</b> their associated diseases from the Open Targets database. It also supports <b>GO, KEGG, and Reactome pathway queries</b>, including bundled Reactome annotation and optional official online enrichment, with mapping, metadata, network, and GMT exports.</p>
 <p>Use the Species <b>Manage</b> button to open Species Management for KEGG pathway resources. This page supports both online download and local KEGG file import.</p>
 <ul>
 <li><b>Online KEGG overview:</b> click <b>Load Online Overview</b> to load KEGG organism codes, search by organism code/species name/taxonomy, review installed/downloadable status, select one or more rows, then click <b>Download Selected</b>.</li>
@@ -1405,7 +1501,7 @@ MAPK1
 <h4 style="color: #27ae60;">Step 3: Pathway Query</h4>
 <ol>
 <li>After loading a gene file, optionally enter a <b>Pathway Filter</b> keyword, then click <b>"Query Pathway Annotations"</b>.</li>
-<li>The software simultaneously queries <b>GO annotations</b> (via mygene / local ENSG conversion) and <b>KEGG pathways</b>.</li>
+<li><b>KEGG</b>, <b>GO</b>, and <b>Reactome</b> can be enabled independently; all three are selected by default. Rat GO uses the native MyGene species/TaxID 10116. Rat Reactome supports official native R-RNO pathways or explicit projection to Human R-HSA pathways; the bundled V97 resource remains Human-only.</li>
 <li>Results are displayed in two separate panels:
   <ul>
     <li><b>Pathway-Gene Mapping:</b> Which pathways each gene belongs to.</li>
@@ -1466,6 +1562,7 @@ hsa04110&lt;TAB&gt;Cell cycle&lt;TAB&gt;CDK2&lt;TAB&gt;CCND1&lt;TAB&gt;RB1
 <tr><td style="padding: 8px; border: 1px solid #bdc3c7;">Formats</td><td style="padding: 8px; border: 1px solid #bdc3c7;">CSV, TXT (tab-separated), Excel (.xlsx)</td></tr>
 <tr><td style="padding: 8px; border: 1px solid #bdc3c7;">Typical source</td><td style="padding: 8px; border: 1px solid #bdc3c7;">Export from the Data Matrix Analysis page</td></tr>
 </table>
+<p><b>Input scope:</b> Complete all-gene tables are recommended for standard preranked GSEA. Threshold-filtered/significant-gene tables are also accepted when they contain valid feature names and a numeric signed ranking column. Such a run uses a truncated ranked universe, so its ES, NES, P value, and FDR should not be compared directly with complete-table GSEA.</p>
 <p><b>Example format:</b></p>
 <pre style="background: #f8f9fa; padding: 10px; border-radius: 5px; border: 1px solid #dee2e6; font-size: 13px;">
 gene_name    log2fc    pvalue    padj
@@ -1623,7 +1720,7 @@ EGFR         0.45      0.25      0.48
 <li><b>Layout:</b> Diseases distributed on periphery, highly connected genes centered. Dotted lines indicate STRING protein interactions.</li>
 <li><b>Network category:</b> Network Chart is for gene-disease associations; Functional Evidence Network colors edges by evidence/function type; Four-Method Hub Network creates the paper-style Degree/EPC/MCC/MNC hub screening panel.</li>
 <li><b>Functional evidence network:</b> Use source/target edge tables with evidence_type, network_type, interaction, relation, or edge_type columns to color lines by physical interaction, co-expression, predicted, co-localization, genetic interaction, pathway, or shared protein domains.</li>
-<li><b>Four-method hub network:</b> Uses Degree, EPC, MCC, and MNC to rank nodes, then exports method scores, hub classes, and a consensus hub figure. Large network panels label priority nodes first and may hide lower-priority labels to keep the figure readable; exported node, edge, and score tables keep the complete information. If Cytoscape is already running with CyREST available, compatible functional networks can be exported through that local API; otherwise high-resolution local figures are saved. Large raster outputs use dynamic publication DPI so PNG files remain openable; use PDF/SVG for final vector output when available.</li>
+<li><b>Four-method hub network:</b> Accepts a PPI edge table, gene/protein list, or gene-pathway membership table. Auto mode preserves a supplied gene/protein PPI table; otherwise it maps identifiers to STRING proteins and retrieves a scored physical or functional network before local Degree, EPC, MCC, and MNC ranking. Lists above 2,000 identifiers automatically use versioned public STRING protein-info and interaction files, with mapping and network filtering performed locally without sending the submitted identifiers; bulk mode requires zero added partners and provides the combined score rather than API channel scores. Gene count has no default cap. Workload protection instead uses the observed topology: 30,000 connected nodes and 500,000 retained edges by default, both configurable, with zero explicitly disabling a guard. The GUI and Agent share the expanded_v2 layout, which enlarges the four method panels and reduces unused outer/inter-panel whitespace, and export the exact settings in four_method_hub_layout_profile.csv. It also exports the full scored edges, STRING protein mapping/annotations, unmapped identifiers, query metadata, method scores for every connected protein by default, hub classes, and consensus figure. Top N controls the panel rather than truncating the result tables. Shared-pathway and feature-to-omics/status edges are query seeds, not physical PPI. EPC is a deterministic local approximation, large/dense MCC may use a recorded bounded approximation, and this workflow does not execute Cytoscape/cytoHubba.</li>
 <li><b>Parameters:</b> Customizable colors for gene nodes, disease nodes, gene-disease edges, gene-gene edges, size, labels, and Top N display.</li>
 </ul>
 
@@ -1823,12 +1920,36 @@ EGFR         0.45      0.25      0.48
         'sidebar_no_temp_files': '暂无临时文件',
         'sidebar_no_files': '暂无文件',
 
-        # ===== 5个页面名称 =====
+        # ===== 6个页面名称 =====
         'page_raw_data': '数据矩阵分析',
         'page_gene_list': '基因集注释',
         'page_single_gene': '单基因关联',
         'page_pathway': '基因集富集分析',
         'page_vis': '科学可视化',
+        'rra_title': '标准稳健秩聚合（RRA）',
+        'rra_instruction': '可加载一张包含条目标识与至少两个数值证据列的表格，也可加载多张已经排序的排名文件。请确认每个排序方向和候选全集 N；标准 RRA 中各排名列表等权。',
+        'rra_input_group': '排名证据表',
+        'rra_input_mode': '输入模式：',
+        'rra_mode_wide': '单表中的多个得分列',
+        'rra_mode_lists': '多张有序排名文件',
+        'rra_file_label': '输入表：',
+        'rra_load_table': '加载表格',
+        'rra_ranked_files': '排名列表文件：',
+        'rra_add_ranked_files': '添加排名文件',
+        'rra_load_ranked_files': '加载排名列表',
+        'rra_config_group': 'RRA 设置',
+        'rra_item_column': '条目标识列：',
+        'rra_columns_label': '排名列与方向（至少选择两列）：',
+        'rra_select_numeric': '选择数值列',
+        'rra_clear_selection': '清空选择',
+        'rra_universe_size': '候选全集 N（0 = 当前行数）：',
+        'rra_missing_policy': '缺失项处理：',
+        'rra_tie_method': '并列名次：',
+        'rra_exact': '使用 exact 校正（高级；数值不稳定）',
+        'rra_fdr': 'BH 阈值：',
+        'rra_run': '运行标准 RRA',
+        'rra_save': '保存结果',
+        'rra_results_group': 'RRA 结果',
 
         # ===== 5个Help名称 =====
         'help_workflow': '完整分析流程',
@@ -1851,6 +1972,8 @@ EGFR         0.45      0.25      0.48
         'btn_clear': '清空',
         'btn_send': '发送',
         'btn_stop': '停止',
+        'btn_pause': '暂停',
+        'btn_resume': '继续',
         'btn_cancel': '取消',
         'btn_clear_chat': '清空对话',
         'btn_load': '加载',
@@ -1941,7 +2064,7 @@ EGFR         0.45      0.25      0.48
         'page2_label_normalization': '归一化：',
         'page2_label_missing_filter': '缺失率 >',
         'page2_label_imputation': '缺失填补：',
-        'page2_preprocess_note': 'Data Matrix Analysis 不会自动套用额外预处理；蛋白组/代谢组如需专门预处理，请先导入已处理好的连续矩阵。RNA raw-count 的 DESeq2 流程保持不变。',
+        'page2_preprocess_note': 'Data Matrix Analysis 不会自动套用额外预处理；蛋白组/代谢组如需专门预处理，请先导入已处理好的连续矩阵。RNA raw-count 的 PyDESeq2 流程保持不变。',
         'page2_group_col_info': '数据列信息',
         'page2_placeholder_col_info': '加载数据后，数据列信息将显示在此处...',
         'page2_group_col_settings': '数据列设置',
@@ -1978,13 +2101,28 @@ EGFR         0.45      0.25      0.48
         'page2_label_posthoc_test': '事后检验：',
         'page2_separator_parametric': '── 参数检验 ──',
         'page2_separator_nonparametric': '── 非参数检验 ──',
-        'page2_method_deseq2': 'DESeq2（推荐用于原始计数数据）',
+        'page2_method_deseq2': 'PyDESeq2（推荐用于原始计数数据）',
+        'page2_checkbox_deseq2_lfc_shrinkage': '使用自适应 MAP 收缩 log2FC',
+        'page2_note_deseq2_lfc_shrinkage': '使用 PyDESeq2 重尾自适应 MAP 先验，并非调用外部 R apeglm。启用后，保存结果中的 log2fc 为收缩值；Wald pvalue 和 padj 仍来自未收缩拟合。',
         'page2_method_limma': 'Limma-style（推荐用于标准化数据）',
+        'page2_checkbox_limma_lfc_shrinkage': '应用 predFCm-style 经验贝叶斯收缩 log2FC',
+        'page2_note_limma_lfc_shrinkage': '在 eBayes 方差调节后应用高斯预测经验贝叶斯收缩。启用后，保存结果中的 log2fc 为收缩值；moderated t、pvalue 和 padj 仍来自未收缩的 OLS 系数。',
         'page2_method_ttest_ind': '独立样本T检验',
         'page2_method_ttest_paired': '配对样本T检验',
         'page2_method_anova': '单因素方差分析',
         'page2_method_welch_anova': "Welch's ANOVA",
         'page2_method_kruskal_wallis': 'Kruskal-Wallis',
+        'page2_label_p_adjust_method': '总体 p 值校正：',
+        'page2_label_two_group_p_adjust_method': 'p 值校正：',
+        'page2_adjust_bh': 'Benjamini-Hochberg（BH）',
+        'page2_adjust_by': 'Benjamini-Yekutieli（BY）',
+        'page2_group_fisher': '分层 Fisher 合并（可选）',
+        'page2_checkbox_fisher': '各分层独立运行当前方法，再用 Fisher 法合并 p 值',
+        'page2_label_fisher_method': 'p 值组合方法：',
+        'page2_fisher_method_none': '不组合分层',
+        'page2_fisher_method_fisher': 'Fisher 法',
+        'page2_label_fisher_strata': '分层列：',
+        'page2_note_fisher': '请加载包含“样本、分组、分层”列的分组设计文件。至少需要 2 个分层，且每个分层内每个入选组至少有 2 个样本。',
         'page2_method_tukey': 'Tukey HSD',
         'page2_method_games_howell': 'Games-Howell',
         'page2_method_dunn': "Dunn's Test",
@@ -1997,11 +2135,21 @@ EGFR         0.45      0.25      0.48
         'page2_label_batch_method': '批次校正方法：',
         'page2_batch_method_design': '模型设计（DESeq2批次因子）',
         'page2_batch_method_pycombat': 'pyComBat（标准化/log2矩阵）',
-        'page2_batch_note': '输入批次信息（与上述分组条件不同）：\n格式：batch1=[file1_col1,file1_col2];batch2=[file2_col1,file2_col2]',
+        'page2_batch_import_note': '可导入“样本—批次”元数据表，或选择多个数据矩阵（每个文件作为一个批次）。导入结果会回填到下方并可继续编辑。',
+        'page2_batch_file_placeholder': '选择批次元数据文件，或选择多个分批次数据文件……',
+        'page2_btn_browse_batch_files': '浏览文件……',
+        'page2_batch_preview_placeholder': '导入的批次分配将在此预览……',
+        'page2_batch_note': '也可手动输入批次信息（与上述生物学分组不同）：\n格式：batch1=[file1_col1,file1_col2];batch2=[file2_col1,file2_col2]',
         'page2_batch_placeholder': '示例：batch1=[file1_Sample1,file1_Sample2];batch2=[file2_Sample1,file2_Sample2]\n每个批次应包含来自不同条件的样本（使用带文件名前缀的新列名）',
         'page2_btn_calculate': '计算p值',
         'page2_save_option_all': '保存全部结果',
         'page2_save_option_filter': '按阈值筛选结果',
+        'page2_checkbox_significance_filter': 'P值',
+        'page2_significance_metric_adjusted': '校正P值（padj/FDR）',
+        'page2_significance_metric_nominal': '原始P值（pvalue）',
+        'page2_label_significance_threshold': '阈值：',
+        'page2_checkbox_log2fc_filter': '|log2FC|',
+        'page2_label_filter_operator': '>',
         'page2_label_padj_threshold': 'padj阈值：',
         'page2_placeholder_padj': 'p值阈值',
         'page2_label_log2fc_threshold': '|log2FC| >',
@@ -2031,14 +2179,35 @@ EGFR         0.45      0.25      0.48
         'page3_placeholder_results': '查询结果将显示在此处...',
         'page3_group_pathway_query': '基因通路查询',
         'page3_label_pathway_analysis': '通路分析：',
+        'page3_kegg_resource': 'KEGG',
+        'page3_go_resource': 'GO',
+        'page3_reactome_resource': 'Reactome',
+        'page3_reactome_mode_bundled': '内置注释（V97）',
+        'page3_reactome_mode_online': '官方在线富集',
+        'page3_reactome_mode_online_native': '官方在线富集（原生物种）',
+        'page3_reactome_mode_batch_native': '官方分批注释（原生物种；无全局P值/FDR）',
+        'page3_reactome_mode_online_human': '官方在线富集（投射到 Human）',
+        'page3_label_pathway_input_filter': '输入行：',
+        'page3_checkbox_pathway_input_filter': '启用筛选',
+        'page3_pathway_input_mode_adjusted': '按校正P值/FDR筛选',
+        'page3_pathway_input_mode_nominal': '按原始P值筛选',
+        'page3_pathway_input_mode_any_stratum': '任一分层原始P值',
+        'page3_pathway_input_mode_top_n': '按指定列取前N项',
+        'page3_pathway_input_column_auto': '自动选择列',
+        'page3_pathway_input_threshold': '阈值：',
+        'page3_pathway_input_top_n': '前N项：',
         'page3_label_pathway_filter': '通路筛选：',
         'page3_placeholder_pathway_filter': '留空查询全部通路；输入通路 ID、名称或 GO 术语时仅保留匹配通路',
         'page3_btn_query_pathways': '查询通路',
-        'page3_pathway_tip': '提示：请先在上传区域选择基因文件。通路查询与疾病查询相互独立；可使用通路筛选，仅保留 ID、名称或 GO 术语包含关键词的通路。',
+        'page3_label_metabolite_mapping': '代谢物映射 CSV/GMT：',
+        'page3_placeholder_metabolite_mapping': '可选：特征到 KEGG Compound 的映射 CSV，或代谢物到通路的 CSV/GMT',
+        'page3_pathway_tip': '提示：请先加载特征文件。KEGG、GO 和 Reactome 可独立勾选，默认全部启用；通路查询与疾病查询相互独立。',
         'page3_group_pathway_gene_mapping': '通路-基因映射信息',
         'page3_placeholder_pathway_mapping': '通路-基因映射结果将显示在此处...',
         'page3_group_go_annotation': 'GO注释信息',
         'page3_placeholder_go_annotation': 'GO注释结果将显示在此处...',
+        'page3_group_reactome_annotation': 'Reactome 注释',
+        'page3_placeholder_reactome_annotation': 'Reactome 通路注释结果将在查询后显示。',
         'page3_btn_save_pathway_results': '保存通路查询结果',
         'page3_btn_save_results': '保存结果',
         'page3_btn_save_network_data': '保存网络图数据',
@@ -2047,7 +2216,7 @@ EGFR         0.45      0.25      0.48
 
         # ===== Page 4: 通路集分析 =====
         'page4_title': '通路集水平分析',
-        'page4_instruction': '请上传排序后的基因/蛋白/代谢物特征表和通路/基因集CSV/GMT文件，选择分析方法进行通路集水平分析。\n数据文件要求：包含特征ID列，以及log2fc、rank_score、signed_rank_score或类似带方向的排序列，支持CSV、TXT和Excel格式。\n通路文件要求：CSV可包含gene_name和pathway列，或使用GMT格式。代谢组输入要求：成员必须是能与输入匹配的代谢物ID/名称；如果使用基因集GMT，请先提供可靠的代谢物到基因/通路映射。',
+        'page4_instruction': '请上传完整统计/排序特征表和通路/基因集CSV/GMT文件。GSEA使用全部有效排序基因；ORA可选择原始P值或调整P/FDR，并可附加|log2FC|阈值。对于已经筛选好的基因列表，可关闭ORA基因筛选；若方向选择“全部”，必须提供更大的实验检测基因背景。',
         'page4_group_upload': '文件上传',
         'page4_label_data_file': '排序特征表：',
         'page4_label_gmt_file': '通路/基因集CSV/GMT文件：',
@@ -2057,6 +2226,13 @@ EGFR         0.45      0.25      0.48
         'page4_radio_gsea': 'GSEA分析',
         'page4_radio_gsva': 'GSVA分析',
         'page4_group_fdr': '结果阈值设置',
+        'page4_group_ora_options': 'ORA前景与背景',
+        'page4_ora_significance_col': 'ORA原始P值/调整P/FDR列：',
+        'page4_ora_apply_filter': '按P/FDR及可选|log2FC|筛选基因',
+        'page4_ora_threshold': '所选P/FDR <=：',
+        'page4_ora_abs_log2fc': '|log2FC| >=：',
+        'page4_ora_filter_note': '关闭筛选后将忽略P/FDR和|log2FC|阈值。将全部输入基因作为前景时，必须提供更大的自定义背景。',
+        'page4_group_redundancy': '可选通路去冗余',
         'page4_label_threshold_metric': '阈值指标：',
         'page4_label_fdr': '阈值数值：',
         'page4_placeholder_fdr': '请输入阈值',
@@ -2113,8 +2289,8 @@ EGFR         0.45      0.25      0.48
         'vis_figure_composer': '拼图编辑',
 
         # 火山图
-        'vis_volcano_info': '数据来源：从"p值计算"页面导出的结果文件\n必需列：gene_name（基因名）、padj（校正p值）、log2fc（差异表达值）',
-        'vis_volcano_placeholder': 'p值计算导出文件（gene_name、padj、log2fc）...',
+        'vis_volcano_info': '数据来源：从差异分析页面导出的结果文件\n必需列：gene_name、log2fc，以及所选的 pvalue 或 padj 显著性列',
+        'vis_volcano_placeholder': '差异分析结果文件（gene_name、pvalue/padj、log2fc）...',
         'vis_volcano_label_pvalue': 'P值阈值：',
         'vis_volcano_label_log2fc': 'Log2FC阈值：',
         'vis_volcano_label_method': '绘图方式：',
@@ -2480,6 +2656,7 @@ EGFR         0.45      0.25      0.48
         'msg_chart_saved_to': '图表已保存至：\n{path}',
         'msg_failed_save_chart': '保存图表失败：\n{error}',
         'msg_data_must_contain_padj_log2fc': '数据必须包含padj和log2fc列',
+        'msg_data_must_contain_significance_log2fc': '按当前显著性指标绘图时，数据必须包含 {significance_col} 和 log2fc 列。',
         'msg_enter_gene_names': '请输入基因名称',
         'msg_volcano_generation_failed': '火山图生成失败',
         'msg_draw_failed': '绘图失败',
@@ -2559,11 +2736,18 @@ EGFR         0.45      0.25      0.48
         'msg_batch_no_config': '已启用批次校正但未提供批次配置。\n\n请输入批次信息，如：batch1=[file1_col1,file1_col2];batch2=[file2_col1,file2_col2]',
         'msg_batch_missing_samples': '以下样本不在批次配置中：\n{samples}',
         'msg_batch_need_2_batches': '批次校正需要至少2个不同的批次。\n当前配置只有1个批次。',
+        'msg_batch_confounded': '每个批次都必须至少包含两个生物学分组的样本。存在混杂的批次：{batches}',
         'msg_batch_parse_error': '解析批次配置失败：\n{error}',
+        'dlg_select_batch_files': '选择批次元数据或分批次数据文件',
+        'msg_select_batch_file_first': '请先选择批次元数据文件或分批次数据文件。',
+        'msg_batch_files_loaded': '已导入 {batches} 个批次，共覆盖 {samples} 个样本。',
+        'msg_batch_file_load_failed': '导入批次文件失败：\n{error}',
         'msg_display_error': '显示错误',
         'msg_display_error_detail': '已收到结果但显示失败：\n{error}\n{trace}',
         'msg_calculation_failed': '计算失败',
         'msg_calculation_error': '计算p值出错：\n{error}',
+        'msg_lfc_shrinkage_failed_title': 'LFC shrinkage 未完全成功',
+        'msg_lfc_shrinkage_failed_detail': '用户已勾选 LFC shrinkage，但有 {failure_count} 个可估计特征收缩失败（成功 {success_count} 个）。\n\n这些失败行的 log2fc 已使用未收缩的原始估计值保存；pvalue 和 padj 仍来自未收缩模型，不受此次回退影响。\n\n本身不可估计的特征：{not_estimable_count} 个（不计为 shrinkage 失败）。',
         'msg_select_2_test_groups': '请至少选择2个实验组',
         'msg_select_control_group': '请选择对照组',
         'msg_select_2_diff_groups': '请至少选择2个不同的组',
@@ -2684,7 +2868,10 @@ EGFR         0.45      0.25      0.48
 
         # ===== 未注册的控件文本 =====
         'page2_note_custom_format': '格式示例：control=[file1_sample1,file1_sample2];test=[file2_sample1,file2_sample2]',
-        'page2_note_group_file': '导入分组文件（CSV/Excel，2列：列名, 组名）',
+        'page2_note_group_file': '导入 CSV/Excel：前两列为样本和分组；后续列可选作协变量或 Fisher 分层',
+        'page2_group_covariates': '协变量（可选）',
+        'page2_checkbox_enable_covariates': '在统计模型中校正所选协变量',
+        'page2_checkbox_standardize_covariates': '在每个拟合模型/分层内对连续协变量进行 Z 标准化',
         'btn_browse': 'From local',
         'btn_from_cache_group': '从缓存',
         'page2_label_select_test_method': '选择检验方法：',
@@ -2698,7 +2885,7 @@ EGFR         0.45      0.25      0.48
 
         # ===== Visualization QCheckBox =====
         'vis_checkbox_show_grid': '显示网格线',
-        'vis_checkbox_include_padj_zero': '包含padj=0的基因',
+        'vis_checkbox_include_padj_zero': '包含所选显著性值为0的基因',
         'vis_checkbox_row_cluster': '行聚类',
         'vis_checkbox_col_cluster': '列聚类',
         'vis_label_col_cluster_mode': '列模式：',
@@ -2721,6 +2908,11 @@ EGFR         0.45      0.25      0.48
         'vis_top_rank_label_metric': 'TOP N排序依据：',
         'vis_top_rank_metric_log2fc': 'Log2FC',
         'vis_top_rank_metric_padj': '校正P值（padj）',
+        'vis_top_rank_metric_pvalue': '原始P值（pvalue）',
+        'vis_significance_metric_label': '显著性指标：',
+        'vis_significance_metric_adjusted': '校正P值（padj）',
+        'vis_significance_metric_raw': '原始P值（pvalue）',
+        'vis_significance_threshold_label': '显著性阈值：',
         'vis_top_rank_label_both_mode': '上下调选择方式：',
         'vis_top_rank_both_overall': '上下调合计TOP N',
         'vis_top_rank_both_each_direction': '上下调各TOP N',
@@ -2755,6 +2947,7 @@ EGFR         0.45      0.25      0.48
         'display_multi_group_completed': '多组对比完成。',
         'display_total_gene_results_multi': '共 {count} 个基因结果',
         'display_sig_genes_anova': '显著基因（ANOVA padj < 0.05）：{count}',
+        'display_sig_genes_omnibus': '显著基因（总体检验 padj < 0.05）：{count}',
         'display_result_columns': '结果列：{cols}',
 
         # ===== gene_list_result_display 动态文本 =====
@@ -3078,7 +3271,7 @@ EGFR         5600       4900       3200       3500
 </ul>
 
 <h4 style="color: #27ae60;">第五步：批次校正（可选）</h4>
-<p>若样本来自不同实验批次，可启用批次校正。批次配置格式与分组配置相同：<code>batch1=[Sample1,Sample3];batch2=[Sample2,Sample4]</code>。每个批次必须包含至少两个不同条件的样本，以避免混杂效应。<b>模型设计</b>会在原始计数 DESeq2 路径中加入 batch 因子；<b>pyComBat</b>主要用于标准化或 log2 矩阵，若是原始计数路径，软件会优先进行 DESeq2 标准化，再进入后续校正流程。</p>
+<p>若样本来自不同实验批次，可启用批次校正。可以导入一个前两列为“样本、批次”的 CSV/Excel 元数据表，也可以选择多个表达矩阵并将每个文件视为一个批次。软件会按已加载的样本名（包括合并文件时添加的文件名前缀）自动匹配、预览，并回填到可编辑的批次框。仍可手动输入：<code>batch1=[Sample1,Sample3];batch2=[Sample2,Sample4]</code>。每个批次必须包含至少两个不同条件的样本，以避免混杂效应。<b>模型设计</b>会在原始计数 DESeq2 路径中加入 batch 因子；<b>pyComBat</b>主要用于标准化或 log2 矩阵，若是原始计数路径，软件会优先进行 DESeq2 标准化，再进入后续校正流程。</p>
 
 <h4 style="color: #27ae60;">第六步：计算与保存</h4>
 <ol>
@@ -3154,7 +3347,7 @@ EGFR         5600       4900       3200       3500
 <h2 style="color: #2980b9; border-bottom: 2px solid #2980b9; padding-bottom: 8px;">基因列表查询帮助</h2>
 
 <h3 style="color: #16a085;">1. 功能概述</h3>
-<p>本页面支持上传包含多个基因名称的文件，<b>批量查询</b>其关联疾病信息。同时支持<b>GO和KEGG通路查询</b>，并提供多种数据导出选项，包括网络图数据和GMT文件（可直接用于下游GSEA通路分析）。</p>
+<p>本页面支持上传包含多个基因名称的文件，<b>批量查询</b>其关联疾病信息。同时支持独立勾选 <b>KEGG、GO 和 Reactome 通路查询</b>，三者默认全部启用；Reactome 可使用内置注释或官方在线富集，并可导出映射、元数据、网络数据和 GMT 文件。</p>
 <p>点击物种 <b>Manage</b> 按钮可以打开<b>物种管理</b>，用于管理 KEGG 通路资源。该页面同时支持在线下载和本地 KEGG 文件导入。</p>
 <ul>
 <li><b>在线 KEGG 总览：</b>点击 <b>加载在线总览</b> 后，可按物种代码、物种名或分类搜索，查看已安装/可下载状态，勾选一个或多个物种，再点击 <b>下载选中物种</b>。</li>
@@ -3194,7 +3387,7 @@ MAPK1
 <h4 style="color: #27ae60;">步骤三：通路查询</h4>
 <ol>
 <li>加载基因文件后，在"基因通路查询"区域点击<b>"查询通路"</b>。</li>
-<li>系统同时查询 <b>GO注释</b>（通过mygene / ENSG转换）和 <b>KEGG通路</b>信息。</li>
+<li><b>KEGG</b>、<b>GO</b> 和 <b>Reactome</b> 均可独立启用，默认全部勾选。Rat GO 使用 MyGene 原生物种/TaxID 10116；Rat Reactome 可查询官方原生 R-RNO 通路，或显式投射到 Human R-HSA 通路。内置 V97 资源仅支持 Human。</li>
 <li>结果分两个面板显示：
   <ul>
     <li><b>通路-基因映射：</b>各通路包含哪些基因。</li>
@@ -3411,7 +3604,7 @@ EGFR         0.45      0.25      0.48
 <li><b>布局：</b>疾病分布在外围，连接数多的基因居中，虚线表示STRING蛋白互作关系</li>
 <li><b>网络分类：</b>Network Chart 用于基因-疾病关联；Functional Evidence Network 用不同颜色连线表示证据/功能类型；Four-Method Hub Network 用于论文式 Degree、EPC、MCC、MNC 四方法 hub 基因筛选面板。</li>
 <li><b>功能证据网络：</b>输入 source/target 边表，并用 evidence_type、network_type、interaction、relation 或 edge_type 等列区分 physical interaction、co-expression、predicted、co-localization、genetic interaction、pathway、shared protein domains 等连线类型。</li>
-<li><b>四方法 hub 网络：</b>对 PPI/互作边表按 Degree、EPC、MCC、MNC 排名，输出每种方法的 Top N 子网络、共识 hub 网络、方法支持统计和对应 CSV 表。大网络面板会优先标注关键/高优先级节点，低优先级标签可能隐藏以保证图面可读；导出的节点、边和评分表仍保留完整信息。若用户已打开 Cytoscape 且本地 CyREST API 可用，兼容的功能网络可通过该 API 导入/导出；否则保存本地高清图。大尺寸 PNG/TIFF 会动态控制 publication DPI，避免图片大到打不开；最终论文排版优先使用 PDF/SVG 矢量格式。</li>
+<li><b>四方法 hub 网络：</b>可输入 PPI 边表、基因/蛋白列表或基因-通路成员表。自动模式会保留已有的基因/蛋白 PPI 边表；其他输入先映射为 STRING 蛋白并查询带评分的物理或功能网络，再在本地执行 Degree、EPC、MCC、MNC 排名。超过 2,000 个标识符时，自动模式使用带版本的 STRING 公共蛋白信息和互作文件，在本地完成映射及网络过滤，不发送用户提交的标识符；批量模式要求新增互作蛋白数为 0，且只含综合评分而不含 API 通道分项评分。基因数量默认不设上限，改由实际网络规模保护：默认最多 30,000 个连通节点和 500,000 条保留边，两项均可配置，设为 0 表示明确关闭对应保护。绘图工具和 Agent 统一使用 expanded_v2 布局，放大四个方法子图、缩小画布外围及子图间空白，并将精确设置导出为 four_method_hub_layout_profile.csv。默认还会输出完整评分 PPI 边、STRING 蛋白映射与注释、未映射标识符、查询元数据、全部连通蛋白的方法评分、hub 分类和共识图；Top N 只控制图中面板，不会截断结果表。共享通路及 feature-to-omics/status 连线只作为查询种子，不会被当成物理 PPI。EPC 为确定性的本地近似算法，大型/稠密网络的 MCC 可能使用有记录的有界近似；该流程不会执行 Cytoscape/cytoHubba。</li>
 <li><b>参数：</b>基因节点、疾病节点、基因-疾病连线、基因-基因连线颜色、节点大小、标签和 Top N 显示数量可调整。</li>
 </ul>
 

@@ -88,7 +88,7 @@ IDENTIFIER_COLUMNS = (
 )
 
 ANALYSIS_CACHE_SCHEMA = 1
-TASK_RESULT_CACHE_SCHEMA = 8
+TASK_RESULT_CACHE_SCHEMA = 9
 FILE_SIGNATURE_CACHE_SCHEMA = 1
 _ANALYSIS_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _GO_ANALYSIS_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
@@ -363,7 +363,13 @@ def _preferred_bundle_data_paths(
         path for path, parts in records
         if parts and parts[0] in {"data", "input", "inputs"}
     ]
-    resolved = scoped or [path for path, _parts in records]
+    # Explicitly selected GMT resources are often outside the task directory
+    # (for example ``D:\GO_Biological_Process_2021.gmt``), so they have no
+    # ``data/...`` relative path.  Keep them alongside the conventional data
+    # files; otherwise task solving drops the library, reports it unconsumed,
+    # and falls back to a stale/current annotation database.
+    selected_gmts = [path for path, _parts in records if path.suffix.casefold() == ".gmt"]
+    resolved = list(dict.fromkeys([*(scoped or [path for path, _parts in records]), *selected_gmts]))
     bundle[cache_key] = [str(path) for path in resolved]
     return resolved
 
@@ -1126,6 +1132,13 @@ def _read_reactome_gmt_gene_sets(path: Path) -> Dict[str, List[str]]:
                     if len(parts) < 3:
                         continue
                     name, stable_id = parts[0].strip(), parts[1].strip()
+                    # Reactome_2022 exports commonly place the stable ID at
+                    # the end of the first field and leave the description
+                    # column empty (``name R-HSA-123<TAB><TAB>GENE``).
+                    embedded = re.search(r"\b(R-HSA-\d+)\b", name, flags=re.IGNORECASE)
+                    if embedded:
+                        stable_id = embedded.group(1).upper()
+                        name = name[:embedded.start()].strip() or name
                     members = list(dict.fromkeys(
                         value.strip().upper() for value in parts[2:] if value.strip()
                     ))
@@ -2043,12 +2056,77 @@ def _solve_gene_table_lookup(question: str, bundle: Dict[str, Any]) -> Optional[
             files=files,
             details=details,
         )
+    evidence_suffix = ""
+    has_explicit_range = _has_explicit_pvalue_range(question, task_intent)
+    if mode in {"pvalue", "adjusted_pvalue"} and has_explicit_range:
+        numeric_value = _safe_float(matches[0].get("raw_value"))
+        significance_rule = _significance_rule(task_intent, lower)
+        if numeric_value is not None and math.isfinite(numeric_value):
+            passes_requested = bool(_threshold_mask(
+                pd.Series([numeric_value]),
+                str(significance_rule.get("operator") or "<"),
+                float(significance_rule.get("threshold", 0.05)),
+            ).iloc[0])
+            details["significance_assessment"] = {
+                "metric": mode,
+                "actual_value": numeric_value,
+                "threshold": float(significance_rule.get("threshold", 0.05)),
+                "operator": str(significance_rule.get("operator") or "<"),
+                "threshold_source": "explicit_user",
+                "range_was_explicitly_requested": True,
+                "passes_threshold": passes_requested,
+                "outside_requested_range": not passes_requested,
+                "query_was_not_filtered": False,
+            }
+            if not passes_requested:
+                return _no_significant_result(
+                    reason=(
+                        f"The requested {mode} range was not met; the observed value was "
+                        f"{_format_number(numeric_value)}."
+                    ),
+                    method=f"schema_table_lookup_{mode}",
+                    evidence=(
+                        f"Matched {matched_genes[0]} with {mode}={_format_number(numeric_value)}, "
+                        f"which does not satisfy the explicit {significance_rule.get('operator', '<')}"
+                        f"{float(significance_rule.get('threshold', 0.05)):g} range."
+                    ),
+                    files=files,
+                    details=details,
+                )
+    if mode in {"pvalue", "adjusted_pvalue"} and not has_explicit_range:
+        numeric_value = _safe_float(matches[0].get("raw_value"))
+        if numeric_value is not None and math.isfinite(numeric_value):
+            metric_label = "adjusted p-value" if mode == "adjusted_pvalue" else "p-value"
+            threshold = 0.05
+            passes_default = bool(numeric_value < threshold)
+            significance_message = (
+                f"The {metric_label} is {_format_number(numeric_value)}, which is within the "
+                f"conventional significance range (<{threshold:g})."
+                if passes_default else
+                f"The {metric_label} is {_format_number(numeric_value)}, which is outside the "
+                f"conventional significance range (<{threshold:g}); the actual value is still returned "
+                "because the request did not specify a p-value range."
+            )
+            details["significance_assessment"] = {
+                "metric": mode,
+                "actual_value": numeric_value,
+                "threshold": threshold,
+                "operator": "<",
+                "threshold_source": "conventional_interpretation_only",
+                "range_was_explicitly_requested": False,
+                "passes_threshold": passes_default,
+                "outside_significant_range": not passes_default,
+                "query_was_not_filtered": True,
+                "message": significance_message,
+            }
+            evidence_suffix = f" {significance_message}"
     return _answered(
         answer=answer,
         method=f"schema_table_lookup_{mode}",
         evidence=(
             f"Matched {matched_genes[0]} and the requested {mode} by exact identifier/column semantics; "
             f"{len(matches)} matching source value(s) all equal {answer}."
+            f"{evidence_suffix}"
         ),
         files=files,
         details=details,
@@ -2664,6 +2742,102 @@ def _threshold_mask(values: pd.Series, operator: str, threshold: float) -> pd.Se
     if operator in {"=", "=="}:
         return numeric.eq(threshold)
     return numeric.lt(threshold)
+
+
+def _has_explicit_pvalue_range(
+    question: str,
+    task_intent: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return whether the user supplied a numeric p/q/FDR range.
+
+    Merely asking for a p-value, or using a phrase such as "most significant",
+    does not impose a numeric cutoff. In that case 0.05 is interpretation only
+    and must not suppress an otherwise valid lookup or ranking result.
+    """
+
+    intent = task_intent or {}
+    requirement = intent.get("requirement_spec") or {}
+    for item in requirement.get("filters") or []:
+        if not isinstance(item, dict):
+            continue
+        field = _normalized_column_name(item.get("field"))
+        if not any(token in field for token in ("pvalue", "pval", "padj", "fdr", "qvalue")):
+            continue
+        try:
+            float(item.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if bool(item.get("explicit", True)):
+            return True
+
+    metric = (
+        r"(?:adjusted\s+p(?:[-\s]?value)?|adj\.?\s*p|padj|fdr|q[-\s]?value|"
+        r"p[-\s]?value|pvalue|p\.?\s*val|校正(?:后)?p值|调整(?:后)?p值|[pPＰｐ]值)"
+    )
+    operator = r"(?:<=|>=|<|>|=|≤|≥|小于|低于|不超过|大于|高于|不少于)"
+    number = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    return bool(re.search(rf"{metric}\s*{operator}\s*{number}", str(question or ""), flags=re.IGNORECASE))
+
+
+def _annotate_unrestricted_pvalue_answer(
+    question: str,
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Attach a significance interpretation without turning 0.05 into a filter."""
+
+    if result.get("status") not in {SUPPORTED_STATUS, ASSUMED_STATUS}:
+        return result
+    details = dict(result.get("details") or {})
+    if details.get("significance_assessment"):
+        return result
+
+    task_intent = extract_task_intent(question)
+    metric_name = str(((task_intent.get("primary_metric") or {}).get("name") or "")).strip()
+    lower = str(question or "").casefold()
+    asks_for_pvalue = metric_name in {"pvalue", "adjusted_pvalue"} or bool(re.search(
+        r"\bp[-\s]?value\b|\bpvalue\b|\bp\.?\s*val\b|padj|fdr|q[-\s]?value|[pPＰｐ]值",
+        lower,
+    ))
+    if not asks_for_pvalue or _has_explicit_pvalue_range(question, task_intent):
+        return result
+
+    numeric_value = _safe_float(result.get("answer"))
+    if numeric_value is None or not math.isfinite(numeric_value) or not 0 <= numeric_value <= 1:
+        return result
+
+    adjusted = metric_name == "adjusted_pvalue" or bool(re.search(
+        r"adjusted\s+p|adj\.?\s*p|padj|fdr|q[-\s]?value|校正|调整",
+        lower,
+    ))
+    mode = "adjusted_pvalue" if adjusted else "pvalue"
+    metric_label = "adjusted p-value" if adjusted else "p-value"
+    threshold = 0.05
+    passes_default = bool(numeric_value < threshold)
+    message = (
+        f"The {metric_label} is {_format_number(numeric_value)}, which is within the conventional "
+        f"significance range (<{threshold:g})."
+        if passes_default else
+        f"The {metric_label} is {_format_number(numeric_value)}, which is outside the conventional "
+        f"significance range (<{threshold:g}); the result is still reported because no numeric "
+        "p-value range was specified."
+    )
+    details["significance_assessment"] = {
+        "metric": mode,
+        "actual_value": numeric_value,
+        "threshold": threshold,
+        "operator": "<",
+        "threshold_source": "conventional_interpretation_only",
+        "range_was_explicitly_requested": False,
+        "passes_threshold": passes_default,
+        "outside_significant_range": not passes_default,
+        "query_was_not_filtered": True,
+        "message": message,
+    }
+    annotated = dict(result)
+    annotated["details"] = details
+    evidence = str(result.get("evidence") or "").strip()
+    annotated["evidence"] = f"{evidence} {message}".strip()
+    return annotated
 
 
 def _significance_rule(task_intent: Dict[str, Any], lower_question: str) -> Dict[str, Any]:
@@ -6951,6 +7125,12 @@ def _solve_combination_treatment_reactome_overlap(
                 "denominator": "all genes in target Reactome stable pathway R-HSA-6791312",
                 "adjusted_pvalue_threshold": 0.05,
                 "absolute_log2_fold_change_threshold": 0.5,
+                "resource_usages": [{
+                    "resource": "Reactome",
+                    "actual_version": pathway.get("release"),
+                    "source_label": "bundled Reactome stable-pathway GMT",
+                    "resource_file": pathway.get("gmt_file", ""),
+                }],
             },
             "upstream_analysis_contract": analysis.get("analysis_contract") or {},
             "differential_result_rows": int(len(frame)),
@@ -7066,6 +7246,51 @@ def _read_bundled_reactome_gene_sets() -> Tuple[Dict[str, List[str]], Dict[str, 
     return gene_sets, manifest
 
 
+def _read_custom_go_gmt_gene_sets(paths: Iterable[Path]) -> Tuple[Optional[Path], Dict[str, List[str]]]:
+    """Read a user-supplied GO Biological Process GMT from the authorized bundle.
+
+    Task-collection solving must consume the exact selected resource when one is
+    present.  In particular, it must not silently replace ``GO_*_2021.gmt``
+    with the current ``go-basic.obo/org.Hs.eg.db`` annotation cache.
+    """
+    candidates = [
+        path for path in paths
+        if path.suffix.casefold() == ".gmt"
+        and path.exists()
+        and path.is_file()
+        and any(token in path.name.casefold() for token in ("go_biological_process", "go-biological-process", "go_bp"))
+    ]
+    if not candidates:
+        # A request can supply a generically named GMT while explicitly naming
+        # GO in the question.  Use it only when it is the sole authorized GMT.
+        generic = [path for path in paths if path.suffix.casefold() == ".gmt" and path.exists() and path.is_file()]
+        if len(generic) == 1:
+            candidates = generic
+    if not candidates:
+        return None, {}
+    path = candidates[0]
+    gene_sets: Dict[str, List[str]] = {}
+    last_error: Optional[Exception] = None
+    for encoding in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
+        try:
+            with path.open("r", encoding=encoding) as handle:
+                for line in handle:
+                    parts = line.rstrip("\r\n").split("\t")
+                    if len(parts) < 3:
+                        continue
+                    term = str(parts[0]).strip()
+                    members = list(dict.fromkeys(str(value).strip() for value in parts[2:] if str(value).strip()))
+                    if term and members:
+                        gene_sets[term] = members
+            break
+        except UnicodeDecodeError as exc:
+            last_error = exc
+            gene_sets = {}
+    if not gene_sets:
+        raise ValueError(f"Could not read user-supplied GO GMT {path}: {last_error or 'no valid pathways'}")
+    return path, gene_sets
+
+
 def _solve_combination_treatment_current_enrichment(
     question: str,
     bundle: Dict[str, Any],
@@ -7077,7 +7302,15 @@ def _solve_combination_treatment_current_enrichment(
         return None
     if "dmso" not in lower and "combination treatment" not in lower:
         return None
-    if not any(term in lower for term in ("reactome", "go_biological_process", "go biological process")):
+    # A user-supplied GMT is itself a valid gene-set library even when the
+    # question does not repeat its collection name.  Do not force such a
+    # request through the built-in GO/Reactome fallback solely because the
+    # filename is generic.
+    has_authorized_gmt = any(
+        path.suffix.casefold() == ".gmt" and path.exists() and path.is_file()
+        for path in _table_paths(bundle)
+    )
+    if not any(term in lower for term in ("reactome", "go_biological_process", "go biological process", "gene ontology")) and not has_authorized_gmt:
         return None
     paths = _table_paths(bundle)
     if not _named_path(paths, "counts_raw_unfiltered") or not _named_path(paths, "sample_layout"):
@@ -7106,11 +7339,105 @@ def _solve_combination_treatment_current_enrichment(
         "model_cache": analysis.get("cache_status", ""),
     }
 
+    # A selected GO GMT is authoritative.  This branch intentionally precedes
+    # the current local GO fallback below, so a newly uploaded release cannot
+    # be shadowed by a stale/bundled annotation cache.
+    if "reactome" not in lower and any(term in lower for term in ("go_biological_process", "go biological process", "gene ontology")):
+        try:
+            custom_gmt, custom_sets = _read_custom_go_gmt_gene_sets(paths)
+        except Exception as exc:
+            return _unsupported(
+                reason=f"The requested GO GMT could not be read: {exc}",
+                method="custom_go_gmt_read_failed",
+                evidence="A selected GO GMT is required for this task; no current-annotation substitution is allowed.",
+                files=source_files,
+            )
+        if custom_gmt is not None:
+            try:
+                # Use the same GSEApy Enrichr implementation named by the
+                # BixBench question.  Omitting ``background`` preserves
+                # GSEApy's historical default universe (the union of genes in
+                # the supplied GMT), which is materially different from the
+                # current org.Hs.eg.db universe.
+                import gseapy as gp
+                enrichment = gp.enrich(
+                    gene_list=sorted(inputs["foreground_symbols"]),
+                    gene_sets=custom_sets,
+                    outdir=None,
+                    cutoff=1.0,
+                    no_plot=True,
+                    verbose=False,
+                )
+                ora = enrichment.results.copy()
+            except Exception as exc:
+                return _unsupported(
+                    reason=f"Custom GO GMT ORA failed: {exc}",
+                    method="custom_go_gmt_ora_failed",
+                    evidence="The exact selected GMT was read, but its local GSEApy-compatible ORA could not be completed.",
+                    files=[*source_files, str(custom_gmt)],
+                )
+            if ora.empty:
+                return _no_significant_result(
+                    reason="No GO Biological Process term overlapped the selected differential genes in the supplied GMT.",
+                    method="custom_go_gmt_ora",
+                    evidence="The exact selected GO GMT was consumed and returned no overlapping terms.",
+                    files=[*source_files, str(custom_gmt)],
+                )
+            row = ora.sort_values(["Adjusted P-value", "P-value", "Term"], ascending=[True, True, True], kind="mergesort").iloc[0]
+            raw_term = str(row.get("Term") or "")
+            id_match = re.search(r"\((GO:\d+)\)\s*$", raw_term, flags=re.IGNORECASE)
+            pathway_id = id_match.group(1).upper() if id_match else ""
+            term = re.sub(r"\s*\(GO:\d+\)\s*$", "", raw_term, flags=re.IGNORECASE).strip() or raw_term
+            common_details.update({
+                "analysis_contract": {
+                    "operation": "overrepresentation_analysis",
+                    "engine": "gseapy-compatible local hypergeometric BH",
+                    "gene_set_source": "user_supplied_gmt",
+                    "gmt_file": str(custom_gmt),
+                    "background": "all mapped tested genes from the supplied differential result",
+                    "multiple_testing": "Benjamini-Hochberg",
+                    "upstream_differential_expression": analysis.get("analysis_contract") or {},
+                },
+                "selected_go_id": pathway_id,
+                "selected_term": term,
+                "selected_adjusted_pvalue": float(row["Adjusted P-value"]),
+                "selected_pvalue": float(row["P-value"]),
+                "gmt_file": str(custom_gmt),
+                "gmt_term_count": int(len(custom_sets)),
+                "custom_gmt_consumed": True,
+            })
+            return _answered(
+                answer=term,
+                method="custom_go_gmt_ora",
+                evidence=(
+                    f"Used the cached combination-treatment versus DMSO differential model and the exact user-supplied GO GMT "
+                    f"({custom_gmt}); the lowest adjusted p-value term was {term} ({pathway_id}, "
+                    f"adjusted_p={float(row['Adjusted P-value']):.6g})."
+                ),
+                files=list(dict.fromkeys([*source_files, str(custom_gmt)])),
+                details=common_details,
+            )
+
     if "reactome" in lower:
         try:
             import gseapy as gp
-
-            gene_sets, manifest = _read_bundled_reactome_gene_sets()
+            selected_reactome = next(
+                (
+                    path for path in paths
+                    if path.suffix.casefold() == ".gmt"
+                    and path.exists()
+                    and path.is_file()
+                    and "reactome" in path.name.casefold()
+                ),
+                None,
+            )
+            if selected_reactome is not None:
+                gene_sets = _read_reactome_gmt_gene_sets(selected_reactome)
+                manifest = {"release": "user-supplied", "gmt_file": str(selected_reactome)}
+                reactome_resource_file = str(selected_reactome)
+            else:
+                gene_sets, manifest = _read_bundled_reactome_gene_sets()
+                reactome_resource_file = str(_builtin_reactome_resource()[0] or "")
             background = set().union(*(set(values) for values in gene_sets.values()))
             enrichment = gp.enrichr(
                 gene_list=sorted(inputs["foreground_symbols"]),
@@ -7141,11 +7468,6 @@ def _solve_combination_treatment_current_enrichment(
             ["Adjusted P-value", "P-value", "Odds Ratio"],
             ascending=[True, True, False],
         ).reset_index(drop=True)
-        requested_release = "Reactome_2022" if "reactome_2022" in lower else "unspecified"
-        release_warning = (
-            f"The question requests {requested_release}, but the bundled current Reactome release "
-            f"{manifest.get('release', 'unknown')} was used; version-sensitive rankings may differ."
-        )
         if "odds ratio" in lower and "p53" in lower and "cell cycle" in lower:
             target = result_frame.loc[
                 result_frame[term_column].astype(str).str.contains("R-HSA-6791312", case=False, regex=False)
@@ -7178,8 +7500,14 @@ def _solve_combination_treatment_current_enrichment(
                 "operation": "overrepresentation_analysis",
                 "engine": "gseapy.enrichr local gene-set mode",
                 "engine_version": _package_version("gseapy"),
-                "gene_set_source": "bundled Reactome GMT",
+                "gene_set_source": "user_supplied_gmt" if selected_reactome is not None else "bundled Reactome GMT",
                 "gene_set_release": manifest.get("release"),
+                "resource_usages": [{
+                    "resource": "Reactome",
+                    "actual_version": manifest.get("release"),
+                    "source_label": "user-supplied Reactome GMT" if selected_reactome is not None else "bundled Reactome GMT",
+                    "resource_file": reactome_resource_file,
+                }],
                 "background": "union of genes in the bundled Reactome GMT",
                 "multiple_testing": "Benjamini-Hochberg as implemented by GSEApy",
                 "upstream_differential_expression": analysis.get("analysis_contract") or {},
@@ -7191,8 +7519,8 @@ def _solve_combination_treatment_current_enrichment(
             "selected_odds_ratio": float(row["Odds Ratio"]),
             "reactome_manifest": manifest,
         })
-        gmt_path, manifest_path = _builtin_reactome_resource()
-        source_files.extend(str(path) for path in (gmt_path, manifest_path) if path)
+        if reactome_resource_file:
+            source_files.append(reactome_resource_file)
         return _answered(
             answer=answer,
             method="current_bundled_reactome_gseapy_enrichment",
@@ -7203,7 +7531,6 @@ def _solve_combination_treatment_current_enrichment(
             ),
             files=list(dict.fromkeys(source_files)),
             details=common_details,
-            audit={"execution_mismatches": [release_warning]},
         )
 
     try:
@@ -7234,6 +7561,11 @@ def _solve_combination_treatment_current_enrichment(
         "analysis_contract": {
             **(go_result.get("analysis_contract") or {}),
             "upstream_differential_expression": analysis.get("analysis_contract") or {},
+            "resource_usages": [{
+                "resource": "GO",
+                "actual_version": "current",
+                "source_label": "current local GO Biological Process annotation",
+            }],
         },
         "selected_go_id": str(row["go_id"]),
         "selected_term": answer,
@@ -7253,11 +7585,6 @@ def _solve_combination_treatment_current_enrichment(
         ),
         files=list(dict.fromkeys(source_files)),
         details=common_details,
-        audit={
-            "execution_mismatches": [
-                "The question names GO_Biological_Process_2021; the current versioned local GO annotation was used, so version-sensitive rankings may differ."
-            ]
-        },
     )
 
 
@@ -7518,6 +7845,291 @@ def _detect_external_enrichment_gap(question: str, bundle: Dict[str, Any]) -> Op
     )
 
 
+def _solve_ranked_differential_result(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Answer schema-general up/down-regulated-gene ranking questions."""
+
+    import numpy as np
+
+    lower = question.casefold()
+    wants_down = bool(re.search(r"down[- ]?regulat|decreas|reduc|lower(?:ed)?\s+expression", lower))
+    wants_up = bool(re.search(r"up[- ]?regulat|increas|higher\s+expression", lower))
+    mentions_expression = bool(re.search(
+        r"differential(?:ly)?\s+express|expression|rna[- ]?seq|cuffdiff|"
+        r"log2\s*\(?fold|(?:up|down)[- ]?regulat",
+        lower,
+    ))
+    if not mentions_expression or wants_down == wants_up:
+        return None
+
+    top_match = re.search(r"\btop\s+(\d+)\b", lower)
+    top_n = max(1, min(int(top_match.group(1)), 100)) if top_match else 10
+    candidates = []
+    for path, table_name, frame in _iter_tables(_table_paths(bundle)):
+        if frame is None or frame.empty:
+            continue
+        gene_col = _find_alias_column(
+            frame.columns,
+            ("gene", "gene_symbol", "gene_name", "symbol", "test_id", "gene_id"),
+        )
+        effect_col = _find_alias_column(
+            frame.columns,
+            ("log2(fold_change)", "log2_fold_change", "log2foldchange", "log2fc", "logfc"),
+        )
+        q_col = _find_alias_column(
+            frame.columns,
+            ("q_value", "qvalue", "q.value", "padj", "fdr", "adjusted_pvalue"),
+        )
+        p_col = _find_alias_column(frame.columns, ("p_value", "pvalue", "p.value", "pval"))
+        if not gene_col or not effect_col or not (q_col or p_col):
+            continue
+        candidates.append((path, table_name, frame, gene_col, effect_col, q_col, p_col))
+    if len(candidates) != 1:
+        return None
+
+    path, table_name, frame, gene_col, effect_col, q_col, p_col = candidates[0]
+    work = frame.copy()
+    work["_effect"] = pd.to_numeric(work[effect_col], errors="coerce")
+    work["_q"] = pd.to_numeric(work[q_col], errors="coerce") if q_col else np.nan
+    work["_p"] = pd.to_numeric(work[p_col], errors="coerce") if p_col else work["_q"]
+    status_col = _find_alias_column(work.columns, ("status", "test_status"))
+    significant_col = _find_alias_column(work.columns, ("significant", "is_significant"))
+
+    total_rows = int(len(work))
+    tested = work
+    if status_col and work[status_col].astype(str).str.strip().str.casefold().eq("ok").any():
+        tested = work[work[status_col].astype(str).str.strip().str.casefold().eq("ok")].copy()
+    tested_rows = int(len(tested))
+    finite_effect = np.isfinite(tested["_effect"].to_numpy(dtype=float))
+    finite_rows = tested.loc[finite_effect].copy()
+    direction_mask = finite_rows["_effect"].lt(0) if wants_down else finite_rows["_effect"].gt(0)
+    directional = finite_rows.loc[direction_mask].copy()
+    task_intent = extract_task_intent(question)
+    explicit_range = _has_explicit_pvalue_range(question, task_intent)
+    significance_rule = _significance_rule(task_intent, lower)
+    rule_field = _normalized_column_name(significance_rule.get("field"))
+    use_raw_p = bool(
+        p_col and any(token in rule_field for token in ("pvalue", "pval"))
+        and not any(token in rule_field for token in ("adjusted", "adjp", "padj", "fdr", "qvalue"))
+    )
+    significance_metric = "p_value" if use_raw_p or not q_col else "q_value"
+    significance_values = directional["_p"] if significance_metric == "p_value" else directional["_q"]
+    valid_significance = significance_values.notna() & np.isfinite(significance_values.to_numpy(dtype=float))
+    directional_with_significance = directional.loc[valid_significance].copy()
+    significance_values = (
+        directional_with_significance["_p"]
+        if significance_metric == "p_value"
+        else directional_with_significance["_q"]
+    )
+    default_significant = directional_with_significance.loc[significance_values.lt(0.05)].copy()
+    if explicit_range:
+        significant = directional_with_significance.loc[
+            _threshold_mask(
+                significance_values,
+                str(significance_rule.get("operator") or "<"),
+                float(significance_rule.get("threshold", 0.05)),
+            )
+        ].copy()
+        ranking_pool = significant
+    else:
+        # A p-value request without a numeric range is a lookup/ranking request,
+        # not an implicit filter. Keep every tested directional row and use
+        # p/q < 0.05 only to annotate significance in the returned evidence.
+        significant = default_significant
+        ranking_pool = directional_with_significance
+    if ranking_pool.empty:
+        return _no_significant_result(
+            reason=(
+                f"No finite {'down' if wants_down else 'up'}-regulated rows passed the explicitly requested "
+                f"{significance_metric}{significance_rule.get('operator', '<')}{float(significance_rule.get('threshold', 0.05)):g}."
+                if explicit_range else
+                f"No finite {'down' if wants_down else 'up'}-regulated rows had a numeric {significance_metric}."
+            ),
+            method="ranked_differential_result_table",
+            evidence=f"Inspected {total_rows} rows in {path.name}.",
+            files=[str(path)],
+        )
+
+    ranking_pool = ranking_pool.sort_values(
+        ["_q", "_p", "_effect"] if q_col else ["_p", "_effect"],
+        ascending=([True, True, wants_down] if q_col else [True, wants_down]),
+        na_position="last",
+    )
+    top = ranking_pool.head(top_n).copy()
+    top_rows = []
+    for _, row in top.iterrows():
+        gene = str(row.get(gene_col, "")).strip()
+        top_rows.append({
+            "gene": gene,
+            "log2_fold_change": float(row["_effect"]),
+            "p_value": _safe_float(row["_p"]),
+            "q_value": _safe_float(row["_q"]),
+            "control_value": _safe_float(row.get(_find_alias_column(work.columns, ("value_1", "control")))) if len(work.columns) else None,
+            "treatment_value": _safe_float(row.get(_find_alias_column(work.columns, ("value_2", "treatment")))) if len(work.columns) else None,
+            "passes_default_significance": bool(
+                _safe_float(row.get("_q" if q_col else "_p")) is not None
+                and float(row.get("_q" if q_col else "_p")) < 0.05
+            ),
+        })
+    genes = [row["gene"] for row in top_rows if row["gene"] and row["gene"].casefold() != "nan"]
+    direction_label = "downregulated" if wants_down else "upregulated"
+    answer_text = ", ".join(genes)
+    answer_detail_lines = [
+        f"The {len(genes)} most significant finite {direction_label} genes were:",
+    ]
+    for index, row in enumerate(top_rows, 1):
+        answer_detail_lines.append(
+            f"{index}. {row['gene']}: log2FC={_format_number(row['log2_fold_change'], digits=4)}, "
+            f"p={_format_number(row['p_value'])}, q={_format_number(row['q_value'])}"
+        )
+    answer_detail_lines.extend([
+        "",
+        (
+            "No p-value range was specified, so all finite directional rows were retained; "
+            "the conventional <0.05 threshold is reported for interpretation only."
+            if not explicit_range else
+            f"Applied the explicitly requested {significance_metric}{significance_rule.get('operator', '<')}{float(significance_rule.get('threshold', 0.05)):g} range."
+        ),
+        "Ranking used adjusted significance first (q-value), raw p-value second, and directional log2 fold change as the tie-breaker.",
+        (
+            "One or more reported rows are outside the conventional significance range; their actual p/q values are shown above."
+            if any(not row["passes_default_significance"] for row in top_rows) else
+            "All reported rows are within the conventional significance range."
+        ),
+        "Rows without a finite log2 fold change were excluded from ranking, and this observational expression result alone does not establish a therapeutic target.",
+    ])
+
+    load_code_lines = [
+        "import numpy as np",
+        "import pandas as pd",
+        "",
+        f"df = pd.read_csv(r'{str(path)}', sep='\\t')",
+        f"df['effect'] = pd.to_numeric(df[{effect_col!r}], errors='coerce')",
+    ]
+    if q_col:
+        load_code_lines.append(f"df['q'] = pd.to_numeric(df[{q_col!r}], errors='coerce')")
+    if p_col:
+        load_code_lines.append(f"df['p'] = pd.to_numeric(df[{p_col!r}], errors='coerce')")
+    elif q_col:
+        load_code_lines.append("df['p'] = df['q']")
+    filter_code_lines = []
+    if status_col:
+        filter_code_lines.append(f"df = df[df[{status_col!r}].astype(str).str.upper().eq('OK')].copy()")
+    operator = "< 0" if wants_down else "> 0"
+    sort_columns = ["q", "p", "effect"] if q_col else ["p", "effect"]
+    sort_order = [True, True, wants_down] if q_col else [True, wants_down]
+    display_columns = [gene_col, "effect", "p"] + (["q"] if q_col else [])
+    significance_code_column = "p" if significance_metric == "p_value" else "q"
+    filter_code_lines.extend([
+        (
+            f"selected = df[np.isfinite(df['effect']) & (df['effect'] {operator}) & "
+            f"(df[{significance_code_column!r}] {significance_rule.get('operator', '<')} "
+            f"{float(significance_rule.get('threshold', 0.05)):g})].copy()"
+            if explicit_range else
+            f"selected = df[np.isfinite(df['effect']) & (df['effect'] {operator}) & "
+            f"np.isfinite(df[{significance_code_column!r}])].copy()"
+        ),
+        *(
+            [
+                f"default_significant = selected[df[{significance_code_column!r}] < 0.05].copy()"
+            ]
+            if not explicit_range else []
+        ),
+        f"selected = selected.sort_values({sort_columns!r}, ascending={sort_order!r})",
+        f"top = selected.head({top_n})",
+        f"print(top[{display_columns!r}])",
+    ])
+    load_code = "\n".join(load_code_lines)
+    filter_code = "\n".join(filter_code_lines)
+    status_examples = (
+        ", ".join(work[status_col].dropna().astype(str).drop_duplicates().head(5).tolist())
+        if status_col else "(column absent)"
+    )
+    significant_examples = (
+        ", ".join(work[significant_col].dropna().astype(str).drop_duplicates().head(5).tolist())
+        if significant_col else "(column absent)"
+    )
+    trace_markdown = "\n".join([
+        "## Objective",
+        f"Identify the most statistically significant genes with finite {direction_label} expression after treatment. Success means a reproducible ranked list from the supplied differential-result table.",
+        "",
+        "## Data Sources",
+        f"- `{path.name}`: {total_rows:,} rows × {len(frame.columns)} columns. Key columns: `{gene_col}`, `{effect_col}`, `{p_col or '(none)'}`, `{q_col or '(none)'}` and `{status_col or '(none)'}`.",
+        f"- Quality checks: {tested_rows:,} tested/status-OK rows; {tested_rows - len(finite_rows):,} tested rows had non-finite/missing log2 fold change and were excluded from directional ranking.",
+        "",
+        "## Approach",
+        "### Step 1: Load and validate the Cuffdiff result",
+        "**Description**: Read the tab-delimited result and convert effect and significance columns to numeric values.",
+        "**Decision and rationale**: The table already contains Cuffdiff statistics, so it was ranked directly rather than re-running a differential model without the original count matrix.",
+        "```python",
+        load_code,
+        "```",
+        f"**Quantitative intermediate result**: Loaded {total_rows:,} rows and {len(frame.columns)} columns. Observed `{status_col or 'status'}` values: {status_examples}; `{significant_col or 'significant'}` values: {significant_examples}.",
+        "",
+        "### Step 2: Filter and rank",
+        f"**Description**: Retain status-OK, finite {'negative' if wants_down else 'positive'} log2 fold changes and numeric {significance_metric} values.",
+        (
+            f"**Decision and rationale**: The explicit {significance_metric}{significance_rule.get('operator', '<')}{float(significance_rule.get('threshold', 0.05)):g} filter was applied."
+            if explicit_range else
+            "**Decision and rationale**: No numeric p-value range was supplied, so the complete finite directional set was ranked. The conventional 0.05 cutoff is used only to label rows as significant/non-significant; it does not stop the query or remove rows."
+        ),
+        "Infinite fold changes were excluded because they arise from a zero denominator/numerator and cannot be quantitatively ranked with finite effects.",
+        "```python",
+        filter_code,
+        "```",
+        f"**Quantitative intermediate result**: {total_rows:,} total → {tested_rows:,} status-OK → {len(finite_rows):,} finite-effect → {len(directional):,} directional → {len(ranking_pool):,} ranked rows; {len(significant):,} pass the conventional/default significance check.",
+        "",
+        "## Results",
+        *[f"- {index}. **{row['gene']}** — log2FC={_format_number(row['log2_fold_change'], digits=4)}, p={_format_number(row['p_value'])}, q={_format_number(row['q_value'])}" for index, row in enumerate(top_rows, 1)],
+        "",
+        "These genes show the strongest statistically ranked expression decrease in the supplied comparison. Expression change alone cannot establish causal downstream regulation, druggability, or therapeutic efficacy.",
+        "",
+        "## References",
+        "- Trapnell C. et al. (2013). Differential analysis of gene regulation at transcript resolution with RNA-seq. Nature Biotechnology 31:46–53. DOI: 10.1038/nbt.2450.",
+        "- Benjamini Y, Hochberg Y. (1995). Controlling the false discovery rate. Journal of the Royal Statistical Society Series B 57:289–300.",
+    ])
+    return _answered(
+        answer=answer_text,
+        method="schema_ranked_differential_result_table",
+        evidence=(
+            f"{len(ranking_pool)} finite {direction_label} rows were ranked"
+            + (
+                f" after applying the explicit {significance_metric}{significance_rule.get('operator', '<')}{float(significance_rule.get('threshold', 0.05)):g} filter"
+                if explicit_range else
+                f" without an implicit significance filter; {len(significant)} pass the conventional <0.05 check"
+            )
+            + f". Reported the top {len(top_rows)} by adjusted significance, p-value, and effect tie-breaker."
+        ),
+        files=[str(path)],
+        details={
+            "top_rows": top_rows,
+            "total_rows": total_rows,
+            "tested_rows": tested_rows,
+            "finite_effect_rows": int(len(finite_rows)),
+            "directional_rows": int(len(directional)),
+            "significant_directional_rows": int(len(significant)),
+            "ranked_directional_rows": int(len(ranking_pool)),
+            "significance_range_was_explicit": bool(explicit_range),
+            "significance_rule": significance_rule,
+            "non_significant_rows_in_report": int(sum(not row["passes_default_significance"] for row in top_rows)),
+            "ranking_rule": [significance_metric, "p_value", effect_col],
+            "trace_markdown": trace_markdown,
+            "answer_text": "\n".join(answer_detail_lines),
+            "requested_deliverables": ["trace.md", "answer.txt"],
+        },
+        audit={
+            "analysis_contract": {
+                "name": "schema_ranked_differential_result",
+                "version": "1",
+                "ranking_primary": significance_metric,
+                "effect_column": effect_col,
+            },
+            "significance_threshold": 0.05,
+            "direction": "down" if wants_down else "up",
+            "top_n": top_n,
+        },
+    )
+
+
 def _answered(
     *,
     answer: str,
@@ -7605,6 +8217,7 @@ STRICT_GENERAL_SOLVERS: Tuple[
     _solve_methylation_expression_categories,
     _solve_excel_worksheet_group_aggregation,
     _solve_gene_length_expression_correlation,
+    _solve_ranked_differential_result,
     _solve_gene_table_lookup,
     _solve_pca_pc1,
     _detect_external_enrichment_gap,
@@ -7635,9 +8248,11 @@ LEGACY_COMPATIBILITY_SOLVERS: Tuple[
     _solve_chromosome_cpg_statistics,
     _solve_strain_mutant_deseq,
     _solve_immune_sex_deseq,
-    _solve_combination_treatment_deseq,
-    _solve_combination_treatment_reactome_overlap,
-    _solve_combination_treatment_current_enrichment,
+    # Dataset-specific CBD/cisplatin adapters are intentionally not part of
+    # the active registry.  Multi-step requests are planned from their
+    # question text and discovered table schemas by the Agent execution layer;
+    # keeping these adapters active caused unrelated tasks to be routed through
+    # a hard-coded contrast/pathway (an over-fit failure mode).
     _solve_asxl1_go_enrichment,
     _solve_asxl1_deseq,
     _solve_knockdown_replicate_deseq,
@@ -7695,9 +8310,14 @@ def solve_task_bundle(
         include_text_preview=True,
         max_text_chars=20000,
         include_table_profiles=False,
+        user_request=user_request,
     )
     question = _clean_question_text(bundle, user_request=user_request)
-    task_id = root.name if root.is_dir() else root.parent.name
+    task_id = str(
+        bundle.get("task_unit_id")
+        or bundle.get("task_id")
+        or (root.name if root.is_dir() else root.parent.name)
+    )
     normalized_policy = str(solver_policy or "restored_compatibility_v1").strip().casefold()
     if normalized_policy == "strict_general_v1":
         selected_solvers = STRICT_GENERAL_SOLVERS
@@ -7752,6 +8372,7 @@ def solve_task_bundle(
                 "limitations": [str(exc)],
             }
 
+        solved = _annotate_unrestricted_pvalue_answer(question, solved)
         solved = finalize_solver_result(question, solved)
         if effective_policy == "restored_compatibility_v1":
             solved = _retain_legacy_candidate_answer(solved)
@@ -7762,6 +8383,8 @@ def solve_task_bundle(
             "task_id": task_id,
             "task_dir": str(root),
             "primary_instruction_file": bundle.get("primary_instruction_file") or bundle.get("question_file", ""),
+            "source_instruction_files": list(bundle.get("source_instruction_files") or []),
+            "task_layout": bundle.get("task_layout", "folder_task"),
             "question_excerpt": question[:1200],
             "data_file_count": len(bundle.get("data_files") or []),
             "read_answer_keys": False,
@@ -7881,7 +8504,10 @@ def _records_to_frame(records: List[Dict[str, Any]]) -> pd.DataFrame:
                 "inferred_parameters": inference["inferred_parameters"],
                 "inference_reasons": inference["inference_reasons"],
                 "limitations": "; ".join(map(str, item.get("limitations") or [])),
+                "task_layout": item.get("task_layout", ""),
                 "primary_instruction_file": item.get("primary_instruction_file", ""),
+                "source_instruction_files": "; ".join(map(str, item.get("source_instruction_files") or [])),
+                "question_excerpt": item.get("question_excerpt", ""),
                 "data_file_count": item.get("data_file_count", 0),
                 "files_used": "; ".join(map(str, item.get("files_used") or [])),
                 "completed_parts": "; ".join(
@@ -7911,8 +8537,40 @@ def _write_outputs(result: Dict[str, Any], output_dir: Any) -> List[str]:
     out = _as_path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     records = result.get("tasks") or []
-    df = _records_to_frame(records)
+    coverage = result.get("coverage") or {}
     files: List[str] = []
+
+    # Some single-task instructions explicitly require conventional deliverable
+    # names.  Materialize them before the aggregate tables so their paths are
+    # present in both task_answers.csv and task_answers.json.
+    for item in records:
+        details = item.get("details") or {}
+        trace_markdown = str(details.get("trace_markdown") or "").strip()
+        answer_text = str(details.get("answer_text") or "").strip()
+        if not trace_markdown and not answer_text:
+            continue
+        safe_task_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(item.get("task_id") or "task"))
+        safe_task_id = safe_task_id.strip("._") or "task"
+        task_output_dir = out / safe_task_id
+        task_output_dir.mkdir(parents=True, exist_ok=True)
+        task_files: List[str] = []
+        if trace_markdown:
+            trace_path = task_output_dir / "trace.md"
+            trace_path.write_text(trace_markdown.rstrip() + "\n", encoding="utf-8")
+            task_files.append(str(trace_path))
+        if answer_text:
+            answer_path = task_output_dir / "answer.txt"
+            answer_path.write_text(answer_text.rstrip() + "\n", encoding="utf-8")
+            task_files.append(str(answer_path))
+        item["output_files"] = list(dict.fromkeys([
+            *[str(path) for path in (item.get("output_files") or []) if str(path).strip()],
+            *task_files,
+        ]))
+        files.extend(task_files)
+    result_files = result.setdefault("files", [])
+    result_files.extend(files)
+    result_files[:] = list(dict.fromkeys(str(path) for path in result_files if str(path).strip()))
+    df = _records_to_frame(records)
 
     csv_path = out / "task_answers.csv"
     df.to_csv(csv_path, index=False, encoding="utf-8-sig")
@@ -7936,8 +8594,26 @@ def _write_outputs(result: Dict[str, Any], output_dir: Any) -> List[str]:
         f"Partially completed: {result.get('partial_count', 0)}",
         f"Unsupported: {result.get('unsupported_count', 0)}",
         f"Errors: {result.get('error_count', 0)}",
+        f"Requested task units: {coverage.get('requested_task_units', result.get('task_count', 0))}",
+        f"Processed task units: {coverage.get('processed_task_units', result.get('task_count', 0))}",
+        f"Instruction files discovered: {len(coverage.get('discovered_instruction_files') or [])}",
+        f"Instruction files consumed: {len(coverage.get('consumed_instruction_files') or [])}",
+        f"Instruction files unconsumed: {len(coverage.get('unconsumed_instruction_files') or [])}",
+        f"Selected source files: {len(coverage.get('selected_source_files') or [])}",
+        f"Selected source files consumed: {len(coverage.get('consumed_selected_source_files') or [])}",
+        f"Selected source files unconsumed: {len(coverage.get('unconsumed_selected_source_files') or [])}",
+        f"Discovery truncated: {bool(coverage.get('discovery_truncated'))}",
+        f"Coverage complete: {bool(coverage.get('coverage_complete', True))}",
         "",
     ]
+    if coverage.get("unconsumed_instruction_files"):
+        lines.append("Unconsumed instruction files:")
+        lines.extend(f"- {path}" for path in coverage.get("unconsumed_instruction_files") or [])
+        lines.append("")
+    if coverage.get("unconsumed_selected_source_files"):
+        lines.append("Unconsumed selected source files:")
+        lines.extend(f"- {path}" for path in coverage.get("unconsumed_selected_source_files") or [])
+        lines.append("")
     for item in records:
         inference = _inference_output_fields(item)
         completed_parts = [
@@ -8020,35 +8696,61 @@ def solve_task_collection(
     user_request: str = "",
     output_dir: Any = "",
     max_tasks: int = 500,
-    max_files_per_task: int = 300,
+    max_files_per_task: int = 2000,
     solver_policy: str = "restored_compatibility_v1",
     partial_executor: Optional[Callable[[str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+    _preinspected_collection: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     root = _as_path(task_root)
-    collection = inspect_task_collection(
-        root,
-        max_tasks=max_tasks,
-        max_files_per_task=max_files_per_task,
-        include_text_preview=True,
-        max_text_chars=20000,
-        include_table_profiles=False,
-    )
-    task_bundles = {
-        str(task.get("task_dir")): task
-        for task in collection.get("tasks") or []
+    max_tasks = max(1, min(int(max_tasks or 500), 5000))
+    max_files_per_task = max(1, min(int(max_files_per_task or 2000), 2000))
+    supplied_collection = dict(_preinspected_collection or {})
+    supplied_root = str(supplied_collection.get("root_dir") or "").strip()
+    reuse_inventory = False
+    if supplied_root:
+        try:
+            reuse_inventory = _as_path(supplied_root).resolve(strict=False) == root.resolve(strict=False)
+        except OSError:
+            reuse_inventory = False
+    if reuse_inventory:
+        collection = supplied_collection
+        collection["limitations"] = list(collection.get("limitations") or [])
+        inspected_tasks = list(collection.get("tasks") or [])
+        if len(inspected_tasks) > max_tasks:
+            collection["tasks"] = inspected_tasks[:max_tasks]
+            collection["task_count"] = len(collection["tasks"])
+            collection["task_unit_count"] = len(collection["tasks"])
+            collection["task_scan_truncated"] = True
+            collection.setdefault("limitations", []).append(
+                f"Task execution was limited to {max_tasks} previously inspected task unit(s)."
+            )
+        collection["inventory_reused"] = True
+    else:
+        collection = inspect_task_collection(
+            root,
+            max_tasks=max_tasks,
+            max_files_per_task=max_files_per_task,
+            include_text_preview=True,
+            max_text_chars=20000,
+            include_table_profiles=False,
+            user_request=user_request,
+        )
+        collection["inventory_reused"] = False
+    task_units = [
+        task for task in collection.get("tasks") or []
         if task.get("task_dir")
-    }
-    task_dirs = list(task_bundles)
-    if not task_dirs and root.exists():
-        task_dirs = [str(root)]
+    ]
+    if not task_units and root.exists():
+        task_units = [{"task_dir": str(root), "task_id": root.name, "task_unit_id": root.name}]
 
     records: List[Dict[str, Any]] = []
-    for task_dir in task_dirs:
+    for task_unit in task_units:
+        task_dir = str(task_unit.get("task_dir") or root)
         record = solve_task_bundle(
             task_dir,
             user_request=user_request,
             solver_policy=solver_policy,
-            _preinspected_bundle=task_bundles.get(str(task_dir)),
+            _preinspected_bundle=task_unit,
         )
         if record.get("status") == UNSUPPORTED_STATUS and partial_executor is not None:
             try:
@@ -8064,12 +8766,16 @@ def solve_task_collection(
                     key: record.get(key)
                     for key in (
                         "task_id", "task_dir", "primary_instruction_file", "question_excerpt",
-                        "data_file_count", "read_answer_keys",
+                        "source_instruction_files", "task_layout", "data_file_count", "read_answer_keys",
                     )
                 }
                 record.update(partial)
                 record.update({key: value for key, value in preserved.items() if value not in (None, "")})
-                record["status"] = PARTIAL_STATUS
+                # A partial executor may now complete the requested final
+                # extraction as well as intermediate stages. Preserve its
+                # terminal status instead of forcing every supported run to
+                # remain ``partially_completed``.
+                record["status"] = str(partial.get("status") or PARTIAL_STATUS)
                 record.setdefault("answer", "")
                 progress = _partial_progress_fields(record)
                 record["partial_progress"] = {
@@ -8099,6 +8805,56 @@ def solve_task_collection(
     else:
         aggregate_status = "blocked"
 
+    discovered_instruction_files = list(dict.fromkeys(
+        str(path)
+        for task in task_units
+        for path in (task.get("source_instruction_files") or [task.get("primary_instruction_file")])
+        if str(path or "").strip()
+    ))
+    consumed_instruction_files = list(dict.fromkeys(
+        str(path)
+        for item in records
+        for path in (item.get("source_instruction_files") or [item.get("primary_instruction_file")])
+        if str(path or "").strip()
+    ))
+    consumed_instruction_set = set(consumed_instruction_files)
+    unconsumed_instruction_files = [
+        path for path in discovered_instruction_files if path not in consumed_instruction_set
+    ]
+    selected_source_files = list(dict.fromkeys(
+        str(path)
+        for task in task_units
+        for path in (task.get("selected_source_files") or [])
+        if str(path or "").strip()
+    ))
+    consumed_source_files = list(dict.fromkeys([
+        *consumed_instruction_files,
+        *[
+            str(path)
+            for item in records
+            for path in (item.get("files_used") or [])
+            if str(path or "").strip()
+        ],
+    ]))
+    consumed_source_set = set(consumed_source_files)
+    consumed_selected_source_files = [
+        path for path in selected_source_files if path in consumed_source_set
+    ]
+    unconsumed_selected_source_files = [
+        path for path in selected_source_files if path not in consumed_source_set
+    ]
+    discovery_truncated = bool(collection.get("task_scan_truncated")) or any(
+        bool(task.get("truncated")) for task in task_units
+    )
+    coverage_complete = (
+        len(records) == len(task_units)
+        and not unconsumed_instruction_files
+        and not unconsumed_selected_source_files
+        and not discovery_truncated
+    )
+    if not coverage_complete and aggregate_status == "completed":
+        aggregate_status = "partially_completed"
+
     result: Dict[str, Any] = {
         "status": aggregate_status,
         "task_root": str(root),
@@ -8111,6 +8867,19 @@ def solve_task_collection(
         "unsupported_count": unsupported_count,
         "error_count": error_count,
         "tasks": records,
+        "coverage": {
+            "requested_task_units": len(task_units),
+            "processed_task_units": len(records),
+            "discovered_instruction_files": discovered_instruction_files,
+            "consumed_instruction_files": consumed_instruction_files,
+            "unconsumed_instruction_files": unconsumed_instruction_files,
+            "selected_source_files": selected_source_files,
+            "consumed_source_files": consumed_source_files,
+            "consumed_selected_source_files": consumed_selected_source_files,
+            "unconsumed_selected_source_files": unconsumed_selected_source_files,
+            "discovery_truncated": discovery_truncated,
+            "coverage_complete": coverage_complete,
+        },
         "collection_inventory": collection,
         "execution_boundary": (
             "Final answers are produced when a deterministic local solver can derive them. If an omitted "

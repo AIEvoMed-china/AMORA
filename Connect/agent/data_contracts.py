@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 
-UNDERSTANDING_SCHEMA_VERSION = "1.0"
+UNDERSTANDING_SCHEMA_VERSION = "2.0"
 
 
 def _json_safe(value: Any) -> Any:
@@ -68,6 +68,12 @@ class RequirementSpec(JsonContract):
     rounding_digits: Optional[int] = None
     requested_output: str = "unspecified"
     explicit_source_hints: List[str] = field(default_factory=list)
+    source_selection: Dict[str, Any] = field(default_factory=dict)
+    source_bindings: List[Dict[str, Any]] = field(default_factory=list)
+    work_unit: Dict[str, Any] = field(default_factory=dict)
+    operations: List[Dict[str, Any]] = field(default_factory=list)
+    requested_deliverables: List[Dict[str, Any]] = field(default_factory=list)
+    resource_requirements: List[Dict[str, Any]] = field(default_factory=list)
     constraints: List[str] = field(default_factory=list)
     ambiguities: List[Dict[str, Any]] = field(default_factory=list)
     parser_source: str = "deterministic"
@@ -98,6 +104,20 @@ class RequirementSpec(JsonContract):
             rounding_digits=rounding,
             requested_output=str(source.get("requested_output") or "unspecified"),
             explicit_source_hints=_string_list(source.get("explicit_source_hints")),
+            source_selection=(
+                dict(source.get("source_selection") or {})
+                if isinstance(source.get("source_selection"), Mapping)
+                else {}
+            ),
+            source_bindings=_dict_list(source.get("source_bindings")),
+            work_unit=(
+                dict(source.get("work_unit") or {})
+                if isinstance(source.get("work_unit"), Mapping)
+                else {}
+            ),
+            operations=_dict_list(source.get("operations")),
+            requested_deliverables=_dict_list(source.get("requested_deliverables")),
+            resource_requirements=_dict_list(source.get("resource_requirements")),
             constraints=_string_list(source.get("constraints")),
             ambiguities=_dict_list(source.get("ambiguities")),
             parser_source=str(source.get("parser_source") or "model"),

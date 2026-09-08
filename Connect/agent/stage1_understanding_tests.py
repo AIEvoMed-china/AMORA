@@ -29,7 +29,7 @@ class DataContractTests(unittest.TestCase):
         self.assertEqual(spec.rounding_digits, 2)
         self.assertEqual(spec.confidence, 1.0)
         self.assertEqual(spec.explicit_source_hints, ["data.csv"])
-        self.assertEqual(spec.to_dict()["schema_version"], "1.0")
+        self.assertEqual(spec.to_dict()["schema_version"], "2.0")
 
     def test_understanding_report_serializes_nested_contracts(self):
         source = SourceRecord(
@@ -72,6 +72,34 @@ class RequirementParserTests(unittest.TestCase):
         self.assertEqual(spec.rounding_digits, 2)
         self.assertIn("results.xlsx", spec.explicit_source_hints)
         self.assertIn("TP53", [item["value"] for item in spec.target_entities])
+
+    def test_full_width_parentheses_are_preserved_in_windows_source_path(self):
+        path = (
+            r"D:\输出结果\多组学（old）\数据对比1v1\50081\Raw_Data_Analysis"
+            r"\pvalue_results.csv"
+        )
+        spec = parse_requirement_spec(f"读取并分析：{path}")
+        self.assertIn(path, spec.explicit_source_hints)
+        self.assertIn(path, spec.source_selection["explicit_paths"])
+        self.assertNotIn(
+            path.replace("（old）", "(old)"),
+            spec.source_selection["explicit_paths"],
+        )
+
+    def test_first_multiline_input_array_member_is_not_mistaken_for_output(self):
+        paths = [
+            r"D:\output\multiomics（old）\CPTAC_trans\pvalue_results.csv",
+            r"D:\output\multiomics（old）\GSE50081\pvalue_results.csv",
+            r"D:\output\multiomics（old）\GSE31210\pvalue_results.csv",
+        ]
+        request = (
+            "Only generate one heatmap.\n"
+            "result_files=[\n"
+            + ",\n".join(paths)
+            + "\n]"
+        )
+        spec = parse_requirement_spec(request)
+        self.assertEqual(paths, spec.source_selection["explicit_paths"])
 
     def test_comparison_direction_is_preserved(self):
         spec = parse_requirement_spec("Tumor samples compared with normal samples; report log2FC.")
@@ -118,6 +146,19 @@ class RequirementParserTests(unittest.TestCase):
         self.assertEqual(spec.comparison["denominator_or_reference"], "wt (strain #1)")
         self.assertNotIn("[question.txt", spec.explicit_source_hints)
         self.assertNotIn("question.txt", spec.explicit_source_hints)
+
+    def test_requested_output_artifact_is_not_treated_as_an_input_source(self):
+        request = (
+            r"- file_path: C:\work\primary.csv" "\n"
+            r"- secondary_file: C:\work\secondary.csv" "\n"
+            "返回三种图像、displayed_markers.csv、参数记录和人工复现说明。"
+        )
+        spec = parse_requirement_spec(request)
+        self.assertEqual(
+            [r"C:\work\primary.csv", r"C:\work\secondary.csv"],
+            spec.source_selection["explicit_paths"],
+        )
+        self.assertNotIn("displayed_markers.csv", spec.source_selection["explicit_paths"])
 
 
 class SourceResolverTests(unittest.TestCase):
@@ -214,6 +255,20 @@ class SourceResolverTests(unittest.TestCase):
             self.assertIn("folder/my file.csv", values)
             self.assertNotIn("Use data/results.csv", values)
 
+    def test_inline_requested_output_artifact_is_not_resolved_as_a_source(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            table = root / "primary.csv"
+            table.write_text("x\n1\n", encoding="utf-8")
+            result = resolve_input_sources(
+                [table],
+                task_text="使用 primary.csv 作图；返回图像、displayed_markers.csv 和参数记录。",
+                authorized_roots=[root],
+            )
+            declared = [item["declared_value"] for item in result["sources"]]
+            self.assertIn(str(table), declared)
+            self.assertNotIn("displayed_markers.csv", declared)
+
     def test_compressed_rds_keeps_rds_format_classification(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -273,7 +328,7 @@ class UnderstandingIntegrationTests(unittest.TestCase):
                 task_dir=root,
                 include_content_profiles=False,
             )
-            self.assertEqual(result["schema_version"], "1.0")
+            self.assertEqual(result["schema_version"], "2.0")
             self.assertEqual(result["requirement_spec"]["requested_metrics"][0]["name"], "adjusted_pvalue")
             self.assertGreaterEqual(result["source_resolution"]["summary"]["resolved_count"], 2)
             self.assertEqual(

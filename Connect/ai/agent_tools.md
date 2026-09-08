@@ -29,11 +29,19 @@ Return only JSON when asked to build an Agent plan from the chat:
 
 Decompose each user request into the smallest meaningful operations and deliverables. If only part of one task is supported, keep every supported operation in `steps` and list every unsupported or input-blocked requested operation in `unfulfilled_requirements`; never reject the useful supported part and never silently drop the unsupported part. For example, if differential significance can be calculated but requested significance ranking cannot be executed, run the significance calculation, return its unranked result, and list ranking plus the ranked output as unfulfilled. Give every executable step a stable `id`; use `depends_on` so a failed prerequisite blocks only its dependents while independent steps continue. Use `partial_execution_policy: "best_effort"` unless the user explicitly requires all-or-nothing execution.
 
-Use `ATTACHED_FILE` when the user has dragged one or more input files into the chat input or pasted one or more file paths. When multiple raw expression tables are attached, the Agent uses the same merge behavior as Data Matrix Analysis: first column as gene identifier, filename prefix added to every sample column, horizontal merge by gene, and missing values filled with -1. Use `last_pvalue_result` when a plot should use the p-value result produced by an earlier step.
+Use `ATTACHED_FILE` when the user has dragged one or more input files into the chat input or pasted one or more file paths. When multiple raw expression tables are attached, the Agent uses the same merge behavior as Data Matrix Analysis: first column as gene identifier, filename prefix added to every sample column, horizontal merge by gene, and missing values filled with -1. Use `last_pvalue_result` when a plot should use the p-value result produced by an earlier step. After `run_robust_rank_aggregation`, use `last_rra_result` for the complete standard RRA result, `last_rra_significant_result` for its BH-thresholded subset, or `last_rra_rank_matrix` for normalized input ranks. After `combine_differential_pvalues`, use `last_fisher_result` for successfully combined genes or `last_fisher_significant_result` for the FDR-thresholded subset. After `meta_analyze_differential_results`, use `last_meta_result` for pooled features, `last_meta_evidence_result` for evidence-graded results, `last_meta_significant_result` for the primary-FDR subset, and `last_meta_conflicting_result` for opposing study effects.
 Use `last_enrichment_result` when a plot should use the pathway/GSEA plotting table produced by an earlier enrichment step.
+After `run_gene_cox_analysis`, use `last_cox_result` for the combined cohort-level
+gene/model table or `last_cox_meta_result` for the optional cross-cohort log-HR
+meta-analysis. After `run_pathway_crosstalk`, use
+`last_pathway_crosstalk_result` for the ranked gene score table or
+`last_pathway_crosstalk_evidence` for the retained long gene-pathway-dataset
+evidence table.
 Use `last_network_result` when a plot should use gene-disease network data produced by Gene Set Annotation.
 Use `last_pathway_mapping` or `last_pathway_gmt` when a plot should use pathway mapping produced by Gene Set Annotation.
-Use `last_multiomics_candidates`, `last_multiomics_evidence_matrix`, `last_multiomics_candidate_followup`, `last_multiomics_pathway_ready_features`, `last_multiomics_pathway_ranked_genes`, `last_multiomics_pathway_ranked_genes_rnk`, `last_multiomics_correlation_pairs`, `last_multiomics_venn`, `last_multiomics_upset`, or `last_multiomics_network_edges` after `integrate_multiomics_results` when a follow-up step should use the integrated candidate table, Multi-Omics Priority Plot input, Multi-Omics Evidence Heatmap matrix, candidate follow-up table, pathway-ready feature table, ranked gene list/RNK, Omics Correlation pair table, Venn-ready set table, UpSet-style intersection table, or source-target network edge table.
+Use `last_multiomics_candidates`, `last_multiomics_evidence_matrix`, `last_multiomics_intersection_evidence_matrix`, `last_multiomics_intersection_feature_selection`, `last_multiomics_intersection_feature_members`, `last_multiomics_candidate_followup`, `last_multiomics_pathway_ready_features`, `last_multiomics_pathway_ranked_genes`, `last_multiomics_pathway_ranked_genes_rnk`, `last_multiomics_intersection_pathway_matrix`, `last_multiomics_intersection_pathway_selection`, `last_multiomics_intersection_pathway_members`, `last_multiomics_correlation_pairs`, `last_multiomics_venn`, `last_multiomics_upset`, or `last_multiomics_network_edges` after `integrate_multiomics_results` when a follow-up step should use the integrated candidate table, ranked or exact-intersection direction matrix, intersection audits, candidate follow-up table, pathway-ready feature table, ranked gene list/RNK, Omics Correlation pair table, Venn-ready set table, UpSet-style intersection table, or source-target network edge table.
+
+For two or more independent differential-result files requesting significant-set intersections plus an up/down heatmap, keep every file as a distinct dataset even when basenames or omics types repeat. Plan both operations: a direct `generate_visualization_plot` UpSet step with one exact `set_definition` per file, and an `integrate_multiomics_results` direction-heatmap step with explicit `dataset_labels`, `intersection_basis=significant`, and the user's exact significance column/operator/threshold. A bare `p` or `pvalue` means `significance_col=pvalue`; `padj`, FDR, or adjusted p means `significance_col=padj`. Do not substitute adjusted p for raw p. If the user does not specify all-groups versus K-of-N, default the direction matrix to at least two datasets; explicit all-groups wording uses `intersection_mode=all`. UpSet still reports every exact set combination.
 
 If a white-listed tool can perform the requested software operation, plan that tool instead of telling the user to manually open another page. The Agent should ask the user for more information when required inputs are missing or when a choice materially changes the result and cannot be inferred safely, such as expression scale, sample grouping, paired/unpaired design, batch correction design, enrichment gene sets, or downstream filtering.
 
@@ -54,7 +62,7 @@ Purpose: understand the user's goal before any data processing. Use this for eve
 This read-only layer extracts:
 
 - primary intent and secondary intents
-- a versioned `requirement_spec`: action, target entities, requested metrics, comparison direction, filters, transformations, aggregation, rounding, output type, explicit source hints, constraints, ambiguities, and confidence
+- a versioned `requirement_spec`: action, target entities, requested metrics, comparison direction, filters, transformations, aggregation, rounding, output type, explicit source hints, `source_selection`, `source_bindings`, `work_unit`, ordered operations, requested deliverables, constraints, ambiguities, and confidence
 - structured task intent: requested metric/output, target gene/protein/entity, contrast/context, modality, metric candidates, and interpretation warnings
 - a permission-aware `source_resolution`: direct inputs, directory-discovered files, manifest/instruction references, resolved paths, detected formats, missing/remote/out-of-scope status, and excluded answer-key status
 - requested outputs such as tables, figures, annotations, reports, or short answers
@@ -81,6 +89,10 @@ Args:
 
 This tool reads bounded content previews so requirement understanding is based on the actual files rather than filenames alone. Table profiles include every Excel worksheet and every detected logical delimited-table block, plus useful-column and likely-table-role analysis. Source resolution can follow relative paths declared in JSON/TOML/INI/YAML-like manifests or instruction text, but it stays inside roots derived from user-selected inputs, never downloads remote references, and never reads answer-key contents. At this stage formats such as RDS/RData/HDF5/archives are identified as sources only; they are not deserialized or extracted. The tool must not calculate downstream statistics, generate figures, execute arbitrary code, or read answer keys. Analysis and plotting after this step must stay inside the Gene2DiseaseTools tool space.
 
+`source_selection` preserves cardinality before tool planning. Requests containing all/every/each, a glob such as `*.txt`, several explicit filenames, first N files, a one-based range, or a list of one-based file positions create an enforced source set. Candidate positions use natural filename order (`file2` before `file10`). An exact count without identities selects the first N candidates and records that assumption. `source_resolution.selection_manifest` reports selected, missing, ambiguous, excluded, and out-of-range sources. Use `SELECTED_SOURCES` in subsequent file arguments when the selected set is narrower than the attachments. A run must not claim full completion unless every enforced source was consumed.
+
+`source_bindings` records user-declared file purposes such as `metadata`, `expression_matrix`, `annotation`, `gene_set`, `validation`, `instruction`, or `result_table`. The resolved `binding_manifest` is authoritative: use `SOURCE_ROLE:<role>` or `SOURCE_BINDING:<binding_id>` for a uniquely resolved source. A validation-only source must never become the primary analysis input. Explicit missing or ambiguous bindings remain incomplete items.
+
 ### read_text_file
 
 Purpose: read task-instruction text such as `question.txt`, `question.md`, `README.txt`, `README.md`, or `task.json` in read-only mode.
@@ -98,6 +110,24 @@ Args:
 ```
 
 This tool does not run analysis, generate plots, modify files, execute code, or read answer keys.
+
+### read_text_files
+
+Purpose: read a complete file-level set of text instructions or documents. Use it whenever the user asks for all/every/each text file, supplies two or more text filenames, or uses a text-file glob. Do not loop through `read_text_file` while keeping only one scalar result.
+
+Args:
+
+```json
+{
+  "file_paths": "ATTACHED_FILE",
+  "pattern": "*.txt",
+  "recursive": false,
+  "per_file_max_chars": 20000,
+  "total_context_budget": 80000
+}
+```
+
+The reader fully decodes and hashes every selected local file. Model-facing content remains bounded per file and across the batch. Its result includes `requested_count`, `read_count`, failures, consumed paths, and `coverage_complete`. Missing or ambiguous explicitly named files remain unfinished deliverables rather than being replaced by the first available file.
 
 ### inspect_task_bundle
 
@@ -121,7 +151,7 @@ Args:
 
 ### inspect_task_collection
 
-Purpose: inspect a root directory containing one or many task subfolders in read-only mode. It automatically discovers child folders with `question.txt`, `question.md`, `task.txt`, or `task.md`, previews each task question, lists each task's data files, and notes excluded answer-key files without reading them.
+Purpose: inspect a root directory containing one or many task subfolders in read-only mode. It also recognizes flat collections where one directory contains numbered instruction files such as `question1.txt`, `question2.txt`, or `task_1.md`, and creates one stable task unit per instruction file. It previews each task question, lists shared/local data files, and notes excluded answer-key files without reading them.
 
 Use this when the user provides a batch root directory, asks to process every subfolder, or asks why the Agent cannot identify files by itself. If a root path is supplied, do not ask the user to manually list child task folders.
 
@@ -131,7 +161,7 @@ Args:
 {
   "task_root": "ATTACHED_FILE",
   "max_tasks": 300,
-  "max_files_per_task": 300,
+  "max_files_per_task": 2000,
   "include_text_preview": true,
   "max_text_chars": 2500,
   "include_table_profiles": true,
@@ -154,13 +184,15 @@ Args:
 {
   "task_root": "ATTACHED_FILE",
   "max_tasks": 500,
-  "max_files_per_task": 300
+  "max_files_per_task": 2000
 }
 ```
 
 Only the strict general-solver registry is reachable from this tool. Routing may use request semantics, table columns, worksheet structure, cross-table identifiers, and declared format semantics; it must not use task IDs, known outputs, or fixed dataset filenames. Thresholds, sample exclusions, transforms, group references, model formulas, and comparison directions must be traceable to the request, the input schema/data, or an explicitly declared standard. A material unresolved choice produces `needs_clarification` with no final answer.
 
-Outputs include `task_answers.csv`, `task_answers.xlsx` when Excel export is available, `task_answers.txt`, and `task_answers.json`. Each row contains task id, solver policy, status (`answered`, `needs_clarification`, `unsupported`, or `error`), answer, method, evidence, files used, and limitations. `unsupported` is an honest final status for workflows that have not yet been implemented in a fully parameterized, collection-independent form.
+Outputs include `task_answers.csv`, `task_answers.xlsx` when Excel export is available, `task_answers.txt`, and `task_answers.json`. Each row contains task id, exact instruction source(s), task layout, question excerpt, solver policy, status (`answered`, `answered_with_assumptions`, `partially_completed`, `needs_clarification`, `unsupported`, or `error`), answer, method, evidence, files used, and limitations. The collection result also reports discovered, consumed, and unconsumed instruction files. `unsupported` is an honest final status for workflows that have not yet been implemented in a fully parameterized, collection-independent form.
+
+When `inspect_task_collection` already ran in the same Agent plan, the GUI executor reuses that inventory during `solve_task_collection` instead of scanning the full directory again. Batch-solving plans disable eager table profiling during inventory and let individual solvers read only the data they need.
 
 ### inspect_answer_keys_for_solved_tasks
 
@@ -198,7 +230,7 @@ Purpose: read one CSV, TSV, table-like TXT, XLS, XLSX (including the common `.xl
 
 CSV files do not formally contain worksheets. When a CSV/TSV/TXT file contains separate table blocks divided by blank rows or blank columns, each block is exposed as a logical table and inspected separately. Preview files are written per logical table. Reading all tables does not mean every row is copied into model context; previews are bounded while full shapes and structural summaries are retained.
 
-Do not use this for `question.txt`, `README.txt`, Markdown instructions, or task-description text. Use `read_text_file` instead.
+Do not use this for `question.txt`, `README.txt`, Markdown instructions, or task-description text. Use `read_text_file` for one selected text and `read_text_files` for multiple texts.
 
 Args:
 
@@ -238,7 +270,7 @@ Behavior:
 - If multiple transcriptome/proteome/metabolome result tables are attached and the user asks for multi-omics integration, use `integrate_multiomics_results` instead of merging them as raw expression matrices.
 - For pure numeric, transcriptome, proteome, and metabolome matrices, mirror Data Matrix Analysis output behavior: create cache-ready CSV/TXT files for Scientific Visualization rather than treating Data Matrix Analysis as a plotting page. Data Matrix Analysis starts with General Numerical Analysis or Omics Feature Analysis. General Numerical Analysis hides omics controls and uses no omics suffix. Omics Feature Analysis has independent ID Conversion and Omics Type controls; each imported file keeps the omics type selected at import time. Do not describe Data Matrix Analysis as mirroring the Gene Set Annotation species selector. Automatic ID conversion currently applies only to transcriptome-style Human ENSG IDs through GeneInfo/MyGene; protein/metabolite IDs require curated mapping. Saving writes a structured `<input>_raw_results` folder whose `Visualization_Plotting` subfolders match chart names only when those files are actually produced, such as `Volcano_Plot/volcano_plot_data.csv`, `Heatmap/heatmap_matrix.csv`, `PCA_Plot/pca_plot_data.csv`, `Venn_Plot/venn_plot_data.csv`, `UpSet_Plot/upset_plot_data.csv`, and `Omics_Correlation_Plot/omics_correlation_plot_data.csv`. Single-omics runs do not create empty Multi_Omics folders. When Data Matrix Analysis imports at least two files tagged as different omics layers and the files already look like differential/statistical result tables, saving also runs multi-omics integration and writes plot-ready files into the corresponding multi-omics chart folders. Raw matrices should produce an integration note rather than a false integrated conclusion. Explain which chart folder/file supports which downstream plot or review task.
 - For broad file tasks and analysis tasks, set `run_downstream: true` by default so the executor prioritizes every relevant built-in workflow the detected data can support: p-value/statistical output, cache-ready Data Matrix Analysis files, downstream significant-gene filtering, pathway enrichment, gene/disease/pathway annotation, supported Scientific Visualization images, result exports, and reproducibility records. Use `run_downstream: false` only for quick inspection, format checking, or when the user explicitly asks to avoid downstream work.
-- Before p-value analysis, inspect expression values and choose parameters from the data: raw non-negative integer count matrices default to DESeq2; normalized/log-scale two-group matrices default to the simulated limma-style linear model with empirical Bayes moderation. Explicit t-test/non-parametric selections remain available. Multi-group choices use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn according to data and group structure. Save the selected method and reason in `pvalue_parameters.txt`.
+- Before p-value analysis, inspect expression values and choose parameters from the data: raw non-negative integer count matrices default to PyDESeq2; normalized/log-scale two-group matrices use the shared feature-wise NaN-aware limma-style linear model with empirical Bayes moderation. It omits non-finite observations independently per feature without imputation, retains full-rank saturated coefficients for prior-only moderation, and records observation counts, residual degrees of freedom, fit status, and missing-value policy. Explicit t-test/non-parametric selections remain available. Multi-group choices use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn according to data and group structure. Save the selected method and reason in `pvalue_parameters.txt`.
 - If expression scale or sample grouping is ambiguous, stop after inspection/profile output and ask the user for the missing choice instead of running p-value analysis. The user can reply with inline hints such as `data_scale=raw_count`, `data_scale=log2`, `data_scale=normalized_unlogged`, and `conditions={"Control":["C1","C2"],"Treatment":["T1","T2"]}`. If the user then clearly insists on continuing, include `force_continue: true`, `assume_if_ambiguous: true`, and `allow_inferred_groups: true`; the executor will continue only with a recorded default assumption and will write that assumption to `dataset_profile.txt`, `pvalue_parameters.txt`, and the manual reproduction guide.
 - If the table looks like differential expression output with gene, log2fc, and p-value/FDR columns, generate a Volcano Plot and run pathway enrichment with the same GSEA implementation used by Gene Set Enrichment, then generate enrichment plots when possible. When `include_go` is true, automatic downstream analysis also runs a separate GO GSEA in `GO_enrichment_builtin_local_gmt` so GO and KEGG standard filenames do not overwrite each other.
 - For differential expression output, also create a downstream significant-gene table before gene-level downstream work. Unless the user requests otherwise, filter by `pvalue <= 0.05` when a pvalue column exists, otherwise by the available adjusted/FDR column. Use this processed downstream file for Gene Set Annotation-style disease/pathway annotation and every supported downstream plot that can be built from those outputs, such as Network Chart, gene-disease Heatmap, Pathway Chart, Network Pathway Chart, Chord Chart, and Up-Down Pathway Chart.
@@ -274,14 +306,29 @@ Args:
 {
   "file_path": "ATTACHED_FILE",
   "gene_col": "first column name, optional",
+  "metadata_file": "optional sample metadata table",
+  "metadata_sample_col": "optional sample identifier column",
+  "metadata_group_col": "optional group/condition column",
+  "continuous_covariates": ["RIN", "pct_globin"],
+  "categorical_covariates": ["batch"],
+  "standardize_covariates": true,
+  "metadata_strata_col": "optional stratum such as sex",
   "conditions": {
     "Control": ["C1", "C2", "C3"],
     "Treatment": ["T1", "T2", "T3"]
   },
   "test_group": "Treatment",
   "control_group": "Control",
-  "test_method": "limma",
-  "is_log2": true
+  "test_method": "deseq2",
+  "lfc_shrinkage": "pydeseq2_adaptive_map",
+  "lfc_shrinkage_adapt": true,
+  "combine_method": "fisher",
+  "p_adjust_method": "BY",
+  "is_log2": false,
+  "run_pca": true,
+  "pca_required": true,
+  "pca_transform": "auto",
+  "pca_export_formats": ["png", "pdf", "svg"]
 }
 ```
 
@@ -302,7 +349,40 @@ For more than two condition groups, use multi-group settings instead of two-grou
 - `posthoc_method`: tukey, games_howell, dunn, or bonferroni
 - `do_posthoc`: true or false
 
-Use `deseq2` for raw integer count data and `limma` for normalized/log2 expression matrices. No `auto` method is exposed: when `test_method` is omitted, the local Agent resolves the concrete default from the confirmed data scale and records either `deseq2` or `limma` in `pvalue_parameters.txt`. Explicit t-test, paired, or non-parametric methods remain available.
+`metadata_strata_col` together with `combine_method=fisher` can combine aligned
+gene-level p-values from independent strata such as sex after running the
+supported Python analysis in each stratum. `p_adjust_method` accepts BH or BY.
+No external R/Bioconductor methods are exposed.
+
+This `run_pvalue_analysis` Fisher mode starts from an expression matrix and
+reruns the supported differential model inside each metadata stratum. When the
+inputs are separate, already computed differential-result tables, use
+`combine_differential_pvalues` instead.
+
+Optional covariates are read from `metadata_file`. Continuous covariates are
+Z-standardized inside each fitted model (and independently inside each Fisher
+stratum) by default. Categorical covariates are reference coded. Missing values,
+zero-variance variables, duplicated samples, and rank-deficient/confounded
+designs stop the analysis instead of being imputed or silently ignored.
+
+That strict rule applies to model covariates and sample metadata. In a limma
+expression matrix, non-finite measurements are instead omitted independently
+for each feature without imputation. The shared GUI/Agent fitting core records
+`n_observations`, `residual_df`, `fit_status`, and `missing_value_policy`; a
+full-rank saturated fit keeps its coefficient and uses the empirical-Bayes
+prior for inferential variance.
+
+Use `deseq2` (implemented by PyDESeq2) for raw integer count data and `limma` for normalized/log2 expression matrices. The Agent `limma` route is the same feature-wise NaN-aware implementation used by Data Matrix Analysis, not a separate approximation. No `auto` method is exposed: when `test_method` is omitted, the local Agent resolves the concrete default from the confirmed data scale and records either `deseq2` or `limma` in `pvalue_parameters.txt`. Explicit t-test, paired, or non-parametric methods remain available.
+For PyDESeq2 results, `lfc_shrinkage` accepts `none` (the default) or
+`pydeseq2_adaptive_map`. The latter applies PyDESeq2's heavy-tailed adaptive MAP
+prior to the safely resolved contrast coefficient. It is not advertised as an
+exact R `apeglm` execution. When enabled, canonical `log2fc` is the shrunken
+estimate, while `model_log2fc` and `log2fc_raw` retain the unshrunk Wald-GLM
+coefficient and `log2fc_shrunk` retains the explicit shrunken value. The Wald
+statistic, `pvalue`, and `padj` always remain from the unshrunk fit. Output also
+records the coefficient, adaptive-prior setting, and per-feature convergence
+status. The normalized-count group-mean ratio is retained only as
+`descriptive_log2_mean_ratio` and never replaces the model effect.
 If the matrix could be either raw counts or normalized/log-transformed expression, require `data_scale` or `is_log2` before first execution. If the user explicitly instructs the Agent to continue after the warning, pass `force_continue: true` and `assume_if_ambiguous: true` so the executor can proceed with a recorded default assumption.
 
 Outputs:
@@ -310,36 +390,416 @@ Outputs:
 - pvalue_result.csv
 - pvalue_result.xlsx when `write_xlsx` is true or the table is below the configured row limit
 - pvalue_parameters.txt
+- `pca_plot_data.csv`, `pca_sample_metadata.csv`, `pca_sample_qc.csv`, and `pca_features_used.csv`
+- `pca_analysis_audit.txt` recording the full-matrix scope, transform, feature filtering, sample count, and explained variance
+- `pca.png`, `pca.pdf`, and `pca.svg` unless other `pca_export_formats` are requested
 - cache-ready Data Matrix Analysis CSV/TXT companion files for Scientific Visualization when enough sample/expression columns are available. They are generated automatically under chart-specific folders such as `Volcano_Plot/volcano_plot_data.csv`, `Heatmap/heatmap_matrix.csv`, `Heatmap/heatmap_group_config.csv`, `Box_Plot/box_plot_matrix.csv`, `Violin_Plot/violin_plot_matrix.csv`, `PCA_Plot/pca_plot_data.csv`, `General/group_summary_for_bar_line_plots.csv`, `Venn_Plot/venn_plot_data.csv`, `UpSet_Plot/upset_plot_data.csv`, `Omics_Correlation_Plot/omics_correlation_plot_data.csv`, `QC_Review/qc_summary.csv`, and `Raw_Data_Analysis/raw_analysis_parameters.txt`
 - plot-ready multi-omics integration files when Data Matrix Analysis receives at least two result-like input files tagged as different omics layers: `Multi_Omics_Priority_Plot/multiomics_priority_plot_data.csv`, `Multi_Omics_Evidence_Heatmap/multiomics_evidence_heatmap_data.csv`, `Omics_Correlation_Plot/omics_correlation_plot_data.csv`, `Venn_Plot/multiomics_venn_plot_data.csv`, `UpSet_Plot/multiomics_upset_plot_data.csv`, `Functional_Evidence_Network/functional_evidence_network_edges.csv`, mapping templates, figure plan, summary, and report companions. If the files are raw matrices, expect an integration note instead.
 
 For large tables, prefer CSV plus `pvalue_parameters.txt` unless the user specifically asks for Excel. Optional parameters: `write_xlsx` and `xlsx_row_limit`.
 
-### integrate_multiomics_results
+### run_gene_os_survival
 
-Purpose: integrate two or more transcriptome, proteome, metabolome, or generic differential-result tables into reviewable multi-omics candidate tables. This is a table-preparation tool, not a plotting tool.
+Purpose: calculate gene-wise overall-survival associations from an aligned
+gene-by-sample expression matrix and patient metadata.
 
 Args:
 
 ```json
 {
+  "file_path": "expression.csv",
+  "gene_col": "GeneID",
+  "metadata_file": "clinical.csv",
+  "metadata_sample_col": "sample",
+  "time_col": "OS_time_days",
+  "event_col": "OS_event",
+  "p_adjust_method": "BH",
+  "min_group_size": 5,
+  "curve_top_n": 20
+}
+```
+
+For every gene, the tool uses all matched patients with finite expression,
+non-negative OS time, and a 0/1 event indicator. It splits the cohort at that
+gene's median: High is expression strictly greater than the median and Low is
+expression less than or equal to the median. It performs the standard
+two-sided, one-degree-of-freedom log-rank test and adjusts all estimable gene
+P-values with BH or BY. The result table records the cutoff, group sizes,
+events, Kaplan-Meier median OS, raw P, adjusted P, and analysis status. A KM
+step-point table is exported for the leading `curve_top_n` genes.
+
+### run_gene_cox_analysis
+
+Purpose: fit censoring-aware gene-wise Cox proportional-hazards models from a
+normalized gene-by-sample expression matrix and aligned clinical metadata. The
+entry point is the AI Assistant page; the executor calls the registered G2D Cox
+core and writes both results and a readable parameter/audit record.
+
+Single-cohort example:
+
+```json
+{
+  "file_path": "normalized_expression.csv",
+  "gene_col": "gene_name",
+  "metadata_file": "clinical.csv",
+  "metadata_sample_col": "sample_id",
+  "time_col": "OS_time_days",
+  "event_col": "OS_event",
+  "models": ["univariable", "multivariable"],
+  "continuous_covariates": ["age"],
+  "categorical_covariates": ["sex", "stage"],
+  "standardize_expression": true,
+  "standardize_continuous": true,
+  "ties": "efron",
+  "p_adjust_method": "BH",
+  "min_samples": 20,
+  "min_events": 5
+}
+```
+
+Rules:
+
+- `event_col` must use 0 for censored and 1 for an observed event; survival
+  time must be positive.
+- Univariable and multivariable models are separate model families. A
+  multivariable model is available only when at least one estimable covariate is
+  supplied. Continuous and categorical covariates are handled explicitly;
+  categorical reference levels are saved in the audit.
+- With the default standardization, HR is reported per one within-cohort SD of
+  expression. Output includes log-HR (`beta_logHR`), SE, z, raw P, model-wise
+  BH/BY-adjusted P, HR, 95% CI, sample/event counts, events per parameter, and
+  gene-level fit status.
+- For `cohort_definitions`, every cohort is fitted independently. Optional meta
+  analysis combines log-HR and SE by inverse variance; it never pools expression
+  matrices. PM random effects are the default, with fixed, HKSJ, Q, I2, and tau2
+  sensitivity fields retained.
+- Spearman correlation with observed survival time is not a Cox model and is
+  not substituted for this analysis.
+
+Outputs include per-cohort `*_gene_cox_results.csv`,
+`gene_cox_results_all_cohorts.csv`, optional `gene_cox_meta_results.csv`, and
+JSON plus readable TXT parameter summaries. Excel export is optional.
+
+### run_joint_pca_analysis
+
+Purpose: compare samples from two or more independent compatible expression
+datasets in one PCA coordinate system. This tool does not overlay separately
+calculated PCA score tables.
+
+```json
+{
+  "dataset_definitions": [
+    {
+      "dataset_label": "GSE31210_count",
+      "file_path": "matrix_1.csv",
+      "gene_col": "gene_name",
+      "conditions": {"normal": ["N1", "N2"], "tumor": ["T1", "T2"]},
+      "data_scale": "raw_count",
+      "omics_type": "transcriptome"
+    },
+    {
+      "dataset_label": "CPTAC_trans",
+      "file_path": "matrix_2.csv",
+      "gene_col": "gene_name",
+      "metadata_file": "metadata_2.csv",
+      "metadata_sample_col": "sample",
+      "metadata_group_col": "group",
+      "data_scale": "normalized_log2",
+      "omics_type": "transcriptome"
+    }
+  ],
+  "show_ellipse": true,
+  "show_labels": false,
+  "export_formats": ["png", "pdf", "svg"],
+  "dpi": 300
+}
+```
+
+Each dataset is transformed independently, duplicate genes are averaged,
+missing/zero-variance genes are audited, common retained genes are aligned,
+and every common gene is Z-standardized within its source dataset. All samples
+are then concatenated and decomposed once. Output groups use `Dataset | Group`.
+
+Outputs include `joint_pca_plot_data.csv`, `joint_pca_common_features.csv`,
+`joint_pca_sample_metadata.csv`, `joint_pca_analysis_audit.txt`, and PCA
+PNG/PDF/SVG files. Ordinary joint PCA is rejected when definitions explicitly
+declare different omics types unless the expert override is supplied.
+
+### run_robust_rank_aggregation
+
+Purpose: combine at least two evidence rankings with the standard unweighted
+Robust Rank Aggregation method used by the R package `RobustRankAggreg`.
+
+RRA is an Agent-only workflow. It is invoked through `run_robust_rank_aggregation`
+from the AI Assistant and is not exposed as a standalone GUI page.
+
+Wide-table example:
+
+```json
+{
   "file_path": "ATTACHED_FILE",
+  "item_col": "gene",
+  "rank_columns": ["de_consistency_score", "crosstalk_score", "cox_pvalue"],
+  "rank_directions": {
+    "de_consistency_score": "descending",
+    "crosstalk_score": "descending",
+    "cox_pvalue": "ascending"
+  },
+  "missing_policy": "bottom",
+  "tie_method": "min",
+  "exact": false,
+  "fdr_threshold": 0.05
+}
+```
+
+Multiple ordered-list example:
+
+```json
+{
+  "file_paths": "ATTACHED_FILE",
+  "item_col": "gene",
+  "score_col": "pvalue",
+  "ascending": true,
+  "universe_size": 20000,
+  "missing_policy": "bottom",
+  "exact": false,
+  "fdr_threshold": 0.05
+}
+```
+
+Rules and outputs:
+
+- Standard RRA gives every list equal contribution. It has no user-adjustable
+  weights; a weighted composite score is a different method.
+- `RRA_score` reproduces the reference beta order-statistic score. With the
+  default `exact=false`, the correction is
+  `min(raw_min_beta * valid_list_count, 1)`.
+- `RRA_padj_BH` is a separate multiple-testing correction across result items.
+  Do not describe it as the raw package score.
+- `universe_size` is the total rankable candidate count N and strongly affects
+  partial-list results. If omitted, the observed item union/row count is used and
+  that assumption is audited.
+- `missing_policy=bottom` means an item was omitted from a partial top list and
+  receives normalized rank 1. `structural_na` means the item could not have been
+  measured on that platform and that list is ignored for the item.
+- `exact=true` mirrors the package's optional exact correction but is advanced
+  and numerically unstable; keep `false` unless exact reproduction was requested.
+- Outputs are `standard_RRA_ranked_results.csv`,
+  `standard_RRA_rank_matrix.csv`, `standard_RRA_significant_BH.csv`, and readable
+  plus JSON parameter records. Optional Excel contains the same three tables.
+
+### combine_differential_pvalues
+
+Purpose: align two or more already computed differential-result tables by gene,
+combine their raw/nominal p-values with Fisher's method, and adjust the combined
+p-values with BH or BY. This tool does not rerun differential expression.
+
+Basic args:
+
+```json
+{
+  "file_paths": "ATTACHED_FILE",
+  "dataset_labels": ["cohort_1", "cohort_2"],
+  "gene_col": "geneid",
+  "pvalue_col": "pvalue",
+  "effect_col": "log2fc",
+  "p_adjust_method": "BH",
+  "require_all": true,
+  "fdr_threshold": 0.05,
+  "write_xlsx": false
+}
+```
+
+Column names are auto-detected when the overrides are omitted. Use
+`result_definitions` when files use different worksheets or column names:
+
+```json
+{
+  "result_definitions": [
+    {
+      "file_path": "cohort_a.xlsx",
+      "sheet_name": "DEG",
+      "dataset_label": "cohort_a",
+      "gene_col": "symbol",
+      "pvalue_col": "P.Value",
+      "effect_col": "logFC"
+    },
+    {
+      "file_path": "cohort_b.csv",
+      "dataset_label": "cohort_b",
+      "gene_col": "gene_id",
+      "pvalue_col": "pvalue",
+      "effect_col": "log2FoldChange"
+    }
+  ],
+  "p_adjust_method": "BY",
+  "require_all": false,
+  "min_valid_results": 2,
+  "fdr_threshold": 0.05
+}
+```
+
+Rules:
+
+- Fisher inputs must be raw/nominal p-values in [0, 1]. `padj`, FDR, and
+  q-value columns are rejected instead of being silently substituted.
+- Gene identifiers are stripped and outer-aligned. Empty or duplicate gene IDs
+  stop the run because the row correspondence would be ambiguous.
+- `require_all=true` combines a gene only when every input has a valid p-value.
+  With `require_all=false`, `min_valid_results` defaults to 2, so a single-study
+  p-value is never presented as a Fisher result.
+- Fisher calibration assumes independent input tests. Shared samples or strongly
+  correlated datasets may make combined p-values anti-conservative.
+- When every table has a compatible log2 effect column, `mean_log2fc` and
+  `direction_consistency` are descriptive audits only. They are not fixed-effect
+  or random-effects meta-analysis estimates.
+
+Outputs:
+
+- `fisher_combined_all.csv`: outer-aligned audit table, including failed/missing statuses
+- `fisher_combined_complete.csv`: genes with a valid Fisher result
+- `fisher_significant.csv`: complete genes passing the configured BH/BY threshold
+- `fisher_significant_direction_concordant.csv`: optional concordant subset when every input has log2FC
+- `fisher_input_audit.csv`: file, label, selected columns, row counts, and missingness
+- `fisher_parameters.txt`: method, assumptions, thresholds, counts, and limitations
+- `fisher_combined_results.xlsx` when requested or below the row limit
+
+### meta_analyze_differential_results
+
+Purpose: pool feature-level differential effects from at least two independent
+datasets measuring the same omics layer and biological contrast. This tool
+combines result tables; it does not concatenate raw matrices or remove batch
+effects.
+
+```json
+{
+  "file_paths": "SELECTED_SOURCES",
+  "dataset_labels": ["cohort_1", "cohort_2", "cohort_3"],
+  "omics_type": "transcriptomics",
+  "independence_status": "confirmed",
+  "effect_metric": "log2fc",
+  "target_contrast": "Disease_vs_Control",
+  "gene_col": "geneid",
+  "effect_col": "log2fc",
+  "se_col": "lfcSE",
+  "pvalue_col": "pvalue",
+  "random_effect_method": "PM",
+  "primary_pvalue": "random",
+  "p_adjust_method": "BH",
+  "min_valid_results": 2
+}
+```
+
+Rules:
+
+- `omics_type` must be declared once globally or for every input. Explicitly
+  different values are rejected; use multi-omics integration instead.
+  `independence_status=overlapping` is also rejected.
+- Effects must be unshrunk, contrast-aligned, and on one common scale. Use
+  `effect_multiplier=-1` in a per-file `result_definition` to reverse a stored
+  contrast.
+- PM random effects are the default primary estimator. Fixed effects and HKSJ
+  are sensitivity results; Q and I-squared never switch the model.
+- Primary inference can be `random`, `random_hksj`, or `fixed`. Fisher and
+  signed Stouffer remain auxiliary evidence only.
+- Two-study significant concordant results are graded `limited`; two-study
+  direction disagreements are `conflicting`. Neither can enter the
+  high-confidence concordant output.
+
+Outputs additionally include `meta_evidence_graded.csv`,
+`meta_conflicting_features.csv`, and `meta_two_study_limited.csv`, alongside
+the complete, significant, high-confidence concordant, high-heterogeneity,
+input-audit, parameter, and optional Excel results.
+
+### run_rna_protein_spearman
+
+Purpose: calculate and plot the two RNA-protein correlation views used by
+Supplementary Figure S3A/B: sample-wise Spearman distributions within two
+groups, and gene-wise RNA-protein correlations compared between those groups.
+The same call also writes one paired group scatter figure for every selected
+Panel B gene.
+
+Two input forms are supported:
+
+- Long mode: one table with gene, sample, group, RNA expression, and protein
+  expression columns; an optional pair/patient column enables paired-only
+  filtering.
+- Wide mode: one gene-by-sample RNA matrix, one gene-by-sample protein matrix,
+  and a metadata table containing sample and group columns. Sample identifiers
+  must match exactly across all three files.
+
+Example long-mode call:
+
+```json
+{
+  "input_format": "long",
+  "file_path": "ATTACHED_FILE",
+  "gene_col": "gene",
+  "sample_col": "sample",
+  "group_col": "sample_type",
+  "pair_col": "patient_id",
+  "rna_col": "rna_expression",
+  "protein_col": "protein_expression",
+  "group_a": "Tumor",
+  "group_b": "NAT",
+  "paired_only": true,
+  "max_missing_fraction": 0.5,
+  "min_pairs_sample": 10,
+  "min_pairs_gene": 5,
+  "fdr_threshold": 0.1,
+  "selection_mode": "opposite_direction",
+  "significance_scope": "either",
+  "max_genes": 24,
+  "export_formats": ["png", "pdf", "svg"]
+}
+```
+
+Use `selected_genes` to preserve an explicit Panel B gene list and order. When
+it is omitted, the tool ranks genes by absolute between-group rho difference
+after applying `selection_mode` and `significance_scope`. An optional
+`annotation_file` with gene/category/color columns controls the category strips
+and legend. The built-in Figure S3B categories are used automatically for the
+24 published example genes.
+
+Outputs include sample-wise and gene-wise correlation tables, group-specific
+BH FDR, a missingness/filter audit, exact selected scatter points, Panel A and
+Panel B figures, `individual_gene_scatter_manifest.csv`, and one Tumor/NAT-style
+paired scatter figure per selected gene. Dashed fitted lines are visual guides;
+the reported coefficient and p-value are always Spearman statistics.
+
+### integrate_multiomics_results
+
+Purpose: integrate two or more transcriptome, proteome, metabolome, or generic differential-result tables into reviewable multi-omics candidate tables and automatically generate the standard multi-omics figures.
+
+Args:
+
+```json
+{
+  "file_paths": "SELECTED_SOURCES",
+  "dataset_labels": ["Dataset 1", "Dataset 2"],
+  "significance_col": "pvalue",
+  "significance_operator": "<",
   "pvalue_threshold": 0.05,
-  "log2fc_threshold": 1.0,
+  "log2fc_threshold": 0.0,
+  "intersection_mode": "at_least_k",
+  "intersection_min_datasets": 2,
+  "intersection_basis": "significant",
   "max_network_features": 300,
-  "mapping_file": "optional user-provided ID mapping table"
+  "mapping_file": "optional user-provided ID mapping table",
+  "generate_figures": true,
+  "multiomics_figure_formats": ["png", "pdf"]
 }
 ```
 
 Behavior:
 
-- Reads each selected CSV/TSV/TXT/XLS/XLSX table separately.
+- Reads each selected CSV/TSV/TXT/XLS/XLSX table separately and keeps repeated basenames as distinct datasets when their full paths differ. Wide CSV/TSV differential tables load only recognized identifier/statistic columns when possible.
 - Detects omics layer from `omics_type` columns, file names, or feature columns such as gene/protein/metabolite/compound.
 - Standardizes common feature, log2FC, p-value, and FDR/padj column names.
-- Assigns candidate status from p/FDR threshold plus log2FC threshold, or from existing direction/status columns when present.
+- Assigns candidate status from the explicitly selected raw p-value or adjusted/FDR threshold plus log2FC threshold, or from existing direction/status columns when present. `significance_col=pvalue` and `significance_col=padj` are strict and are never silently interchanged; `auto` retains adjusted-p-preferred legacy behavior. `significance_operator` preserves the exact `<` versus `<=` boundary in the intersection heatmap.
 - Integrates candidates by standardized feature key, then scores them by candidate omics support count, significant omics count, direction consistency, p/FDR evidence, and effect size.
 - Does not silently invent ID mappings. UniProt, HMDB, KEGG Compound, or metabolite-to-gene mapping still requires a curated mapping table or later annotation step.
-- If `mapping_file` is provided, use it to map protein/metabolite/source IDs into a shared canonical feature key before integration. Common mapping columns include `source_id`, `input_id`, `feature_id`, `uniprot`, `hmdb`, or `kegg_compound` mapped to `canonical_id`, `mapped_feature`, `target_gene`, or `gene_symbol`.
+- If `mapping_file` is provided, gene/protein source IDs may map into a shared gene-level integration key. Metabolite mappings are annotation-only: each measured metabolite/lipid feature keeps its original integration key even when multiple features share a generic HMDB or KEGG Compound target. Common mapping columns include `source_id`, `input_id`, `feature_id`, `uniprot`, `hmdb`, or `kegg_compound` mapped to `canonical_id`, `mapped_feature`, `target_gene`, or `gene_symbol`.
 
 Outputs:
 
@@ -350,10 +810,14 @@ Outputs:
 - `multiomics_pathway_ready_features.csv`: pathway-preparation table separating gene-enrichment-ready candidates from protein/metabolite rows that still need curated mapping.
 - `multiomics_pathway_ranked_genes.csv` and `multiomics_pathway_ranked_genes.rnk`: ranked gene inputs for GO/KEGG/GSEA follow-up after checking organism and gene symbols.
 - `multiomics_evidence_matrix.csv`: wide per-feature evidence matrix with per-omics log2FC, p/FDR, direction, candidate, and significance flags.
+- `multiomics_feature_intersection_direction_matrix.csv`: feature-by-dataset log2FC matrix filtered by `intersection_mode`; same-omics datasets remain separate columns.
+- `multiomics_feature_intersection_selection.csv` and `multiomics_feature_intersection_members.csv`: complete selection audit and long retained-member evidence for exact feature intersections.
 - `multiomics_omics_summary.csv`: omics-layer QC summary with detected rows, candidates, significant features, missing values, and mapping counts.
 - `multiomics_correlation_pairs.csv`: pairwise cross-omics log2FC table for Omics Correlation Plot.
 - `multiomics_common_mechanism_table.csv`: feature-to-pathway audit table used to build pathway-level plots.
 - `multiomics_pathway_evidence_matrix.csv`: one-row-per-pathway matrix with raw per-omics evidence and 0-100 within-omics percentiles for Multi-Omics Evidence Heatmap.
+- `multiomics_pathway_intersection_direction_matrix.csv`: pathway-by-dataset direction matrix. It uses signed GSEA NES when `pathway_result_files` are supplied, otherwise mean log2FC of unique mapped member features.
+- `multiomics_pathway_intersection_selection.csv` and `multiomics_pathway_intersection_members.csv`: complete pathway selection audit and long retained-member evidence.
 - `multiomics_pathway_priority.csv`: unique pathway ranking for Multi-Omics Priority Plot.
 - `multiomics_pathway_correlation_pairs.csv`: paired within-omics pathway evidence percentiles for Omics Correlation Plot; this is ranking concordance across pathways, not sample-level pathway activity correlation.
 - `multiomics_correlation_summary.csv`: per-omics-pair concordance summary with n, Pearson r, same-direction counts, and opposite-direction counts.
@@ -366,6 +830,7 @@ Outputs:
 - `multiomics_report.md`: readable report explaining inputs, candidate priorities, figure plan, limitations, and next analyses.
 - `multiomics_mapping_issues.csv`: soft warnings for missing p/FDR/log2FC/omics columns.
 - `multiomics_summary.txt`, `multiomics_method_notes.txt`, and `multiomics_integration_parameters.txt`.
+- `multiomics_figure_manifest.csv` plus PNG/PDF figures for feature priority, feature evidence heatmap, log2FC concordance, pathway priority, pathway evidence heatmap, and pathway concordance when their source tables contain data.
 
 ### query_reactome
 
@@ -396,6 +861,8 @@ Args:
   "fallback_local": true
 }
 ```
+
+When `metadata_file` is supplied and `conditions` is omitted, the executor maps metadata sample identifiers to expression-matrix column names and builds groups from the metadata group column. Explicit column names take precedence; otherwise suitable sample and group columns are inferred and recorded. At least two non-empty matched groups are required. A file bound as `validation` must not be used for this purpose.
 
 For a file, use `file_path`, optional `sheet_name`/`table_name`/`table_index`, and optional `gene_col`. The tool writes the raw official response, a flat CSV result, and a readable query summary. The Analysis Service token is retained in the result and summary so a later `mode=token` call can continue the query. If the API is unavailable and `fallback_local=true`, only the bundled Homo sapiens Reactome GMT can be used. The fallback reports stable IDs and exact gene-membership overlaps and deliberately leaves p-value/FDR empty.
 
@@ -496,6 +963,10 @@ For `plot_type=omics_correlation`, common arguments are `x_col`, `y_col`, `pair_
 
 For `plot_type=multiomics_evidence_heatmap`, common arguments are `feature_col`, `label_col`, `top_n`, `show_values`, `cluster_rows`, `value_suffix`, `title_fontsize`, `label_fontsize`, and `tick_fontsize`. Prefer `last_multiomics_evidence_matrix` or AI `multiomics_evidence_matrix.csv` when available. This plot gives a candidate-by-omics overview: cell color is log2FC, `*` means significant/candidate evidence for that omics layer, and blank cells mean missing or unmapped evidence.
 
+For `plot_type=gene_clustered_bubble_matrix`, `pathway_clustered_bubble_matrix`, or the generic `multi_dataset_clustered_bubble_matrix`, supply a long table with one entity-dataset row. Common arguments are `label_col`, `dataset_col`, `effect_col`, `significance_col`, `significant_col`, `annotation_col`, `dataset_order`, `top_n`, `significance_threshold`, `significance_operator`, `cluster_rows`, `cluster_method`, `cluster_metric`, `color_limit`, and `cmap`. The gene form normally reads `last_multiomics_intersection_feature_members` and maps log2FC to a zero-centered blue-white-red scale; bubble area maps to `-log10(pvalue)`. The pathway form normally reads `last_multiomics_intersection_pathway_members`, maps GSEA NES to color, and maps `-log10(padj/FDR)` to bubble area. Missing cells stay blank and non-significant observations remain small/faint unless disabled. Every run exports normalized long data, displayed rows, dendrogram row order, the displayed effect matrix, and a render manifest. For a four-result-table request asking for gene and pathway figures separately, reuse each validated same-dataset `Pathway_Analysis/kegg_gsea_result_data.csv` when it exists; otherwise run an independent complete-table KEGG GSEA step for that dataset. Do not reuse an ORA result as signed pathway direction.
+
+For `plot_type=gene_pathway_interaction_network`, use one of two explicit modes. Generic mapping mode accepts a long mapping table in `file_path`, auto-detects gene and pathway columns, and optionally accepts `gene_col`, `pathway_col`, `dataset_col`, `effect_col`, and `significance_col`. Multi-dataset KEGG mode accepts equal-length ordered `dataset_labels`, `gsea_files`, and `de_files`; `file_path` can be a selected-pathway/intersection matrix defining the retained pathways. Apply `fdr_threshold` to pathway FDR and same-dataset gene FDR/padj, and use `key_gene_top_n` for the number of readable central key-gene labels. Rank central genes by dataset support count first: genes supported by both datasets precede genes supported by only one dataset; then break ties by pathway degree and absolute mean log2FC. The output is a bipartite gene-to-pathway network, not a gene-disease, pathway-pathway, or physical PPI network. It exports PNG/PDF/SVG plus `gene_pathway_dataset_evidence.csv`, `gene_pathway_edges.csv`, `gene_pathway_nodes.csv`, `pathway_gene_selection_audit.csv`, and `top_key_genes.csv`.
+
 For `plot_type=multiomics_priority_plot`, common arguments are `feature_col`, `score_col`, `candidate_count_col`, `significant_count_col`, `priority_col`, `direction_col`, `top_n`, `sort_by`, `color_by`, `show_counts`, and `show_score_labels`. Prefer `last_multiomics_candidates` or AI `multiomics_integrated_candidates.csv`. This plot ranks candidates for follow-up: bubble size shows candidate omics count, ring width shows significant omics count, color shows priority class or direction consistency, and C/S labels show candidate/significant support counts.
 
 For `plot_type=bubble`, `pathway`, pathway-level `ridge`, `up_down_pathway`, `chord_diagram`, `network_pathway`, or `chord_chart`, pass `pathway_filter: ["cell cycle", "apoptosis"]` to draw one or multiple matching pathways before Top N selection. `pathway_match` can be `contains` (default, case-insensitive related-name matching) or `exact`. Targeted bubble plots retain requested rows above the FDR threshold by default; set `include_nonsignificant_targets=false` to enforce it.
@@ -507,6 +978,9 @@ Supported `plot_type` values:
 - pca
 - omics_correlation
 - multiomics_evidence_heatmap
+- multi_dataset_clustered_bubble_matrix
+- gene_clustered_bubble_matrix
+- pathway_clustered_bubble_matrix
 - multiomics_priority_plot
 - venn
 - upset
@@ -515,6 +989,7 @@ Supported `plot_type` values:
 - pvalue_ridge
 - network
 - functional_evidence_network
+- gene_pathway_interaction_network
 - four_method_hub_network
 - functional_gene_network
 - pathway
@@ -527,12 +1002,38 @@ Supported `plot_type` values:
 - pie
 - line
 - bar
+- multiomics_pathway_state_marker_matrix
+- multiomics_state_trajectory
+- protein_acetylation_logfc_scatter_male
+- protein_acetylation_logfc_scatter_female
+- protein_acetylation_logfc_scatter_sex_panels
+- sirt3_sirt4_timecourse_with_significance
+- nad_nadh_ratio_timecourse
+- common_direction_metabolome_transcriptome_scatter
+- common_direction_proteome_acetylome_scatter
+- ptmsea_enrichment_bubble_matrix
+- multi_tissue_differential_gene_upset
+- assay_tissue_differential_analyte_matrix
 
 For PCA Plot, use Data Matrix Analysis `Visualization_Plotting/Expression_QC/PCA_Plot/pca_plot_data.csv` when available and include `pc_x`, `pc_y`, `group_col`, and `sample_col` only when the defaults (`PC1`, `PC2`, `group`, `sample`) are not correct. For Omics Correlation Plot, use pair tables with `log2fc_x`, `log2fc_y`, and `omics_pair`, or standardized rows with `feature_key`, `omics_type`, and `log2fc`; it saves `omics_correlation_summary.csv` when generated by the Agent. For line and bar charts, include `x_col`, `y_col`, and optionally `group_col`. For pie charts, use the first two columns unless the user names category and value columns. For expression heatmap, box, and violin plots, include `conditions` when group assignments are needed. Box and violin plots write the selected gene's padj inside the figure: they prefer an existing padj/FDR value, then a sibling ranked-features cache file, and otherwise calculate a grouped test followed by BH correction; `padj_fontsize` controls that annotation. For pathway, up_down_pathway, chord_diagram, network_pathway, and chord_chart, use a GMT file or a `gene_name,pathway` mapping table.
 
 Outputs:
 
 - image files in the requested formats, usually PNG/PDF/SVG. PDF exports from editable single figures should keep a same-stem internal `.mplfig` companion when generated through the GUI save path, so Figure Composer can later import the PDF with recognizable draggable/hideable legends.
+
+#### Deterministic Arial specialized plots
+
+These stable indices describe reusable chart functions and required data semantics. Do not use a paper Figure/Supplement number as `plot_type`, and do not route these types to `create_custom_plot_template`. They validate plot-ready columns, use Arial, preserve table statistics, export requested PNG/PDF/SVG files, and write displayed/audit rows as CSV. Paper panel numbers may be retained only as provenance or an optional display annotation.
+
+- `multiomics_pathway_state_marker_matrix`: primary columns `pathway_name,omics,state`; `secondary_file` must contain `term_name` for the selected pathway order.
+- `multiomics_state_trajectory`: columns `ome,path,non_null_path,state_1w,state_2w,state_4w,state_8w`; displays the top five complete non-null trajectories and the fixed assay legend order.
+- `protein_acetylation_logfc_scatter_male` and `protein_acetylation_logfc_scatter_female`: columns `protein_class,protein_log2fc,acetyl_log2fc`. `protein_acetylation_logfc_scatter_sex_panels` uses the male table as `file_path` and the female table as `secondary_file`.
+- `sirt3_sirt4_timecourse_with_significance`: columns `gene,sex,timepoint,mean_log2_change,se,significance`; stars are read from the table and remain centered on their measured point.
+- `nad_nadh_ratio_timecourse`: columns `sex,group,mean,sd`; draws mean ± SD in Control, 1w, 2w, 4w, 8w order.
+- `common_direction_metabolome_transcriptome_scatter` and `common_direction_proteome_acetylome_scatter`: columns `NES_x,NES_y,direction_pair`; display only common-up red and common-down blue points on -2..2 axes and export the retained points plus Spearman summary.
+- `ptmsea_enrichment_bubble_matrix`: columns `group,label,tissue,contrast,nes,adjusted_p`; clusters rows within the configured groups and draws the PTM-SEA bubble matrix with annotation strips and dendrograms.
+- `multi_tissue_differential_gene_upset`: columns `pattern,count`; keeps the top 40 intersections and can force configured biologically important intersections when present.
+- `assay_tissue_differential_analyte_matrix`: exactly 81 unique `assay,tissue` rows with `regulated_count,differential_proportion,cell_status`, where `cell_status=independently_recomputed`; unavailable assay/tissue cells remain blank.
 
 ### compose_figure_panels
 
@@ -557,7 +1058,7 @@ Outputs:
 
 ### run_pathway_enrichment
 
-Purpose: run Gene Set Enrichment GSEA or GSVA/ssGSEA from a differential expression result table. The execution path delegates to the same `run_gsea_analysis` or `run_gsva_analysis` implementation used by the Gene Set Enrichment page.
+Purpose: run ORA, Gene Set Enrichment GSEA, or GSVA/ssGSEA from a differential expression result table. The execution path delegates to the same implementations used by the Gene Set Enrichment page.
 
 Use this tool when the user asks for GSEA, GSVA/ssGSEA, pathway enrichment, 通路富集, 富集分析, or asks the Agent to calculate enrichment from a differential expression result.
 
@@ -576,6 +1077,13 @@ Args:
   "log2fc_col": "optional log2fc column name",
   "padj_col": "padj",
   "pvalue_col": "pvalue",
+  "apply_gene_filter": true,
+  "significance_type": "padj",
+  "significance_col": "padj",
+  "significance_threshold": 0.05,
+  "abs_log2fc_threshold": 1.0,
+  "direction": "separate",
+  "background_file": "optional experiment-wide tested-gene table",
   "permutation_num": 1000,
   "weight": 1.0,
   "min_size": 15,
@@ -589,6 +1097,15 @@ Args:
   "pathway_match": "contains",
   "plot_types": ["bubble", "ridge"],
   "include_nonsignificant_targets": true,
+  "redundancy_method": "none",
+  "redundancy_scope": "significant",
+  "redundancy_similarity_cutoff": 0.7,
+  "redundancy_gene_basis": "auto",
+  "redundancy_jaccard_cutoff": 0.25,
+  "redundancy_overlap_cutoff": 0.5,
+  "redundancy_min_shared_genes": 3,
+  "redundancy_group_by_direction": true,
+  "redundancy_use_for_plots": true,
   "title": "GSEA Enrichment Bubble Plot",
   "output_subdir": "optional output subfolder"
 }
@@ -603,10 +1120,13 @@ Input rules:
 - Use `output_subdir` when running KEGG and GO enrichment in the same task; otherwise both analyses use the same standard GSEA filenames.
 - Run GSEA and ORA as separate `run_pathway_enrichment` steps rather than `method: "both"` when the user requests separate result folders or exact method-specific thresholds. `gsva` runs the page's `run_gsva_analysis` implementation with ssGSEA mode.
 - GSEA parameters are explicit: `permutation_num`, `weight`, `min_size`, `max_size`, `seed`, and `threads`. GO-BP, GO-CC, GO-MF, and KEGG each run in a disposable process, while all GSEApy reports, rankings, GMT files, aliases, and the requested running-score figures remain on disk.
-- ORA uses all valid genes from the complete statistical table as its default background. Set `padj_threshold`, `abs_log2fc_threshold`, `direction`, `min_size`, `max_size`, and `fdr_threshold`; use `direction: "separate"` for independent up/down results.
+- ORA does not require adjusted-P-significant genes. With `apply_gene_filter=true`, choose either raw P or adjusted P/FDR through `significance_type`/`significance_col`, set `significance_threshold`, and optionally set `abs_log2fc_threshold`; all valid genes from the complete table are the default background. With `apply_gene_filter=false`, P/FDR and effect thresholds are ignored and every input row is treated as foreground. For `direction: "all"`, supply a larger experiment-wide `background_file`; foreground and background must not be identical. Use `direction: "separate"` only when signed log2FC values are available and independent up/down ORA is intended.
 - `threshold_metric` controls the filtered/significant subset. GSEA supports `fdr_le`, `pval_le`, `fwerp_le`, `abs_nes_ge`, `nes_ge`, `nes_le`, and `hits_ge`; GSVA supports `fdr_le`, `pval_le`, `abs_gsva_score_ge`, `gsva_score_ge`, `gsva_score_le`, and `hits_ge`.
 - When the user names a pathway such as `cell cycle`, pass it in `target_pathways` and select `bubble`, `ridge`, or both in `plot_types`. The default `contains` match is case-insensitive and also matches labels such as `KEGG_CELL_CYCLE` and `Mitotic cell cycle`; use `exact` only when requested.
 - Targeted plots retain explicitly requested pathway rows by default even when they exceed the FDR display threshold. The original FDR remains in the matched table and figure color scale; set `include_nonsignificant_targets=false` to require the threshold.
+- Pathway redundancy reduction is optional and is never inferred for an ordinary enrichment request. Its default is `redundancy_method: "none"`, which preserves the existing result and plotting path. Use `auto` only when the user explicitly asks to simplify/remove redundant pathways; it selects Wang semantic similarity for GO and gene overlap for KEGG, Reactome, or custom collections.
+- Explicit `wang` requires GO IDs and uses a strict similarity-greater-than cutoff (default 0.7). Explicit `gene_overlap` defaults to at least three shared genes plus Jaccard >= 0.25 or Overlap coefficient >= 0.5. GSEA uses leading-edge genes and ORA uses foreground hit genes when `redundancy_gene_basis` is `auto`.
+- Optional reduction never overwrites raw enrichment statistics. Positive/negative GSEA and up/down ORA results remain in separate groups by default.
 
 Outputs:
 
@@ -626,13 +1146,100 @@ Outputs:
 - ora_all_results.csv and ora_all_results.xlsx for ORA
 - ora_background_genes.csv plus separate foreground files for ORA
 - per-collection `*_worker_status.json`, stdout, and stderr logs for process diagnostics
+- when optional reduction is explicitly enabled: `gsea_simplified_pathways.csv`, `ora_simplified_pathways.csv`, or `gsva_simplified_pathways.csv`, plus `pathway_redundancy_edges.csv`, `pathway_redundancy_clusters.csv`, `pathway_redundancy_parameters.json`, and `pathway_redundancy_summary.txt`
 
 Only software-supported chart outputs, such as the Agent-created PCA/Omics Correlation/Multi-Omics Evidence Heatmap/Venn/UpSet/bubble/ridge/volcano plots, should be returned as image results. Native pathway running-score images written internally by the GSEA engine are not Scientific Visualization chart types and should not be listed or previewed as Agent figure outputs.
+
+### run_pathway_crosstalk
+
+Purpose: calculate an auditable cross-dataset pathway-evidence score from two
+or more GSEA result tables, optionally paired with their same-dataset
+differential-expression tables. The entry point is the AI Assistant page.
+
+```json
+{
+  "dataset_definitions": [
+    {"label": "GSE31210", "gsea_file": "312_gsea.csv", "de_file": "312_de.csv"},
+    {"label": "CPTAC", "gsea_file": "cptac_gsea.csv", "de_file": "cptac_de.csv"},
+    {"label": "TCGA", "gsea_file": "tcga_gsea.csv", "de_file": "tcga_de.csv"}
+  ],
+  "pathway_selection_file": "optional_common_pathways.csv",
+  "pathway_fdr_threshold": 0.05,
+  "gene_significance_mode": "adjusted",
+  "gene_significance_threshold": 0.05,
+  "min_dataset_support": 3,
+  "min_common_pathways": 2,
+  "epsilon": 1e-10
+}
+```
+
+The tool first retains significant GSEA pathways and their leading-edge genes.
+With gene filtering enabled, each gene must also pass the selected raw-P or
+adjusted-P threshold in its matching differential table; set
+`gene_significance_mode="none"` to use leading-edge membership alone. A
+gene-pathway pair must occur in at least `min_dataset_support` independent
+datasets, and a reported gene must enter at least `min_common_pathways` such
+eligible pathways.
+
+The gene score is
+`sum[-log10(pathway_fdr + epsilon)]` across unique
+gene-pathway-dataset evidence rows. It is a repeated enrichment-evidence
+priority score, not proof of causal crosstalk, regulatory direction, or physical
+interaction. Direction-consistency and mean log2FC fields are descriptive.
+
+Outputs are `pathway_crosstalk_gene_scores.csv`,
+`pathway_crosstalk_gene_pathway_pairs.csv`,
+`pathway_crosstalk_dataset_evidence.csv`,
+`pathway_crosstalk_pathway_summary.csv`, and parameter JSON/TXT; optional Excel
+contains the same four sheets. A prebuilt evidence table can be supplied instead
+when the user intentionally performs intermediate assembly outside G2D.
+
+### run_metabolite_msea
+
+Purpose: run metabolite-set over-representation analysis independently from a complete metabolomics differential table, with all successfully mapped tested metabolites as the experiment background. The tool does not generate figures and also writes a compound-level ranked table plus GMT for a separate metabolite GSEA step.
+
+Core args:
+
+```json
+{
+  "file_path": "complete metabolomics differential table",
+  "feature_col": "feature_id",
+  "log2fc_col": "log2fc",
+  "padj_col": "padj",
+  "mapping_file": "optional feature/RefMet/KEGG Compound annotation CSV",
+  "species": "Rat",
+  "auto_query_names": true,
+  "padj_threshold": 0.05,
+  "abs_log2fc_threshold": 1.0,
+  "direction": "separate",
+  "min_size": 2,
+  "max_size": 500,
+  "fdr_threshold": 0.05,
+  "output_subdir": "metabolome/MSEA"
+}
+```
+
+Outputs include `metabolite_mapping_audit.csv`, `metabolite_msea_mapped_statistics.csv`, `metabolite_kegg_pathways.gmt`, `msea_all_results.csv`, `msea_significant_results.csv`, and `msea_parameters.json`. The mapping audit quantifies unmatched measured features; unresolved names are retained and are never assigned an ambiguous KEGG Compound ID.
+
+For a separately saved metabolite GSEA, follow MSEA with `run_pathway_enrichment` using `file_path: "last_metabolite_msea_mapped_statistics"`, `gmt_file: "last_metabolite_msea_gmt"`, `gene_col: "compound_id"`, `rank_col: "log2fc"`, `method: "gsea"`, and a distinct `output_subdir`. Do not call `run_pathway_enrichment` with `method: "msea"`.
+
+### On-demand Multi-Omics Figures
+
+These charts use the same implementation as Scientific Visualization > Multi-Omics Figures. They are generated only when the user explicitly requests them; `integrate_multiomics_results` does not add all twelve to every run.
+
+- Stable `plot_type` values: `feature_signal_burden`, `pathway_overlap_upset`, `pathway_omics_enrichment_matrix`, `group_state_comparison`, `group_effect_correlation`, `top_group_divergent_features`, `group_response_composition`, `pathway_significance_map`, `cross_omics_evidence_flow`, `pathway_similarity_network`, `leading_edge_group_heatmap`, and `cross_layer_nes_profiles`.
+- For pairwise group charts, pass `group_a` and `group_b`. Preferred long input columns are `layer`/`omics_type`, `group`, `feature_id`, and `effect`/`log2fc` or `state`. Three or more groups are supported by selecting one pair per requested figure. `group_state_comparison` supports `comparison_mode=time_course`, `trajectory_cluster`, and `cyclic`. All longitudinal modes require `feature_id`, `time_col`, ordered `time_order`, and either `state_col` or `state_source=derive` with `effect_col`, an explicit `significance_col`, `significance_threshold`, and `abs_log2fc_threshold`. `trajectory_cluster` additionally requires `stratify_col` and exactly two ordered `strata`; it ranks distinct complete joint-state sequences with `top_n` (default 5) and exports the exact features in each cluster. Use `time_course` for adjacent-flow summaries and reserve `cyclic` for genuine repeating phases.
+- `pathway_overlap_upset` requires the intersections table as `file_path` and the set-size table as `secondary_file`.
+- `pathway_similarity_network` requires the pathway node table as `file_path` and the pathway edge table as `secondary_file`.
+- Earlier male/female wide tables remain compatible, but new plans should use neutral group names and the long schema.
+- Supported output formats are PNG, PDF, and SVG. The Agent records primary/secondary inputs, groups, thresholds, top N, seed, style settings, and output files in the plot parameter record.
+- The GUI and Agent share per-element styling. `element_colors` accepts the keys exposed by the selected chart, such as `omics_transcriptome`, `state_up`, `group_a`, `consistency_mixed`, `network_edge`, or `diverging_high`. Common controls are `title_fontsize`, `label_fontsize`, `tick_fontsize`, `legend_fontsize`, `point_scale`, `line_width_scale`, `opacity`, `show_grid`, `figure_width`, and `figure_height`. A zero figure dimension keeps that chart's automatic size.
 
 ### Venn Plot agent support
 
 - Supported `plot_type` aliases: `venn`, `venn_plot`, and `venn_diagram`.
 - Use Venn Plot to compare candidate feature sets such as RNA DEGs, protein DEPs, metabolite candidates, pathway hits, or manually curated lists. The tool auto-detects all non-empty sets.
+- For exact file/column/condition requests, pass `set_definitions`; every definition creates one independent named set from one file or worksheet. It supports `element_col`, row-level `filters`, `filter_logic`, `group_col`/`group_value`, `include_elements`, `exclude_elements`, case normalization, and multi-value cells. This path writes `venn_set_input.csv`, `venn_set_members.csv`, `venn_set_filter_audit.csv`, and a readable filter-parameter record before drawing.
 - Accepted input formats are wide set columns (`set_cols`), or a long membership table with `item_col` and `group_col`.
 - Optional settings include `set_names`, `show_percent`, `show_zero_labels`, `show_legend`, `uppercase`, `colors`, and `max_intersections`.
 - When the Agent generates a Venn Plot, it should also return `venn_region_members.csv`, which lists the exact members behind each unique or overlapping region.
@@ -641,6 +1248,21 @@ Only software-supported chart outputs, such as the Agent-created PCA/Omics Corre
 - Prefer Data Matrix Analysis `Visualization_Plotting/Set_Enrichment/Venn_Plot/venn_plot_data.csv` as a ready wide-table input when it exists. The GUI auto-detects all non-empty sets and only asks users to edit set display names after loading. Use `Visualization_Plotting/Set_Enrichment/Venn_Plot/venn_members.csv` to explain or audit the exact feature names behind each set.
 - Use `Visualization_Plotting/Multi_Omics/Multi_Omics_Priority_Plot/multiomics_priority_plot_data.csv` to prioritize features jointly supported by more than one omics type before drawing Venn, Network, Pathway, Box, or Violin follow-up figures.
 
+Example: three independently filtered files, preserving file identity even when all are transcriptome comparisons:
+
+```json
+{
+  "plot_type": "venn",
+  "set_definitions": [
+    {"set_name": "Treatment_A", "file_path": "A.csv", "element_col": "gene_name", "filters": [{"column": "pvalue", "operator": "<", "value": 0.05}]},
+    {"set_name": "Treatment_B", "file_path": "B.csv", "element_col": "gene_name", "filters": [{"column": "padj", "operator": "<=", "value": 0.05}]},
+    {"set_name": "Treatment_C", "file_path": "C.csv", "element_col": "gene_name", "filters": [{"column": "log2fc", "operator": "abs>=", "value": 1.0}]}
+  ],
+  "case_mode": "upper",
+  "export_formats": ["pdf"]
+}
+```
+
 ### UpSet Plot agent support
 
 - Supported `plot_type` aliases: `upset`, `upset_plot`, and `upset_diagram`.
@@ -648,6 +1270,7 @@ Only software-supported chart outputs, such as the Agent-created PCA/Omics Corre
 - Use the colored UpSet style for publication-ready outputs: set-size bars and active dots can follow per-set palette colors, while intersection bars can reflect the participating sets.
 - The figure separates set-size bars, set labels, and the membership matrix, so long omics/set names stay readable; exported intersection CSV files keep the full original set names and member lists.
 - Accepted input formats are precomputed intersections (`set_signature` plus `intersection_size`), wide set columns (`set_cols`), or a long membership table with `item_col` and `group_col`.
+- `set_definitions`, `file_paths`, common/per-file filters, and explicit element whitelists use the same auditable set-construction path as Venn. Reuse the identical definitions in a second `plot_type=upset` step when the user requests both figures.
 - Optional settings include `mode`, `signature_col`, `size_col`, `label_col`, `top_n`, `max_sets`, `sort_by`, `uppercase`, `show_counts`, `bar_color`, `set_size_color`, and `dot_color`.
 - Prefer Data Matrix Analysis `Visualization_Plotting/Set_Enrichment/UpSet_Plot/upset_plot_data.csv` or AI `multiomics_upset_intersections.csv` when they exist. Raw/AI feature-set files can also be loaded as wide set tables.
 - When the Agent generates an UpSet Plot, it should also return `upset_intersections.csv`, which lists the set signature, intersection size, and member names behind each bar.
@@ -669,6 +1292,7 @@ Only software-supported chart outputs, such as the Agent-created PCA/Omics Corre
 - Preferred input is AI `multiomics_evidence_matrix.csv`; when it exists in state, use `last_multiomics_evidence_matrix`.
 - Explain the plot as an evidence overview, not a statistical test: rows are candidates, columns are omics layers, cell color is log2FC, `*` marks significant/candidate layer evidence, and blank cells flag absent mapping or missing log2FC.
 - For the pathway version, use `plot_type=pathway_evidence_heatmap` with `multiomics_pathway_evidence_matrix.csv` or state key `last_multiomics_pathway_evidence_matrix`. By default, rows are pathways and color is the mean log2FC of unique mapped candidates within each omics layer: red is positive, blue is negative, and white is zero. Pass `value_suffix=_evidence_score` only when an explicit non-directional evidence-percentile heatmap is requested.
+- For an exact dataset intersection, use `intersection_mode=all` (or `at_least_k` with `intersection_min_datasets`), set the membership basis explicitly, and plot `last_multiomics_intersection_evidence_matrix` or `last_multiomics_intersection_pathway_matrix`. Dataset labels, not `omics_type`, define columns. Pathway intersection tables with `*_NES` columns are signed GSEA direction matrices; the plot centers NES at zero with positive red and negative blue. Always return the paired selection/member audits so every included and excluded row is reproducible.
 
 ### Multi-Omics Priority Plot agent support
 
@@ -682,7 +1306,8 @@ Only software-supported chart outputs, such as the Agent-created PCA/Omics Corre
 
 - `plot_type=network` or `network_chart`: gene-disease association network using `gene`, `disease`, and optional `score`. The Agent accepts the same current styling controls as the page, including `gene_color`, `disease_color`, `dg_edge_color`, `gg_edge_color`, `gene_node_size`, `disease_node_size`, `edge_width`, `node_label_fontsize`, `title_fontsize`, `legend_fontsize`, `legend_marker_size`, `side_text_fontsize`, `disease_label_fontsize`, and `legend_spacing`.
 - `plot_type=functional_evidence_network`, `evidence_network`, `genemania_network`, or `functional_relation_network`: GeneMANIA-style functional evidence network. Accepted edge columns include `source`/`target`, `gene1`/`gene2`, `node1`/`node2`, or `gene`/`pathway`; optional edge color columns include `evidence_type`, `network_type`, `interaction`, `relation`, `edge_type`, or `function`. The figure colors edges by evidence/function type and can color nodes by `source_function`, `target_function`, `source_category`, or `target_category`. Output tables include `functional_evidence_network_nodes.csv`, `functional_evidence_network_edges.csv`, and `functional_evidence_network_edge_summary.csv`. Optional name leader-line controls are `show_label_connectors` and `label_connector_color`; the default line color is `#8C98A4`, separate from biological edge colors.
-- `plot_type=four_method_hub_network`, `four_method_network`, `cytohubba_network`, or `hub_method_network`: paper-style hub gene panel based on Degree, EPC, MCC, and MNC. It writes `four_method_hub_method_scores.csv`, `four_method_hub_gene_classes.csv`, and `four_method_hub_network_edges.csv`. EPC is a deterministic local approximation when Cytoscape is not being run. Optional name leader-line controls are `show_label_connectors` and `label_connector_color`; the default line color is `#8C98A4`, separate from network edges.
+- `plot_type=gene_pathway_interaction_network`, `kegg_gene_pathway_interaction_network`, or `shared_pathway_gene_network`: bipartite gene-to-pathway membership/enrichment network. Generic mode reads a gene/pathway mapping table. Multi-dataset KEGG mode reads ordered GSEA and matching differential-expression files, filters pathway and same-dataset gene evidence by FDR, and retains significant leading-edge gene memberships. Genes are circles colored by mean log2FC when present; pathways are square nodes; edge colors summarize dataset support; Top key genes receive a central organic layout and black name connectors. This is functional pathway evidence, not physical PPI.
+- `plot_type=four_method_hub_network`, `four_method_network`, `cytohubba_network`, or `hub_method_network`: PPI-based hub gene panel using Degree, EPC, MCC, and MNC. Use `ppi_query="auto"` so valid supplied gene/protein edges are preserved while gene/protein lists, gene-pathway memberships, and feature-to-omics/status tables are mapped and queried through STRING before scoring. PPI controls are `gene_col`, `ppi_species` (Human/Mouse/Rat or taxid), `ppi_required_score` (0-1000, default 400), `ppi_network_type` (`physical` by default or `functional`), `ppi_add_nodes` (default 0), optional `ppi_api_base`, `ppi_large_list_mode` (`auto`, `api`, or `bulk`), `ppi_max_online_identifiers` (default 2000), `ppi_max_network_nodes` (default 30000), `ppi_max_network_edges` (default 500000), `four_method_score_all_nodes` (default true), and `four_method_layout_version` (`expanded_v2`). `ppi_max_identifiers` is retained only as a backward-compatible optional guard and defaults to 0, meaning no gene-count cap. Auto mode uses the versioned API for smaller lists and versioned public STRING protein-info/interaction files for larger lists; bulk mapping and network filtering remain local, so the submitted identifiers are not sent to STRING. Bulk parsing stops immediately with stable `NETWORK_NODE_LIMIT_EXCEEDED` or `NETWORK_EDGE_LIMIT_EXCEEDED` errors if the observed topology exceeds its configured guard; zero explicitly disables a guard. Bulk mode requires `ppi_add_nodes=0` and exposes the combined score only, not API channel-component scores. GUI and Agent share the expanded-v2 canvas, spacing, padding, and dense-panel node sizing. It writes the complete network to `four_method_hub_network_edges.csv`, all connected-protein method scores to `four_method_hub_method_scores.csv`, plus `four_method_hub_gene_classes.csv`, `four_method_ppi_proteins.csv`, `four_method_ppi_unmapped_identifiers.csv`, `four_method_ppi_query_metadata.csv`, and `four_method_hub_layout_profile.csv`; figure Top N does not truncate those complete tables. EPC is a deterministic local approximation and large/dense MCC can use a recorded bounded approximation; this path does not execute Cytoscape/cytoHubba. Optional name leader-line controls are `show_label_connectors` and `label_connector_color`.
 - `plot_type=functional_gene_network`, `functional_network`, `hub_network`, or `gene_function_network` remains supported for the older single-panel functional node-category network.
 - Large network figures label the highest-priority nodes first and may hide lower-priority labels to keep the figure readable; hidden labels are announced on the figure and the exported node/score tables keep the complete node list.
 - Optional Cytoscape API settings are `prefer_cytoscape` and `cytoscape_base_url`. Cytoscape is not a required package; the software only calls the local CyREST API when Cytoscape is already running and reachable. If CyREST is unavailable, the built-in high-resolution NetworkX/matplotlib figure is saved.

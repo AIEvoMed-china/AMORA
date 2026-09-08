@@ -80,6 +80,7 @@ def finalize_solver_result(question: str, result: Mapping[str, Any]) -> Dict[str
     limitations.extend(spec["ambiguities"])
     limitations.extend(spec["contradictions"])
     limitations.extend(spec["execution_mismatches"])
+    limitations.extend(spec.get("resource_version_warnings") or [])
     output["limitations"] = list(dict.fromkeys(str(item) for item in limitations if str(item).strip()))
     output["status"] = governed_status
     output["spec_status"] = spec["spec_status"]
@@ -95,7 +96,11 @@ def finalize_solver_result(question: str, result: Mapping[str, Any]) -> Dict[str
             *([] if has_hard_conflict else spec["missing_information"]),
             *([] if has_hard_conflict else spec["ambiguities"]),
         ])),
-        "warnings": list(audit.get("warnings") or []),
+        "warnings": list(dict.fromkeys([
+            *(str(item) for item in (audit.get("warnings") or []) if str(item).strip()),
+            *(str(item) for item in (spec.get("resource_version_warnings") or []) if str(item).strip()),
+        ])),
+        "resource_version_audits": list(spec.get("resource_version_audits") or []),
         "candidate_answer_present": bool(output.get("candidate_answer")),
     }
     return output

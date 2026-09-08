@@ -341,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(collection_parser)
     collection_parser.add_argument("task_root", help="Task collection root directory path.")
     collection_parser.add_argument("--max-tasks", type=int, default=300)
-    collection_parser.add_argument("--max-files-per-task", type=int, default=300)
+    collection_parser.add_argument("--max-files-per-task", type=int, default=2000)
     collection_parser.add_argument("--include-text-preview", action=argparse.BooleanOptionalAction, default=True)
     collection_parser.add_argument("--max-text-chars", type=int, default=2500)
     collection_parser.add_argument("--include-table-profiles", action=argparse.BooleanOptionalAction, default=True)
@@ -353,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(solve_collection_parser)
     solve_collection_parser.add_argument("task_root", help="Task collection root directory path.")
     solve_collection_parser.add_argument("--max-tasks", type=int, default=500)
-    solve_collection_parser.add_argument("--max-files-per-task", type=int, default=300)
+    solve_collection_parser.add_argument("--max-files-per-task", type=int, default=2000)
     solve_collection_parser.set_defaults(func=cmd_solve_collection)
 
     review_keys_parser = subparsers.add_parser("review-answer-keys", help="Review answer_key.json for tasks listed in task_answers.")

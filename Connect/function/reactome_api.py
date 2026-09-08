@@ -218,7 +218,7 @@ class ReactomeClient:
                 read=max(0, int(retries)),
                 status=max(0, int(retries)),
                 backoff_factor=0.5,
-                status_forcelist=(429, 500, 502, 503, 504),
+                status_forcelist=(429, 500, 502, 503, 504, 520),
                 allowed_methods=frozenset({"GET", "POST"}),
                 respect_retry_after_header=True,
                 raise_on_status=False,
@@ -329,7 +329,9 @@ class ReactomeClient:
         if not clean:
             raise ValueError("Reactome analysis requires at least one identifier.")
         endpoint = "identifiers/projection" if project_to_human else "identifiers"
-        url = f"{self.analysis_base_url}/{endpoint}"
+        # Reactome's native-species route currently requires the documented
+        # trailing slash (without it the service returns HTTP 404).
+        url = f"{self.analysis_base_url}/{endpoint}/"
         params = {
             "pageSize": min(500, max(1, int(page_size))),
             "page": max(1, int(page)),
@@ -359,4 +361,47 @@ class ReactomeClient:
             "GET",
             url,
             params={"pageSize": min(500, max(1, int(page_size))), "page": max(1, int(page))},
+        )
+
+    def found_entities_for_pathways(
+        self,
+        token: str,
+        pathway_ids: Iterable[Any],
+        *,
+        resource: str = "TOTAL",
+    ) -> Dict[str, Any]:
+        """Return submitted identifiers found in each requested pathway."""
+        decoded = unquote(str(token or "").strip())
+        if not decoded or len(decoded) > 500 or not re.fullmatch(r"[A-Za-z0-9_+\-/=]+", decoded):
+            raise ValueError("Invalid Reactome analysis token.")
+        pathways: List[str] = []
+        for value in pathway_ids or []:
+            stable_id = str(value or "").strip().upper()
+            if stable_id and stable_id not in pathways:
+                if not re.fullmatch(r"R-[A-Z]{3}-\d+(?:\.\d+)?", stable_id):
+                    raise ValueError(f"Invalid Reactome pathway stable ID: {value}")
+                pathways.append(stable_id)
+        if not pathways:
+            return {"value": [], "Count": 0}
+        url = f"{self.analysis_base_url}/token/{quote(decoded, safe='-_')}/found/all"
+        response = self._request(
+            "POST",
+            url,
+            params={"resource": str(resource or "TOTAL").upper()},
+            data=",".join(pathways).encode("utf-8"),
+            headers={"Content-Type": "text/plain; charset=utf-8", "Accept": "application/json"},
+        )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ReactomeAPIError(
+                f"Reactome returned invalid hit-entity JSON for {url}.", url=url
+            ) from exc
+        if isinstance(payload, list):
+            return {"value": payload, "Count": len(payload)}
+        if isinstance(payload, dict):
+            return payload
+        raise ReactomeAPIError(
+            f"Reactome returned {type(payload).__name__}, expected a JSON array or object.",
+            url=url,
         )

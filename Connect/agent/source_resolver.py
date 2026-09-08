@@ -8,6 +8,7 @@ those responsibilities belong to the next reader-registry stage.
 from __future__ import annotations
 
 import configparser
+import fnmatch
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ OUTPUT_DIR_NAMES = {
     "01_inputs", "02_results", "03_figures", "04_parameters", "05_reports",
     "06_logs", "99_other", "__pycache__", ".git", ".idea", ".vscode",
     ".pytest_cache", ".mypy_cache", "node_modules", "_biomedagent_runs",
+    "tests", "test", "__tests__",
 }
 PATH_KEY_HINTS = {
     "file", "files", "filename", "filenames", "path", "paths", "dir", "directory",
@@ -289,9 +291,31 @@ def _extract_text_references(text: str) -> List[Dict[str, Any]]:
         rf"(?<![\w.-])(?P<path>(?:\.{0,2}[\\/])?[A-Za-z0-9_.()\[\]-]+(?:[\\/][A-Za-z0-9_.()\[\]-]+)+\.(?:{extension_group}))(?![\w])",
         rf"(?<![\w./\\\-\[])(?P<path>[A-Za-z0-9_][A-Za-z0-9_.()\[\]-]*\.(?:{extension_group}))(?![\w\]])",
     )
+    output_heading_pattern = re.compile(
+        r"(?:^|\b)(?:required\s+outputs?|output\s+files?|files?\s+to\s+save|save)\s*[:：]?\s*$|"
+        r"^(?:保存|输出|输出文件|结果文件|必须输出|需要输出)\s*[:：]?\s*$|"
+        r"(?:只有|仅当)?.{0,30}(?:以下|下列).{0,20}(?:文件|结果)"
+        r".{0,30}(?:生成|输出|保存).{0,30}(?:完成|报告)",
+        flags=re.IGNORECASE,
+    )
+    file_only_pattern = re.compile(
+        rf"(?:[-*•]|\d+[.)、])?\s*[`\"']?[^\n`\"']+\."
+        rf"(?:{extension_group})[`\"']?\s*[,，;；]?\s*$",
+        flags=re.IGNORECASE,
+    )
+    output_list_mode = False
     for line_number, line in enumerate(text.splitlines(), 1):
+        stripped_line = line.strip()
+        if output_heading_pattern.search(stripped_line):
+            output_list_mode = True
+        elif stripped_line and output_list_mode and not file_only_pattern.fullmatch(stripped_line):
+            output_list_mode = False
         key_match = re.match(r"\s*[-*]?\s*([\w .-]{2,80}?)\s*[:=]\s*(.+?)\s*$", line)
-        if key_match and _looks_path_like(key_match.group(2), key_match.group(1).strip().replace(" ", "_")):
+        if (
+            key_match
+            and not output_list_mode
+            and _looks_path_like(key_match.group(2), key_match.group(1).strip().replace(" ", "_"))
+        ):
             references.append({
                 "declared_value": key_match.group(2).strip().strip('`"\''),
                 "reference_key": key_match.group(1).strip(),
@@ -303,8 +327,30 @@ def _extract_text_references(text: str) -> List[Dict[str, Any]]:
                 if any(match.start() < end and match.end() > start for start, end in occupied_spans):
                     continue
                 value = match.group("path")
+                normalized_value = value.strip(" `\"'.,，。;；")
+                is_bare_name = not re.search(r"[\\/]", normalized_value)
+                reference_context = re.split(
+                    r"[\n;；。!?！？]", line[:match.start()]
+                )[-1]
+                output_context = re.search(
+                    r"(?:required\s+outputs?|output\s+files?|create|generate|write|save|"
+                    r"produce|return|deliver|final\s+answer|生成|创建|写入|输出|"
+                    r"保存|返回|回传|交付|最终答案)[^\n;]{0,140}$",
+                    reference_context,
+                    flags=re.IGNORECASE,
+                )
+                input_context = re.search(
+                    r"(?:input|source|read|load|from|use|file_path|secondary_file|"
+                    r"输入|数据来源|读取|加载|来自|使用)[^\n;]{0,140}$",
+                    reference_context,
+                    flags=re.IGNORECASE,
+                )
+                if output_list_mode and not input_context:
+                    continue
+                if is_bare_name and output_context and not input_context:
+                    continue
                 references.append({
-                    "declared_value": value.strip(" `\"'.,，。;；"),
+                    "declared_value": normalized_value,
                     "reference_key": "text_reference",
                     "reference_line": line_number,
                 })
@@ -351,7 +397,10 @@ def extract_source_references(file_path: Any, *, max_bytes: int = DEFAULT_MAX_RE
             try:
                 import tomllib
             except ImportError:  # pragma: no cover - Python < 3.11 fallback
-                tomllib = None
+                try:
+                    import tomli as tomllib
+                except ImportError:
+                    tomllib = None
             if tomllib is not None:
                 structured = tomllib.loads(text)
         elif extension in {".ini", ".cfg", ".conf"}:
@@ -408,6 +457,338 @@ def _resolve_declared_reference(value: str, base_dir: Path) -> Tuple[Optional[Pa
     return candidate.resolve(strict=False), None
 
 
+def _selection_sort_key(value: Any) -> List[Any]:
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", str(value).casefold())]
+
+
+def _build_selection_manifest(
+    records: List[Dict[str, Any]],
+    source_selection: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    selection = dict(source_selection or {})
+    scope = str(selection.get("scope") or "auto").strip().casefold()
+    include_patterns = [str(value).strip() for value in selection.get("include_patterns") or [] if str(value).strip()]
+    exclude_patterns = [str(value).strip() for value in selection.get("exclude_patterns") or [] if str(value).strip()]
+    explicit_paths = [str(value).strip() for value in selection.get("explicit_paths") or [] if str(value).strip()]
+    selector = dict(selection.get("selector") or {}) if isinstance(selection.get("selector"), Mapping) else {}
+    enforce_coverage = bool(selection.get("enforce_coverage"))
+
+    candidates = sorted(
+        [
+            record for record in records
+            if record.get("status") == "resolved"
+            and record.get("source_type") == "file"
+            and record.get("inside_authorized_root", True)
+        ],
+        key=lambda item: _selection_sort_key(item.get("resolved_path") or item.get("declared_value") or ""),
+    )
+    direct_directory_roots = [
+        Path(str(record.get("resolved_path") or "")).resolve(strict=False)
+        for record in records
+        if record.get("status") == "resolved"
+        and record.get("source_type") == "directory"
+        and record.get("source_origin") == "direct"
+    ]
+    if scope in {"all", "each", "pattern", "first", "first_n", "range", "index", "indices", "count"} and not bool(selection.get("recursive")) and direct_directory_roots:
+        candidates = [
+            record for record in candidates
+            if record.get("source_origin") == "direct"
+            or any(
+                Path(str(record.get("resolved_path") or "")).resolve(strict=False).parent == root
+                for root in direct_directory_roots
+            )
+        ]
+    selected_ids: List[str] = []
+    missing: List[str] = []
+    ambiguous: List[Dict[str, Any]] = []
+    selected_by: Dict[str, List[str]] = {}
+
+    def record_names(record: Mapping[str, Any]) -> Tuple[str, str]:
+        resolved = str(record.get("resolved_path") or "")
+        normalized = resolved.replace("\\", "/").casefold()
+        return Path(resolved).name.casefold(), normalized
+
+    def unique_path_matches(items: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        """Deduplicate resolver records that point at the same physical path."""
+
+        by_path: Dict[str, Dict[str, Any]] = {}
+        for item in items:
+            record = dict(item)
+            normalized = record_names(record)[1]
+            current = by_path.get(normalized)
+            if current is None or (
+                current.get("source_origin") != "direct"
+                and record.get("source_origin") == "direct"
+            ):
+                by_path[normalized] = record
+        return list(by_path.values())
+
+    def include_record(record: Mapping[str, Any], reason: str) -> None:
+        source_id = str(record.get("source_id") or "")
+        if source_id and source_id not in selected_ids:
+            selected_ids.append(source_id)
+        if source_id:
+            selected_by.setdefault(source_id, []).append(reason)
+
+    if scope == "first":
+        if candidates:
+            include_record(candidates[0], "explicit_first")
+    elif scope == "listed":
+        for declared in explicit_paths:
+            cleaned = declared.strip().strip('`"').strip("'").replace("\\", "/").casefold()
+            declared_name = Path(cleaned).name.casefold()
+            exact_matches = unique_path_matches(
+                record for record in candidates
+                if record_names(record)[1] == cleaned
+            )
+            suffix_matches = unique_path_matches(
+                record for record in candidates
+                if record_names(record)[1].endswith("/" + cleaned)
+            )
+            basename_matches = unique_path_matches(
+                record for record in candidates
+                if record_names(record)[0] == declared_name
+            )
+            # A user-supplied absolute or directory-qualified path is
+            # authoritative. Fall back to basename matching only when no
+            # path-qualified match exists.
+            matches = exact_matches or suffix_matches or basename_matches
+            if len(matches) == 1:
+                include_record(matches[0], f"explicit_path:{declared}")
+            elif not matches:
+                missing.append(declared)
+            else:
+                ambiguous.append({
+                    "declared_value": declared,
+                    "matches": [str(item.get("resolved_path") or "") for item in matches],
+                })
+    elif scope in {"all", "each", "pattern", "first_n", "range", "index", "indices", "count"}:
+        for record in candidates:
+            name, normalized = record_names(record)
+            if include_patterns and not any(
+                fnmatch.fnmatchcase(name, pattern.casefold())
+                or fnmatch.fnmatchcase(normalized, pattern.replace("\\", "/").casefold())
+                for pattern in include_patterns
+            ):
+                continue
+            include_record(record, "include_pattern" if include_patterns else f"explicit_{scope}")
+    else:
+        for record in candidates:
+            if record.get("source_origin") == "direct":
+                include_record(record, "direct_input")
+
+    excluded_ids: List[str] = []
+    if exclude_patterns:
+        for record in candidates:
+            source_id = str(record.get("source_id") or "")
+            if source_id not in selected_ids:
+                continue
+            name, normalized = record_names(record)
+            if any(
+                fnmatch.fnmatchcase(name, pattern.casefold())
+                or fnmatch.fnmatchcase(normalized, pattern.replace("\\", "/").casefold())
+                for pattern in exclude_patterns
+            ):
+                selected_ids.remove(source_id)
+                excluded_ids.append(source_id)
+                selected_by.setdefault(source_id, []).append("exclude_pattern")
+
+    selector_mode = str(selector.get("mode") or "all").strip().casefold()
+    requested_indices: List[int] = []
+    for value in selector.get("indices") or []:
+        try:
+            position = int(value)
+        except (TypeError, ValueError):
+            continue
+        if position >= 1 and position not in requested_indices:
+            requested_indices.append(position)
+    if selector_mode == "first" and not requested_indices:
+        requested_indices = [1]
+    elif selector_mode in {"first_n", "count"} and not requested_indices:
+        try:
+            count = max(1, int(selector.get("count") or 1))
+        except (TypeError, ValueError):
+            count = 1
+        requested_indices = list(range(1, count + 1))
+    elif selector_mode == "range" and not requested_indices:
+        try:
+            start = max(1, int(selector.get("start") or 1))
+            end = max(start, int(selector.get("end") or start))
+            requested_indices = list(range(start, end + 1))
+        except (TypeError, ValueError):
+            requested_indices = []
+
+    out_of_range_indices: List[int] = []
+    if selector_mode in {"first", "first_n", "count", "range", "index", "indices"}:
+        available_ids = list(selected_ids)
+        selected_ids = []
+        for position in requested_indices:
+            if position <= len(available_ids):
+                source_id = available_ids[position - 1]
+                if source_id not in selected_ids:
+                    selected_ids.append(source_id)
+                selected_by.setdefault(source_id, []).append(f"one_based_index:{position}")
+            else:
+                out_of_range_indices.append(position)
+
+    selected_id_set = set(selected_ids)
+    excluded_id_set = set(excluded_ids)
+    for record in records:
+        source_id = str(record.get("source_id") or "")
+        record["selected"] = source_id in selected_id_set
+        record["selected_by"] = selected_by.get(source_id, [])
+        if source_id in excluded_id_set:
+            record["selection_status"] = "excluded_by_user_selector"
+        elif source_id in selected_id_set:
+            record["selection_status"] = "selected"
+        else:
+            record["selection_status"] = "not_selected"
+
+    expected_count = selection.get("expected_count")
+    try:
+        expected_count = int(expected_count) if expected_count not in (None, "") else None
+    except (TypeError, ValueError):
+        expected_count = None
+    selection_complete = not missing and not ambiguous
+    selection_complete = selection_complete and not out_of_range_indices
+    if expected_count is not None:
+        selection_complete = selection_complete and len(selected_ids) == expected_count
+    if enforce_coverage and scope in {"all", "each", "pattern"} and not selected_ids:
+        selection_complete = False
+
+    record_by_id = {
+        str(record.get("source_id") or ""): record for record in candidates
+    }
+
+    return {
+        "scope": scope,
+        "include_patterns": include_patterns,
+        "exclude_patterns": exclude_patterns,
+        "explicit_paths": explicit_paths,
+        "selector": selector,
+        "recursive": bool(selection.get("recursive")),
+        "enforce_coverage": enforce_coverage,
+        "candidate_file_count": len(candidates),
+        "selected_count": len(selected_ids),
+        "selected_source_ids": selected_ids,
+        "selected_paths": [
+            str((record_by_id.get(source_id) or {}).get("resolved_path") or "")
+            for source_id in selected_ids
+            if source_id in record_by_id
+        ],
+        "excluded_source_ids": excluded_ids,
+        "missing_explicit_sources": missing,
+        "ambiguous_explicit_sources": ambiguous,
+        "out_of_range_indices": out_of_range_indices,
+        "selection_assumptions": (
+            ["An unspecified set of N files was resolved as the first N files in natural-sort order."]
+            if selector_mode == "count" else []
+        ),
+        "expected_count": expected_count,
+        "selection_complete": selection_complete,
+    }
+
+
+def _build_binding_manifest(
+    records: List[Dict[str, Any]],
+    source_bindings: Optional[Iterable[Mapping[str, Any]]],
+) -> Dict[str, Any]:
+    """Resolve user-declared source roles to exactly one authorized file."""
+
+    candidates = [
+        record for record in records
+        if record.get("status") == "resolved"
+        and record.get("source_type") == "file"
+        and record.get("inside_authorized_root", True)
+    ]
+    resolved_bindings: List[Dict[str, Any]] = []
+    missing: List[Dict[str, Any]] = []
+    ambiguous: List[Dict[str, Any]] = []
+    optional_unresolved: List[Dict[str, Any]] = []
+
+    def match_binding(binding: Mapping[str, Any]) -> List[Dict[str, Any]]:
+        hint = str(binding.get("source_hint") or "").strip().strip('`"').strip("'")
+        normalized_hint = hint.replace("\\", "/").casefold()
+        hint_name = Path(normalized_hint).name.casefold()
+        exact_matches = [
+            record for record in candidates
+            if str(record.get("resolved_path") or "").replace("\\", "/").casefold() == normalized_hint
+        ]
+        suffix_matches = [
+            record for record in candidates
+            if str(record.get("resolved_path") or "").replace("\\", "/").casefold().endswith("/" + normalized_hint)
+        ]
+        basename_matches = [
+            record for record in candidates
+            if Path(str(record.get("resolved_path") or "")).name.casefold() == hint_name
+        ]
+        matches = exact_matches or suffix_matches or basename_matches
+        unique: Dict[str, Dict[str, Any]] = {}
+        for record in matches:
+            normalized = str(record.get("resolved_path") or "").replace("\\", "/").casefold()
+            current = unique.get(normalized)
+            if current is None or (
+                current.get("source_origin") != "direct"
+                and record.get("source_origin") == "direct"
+            ):
+                unique[normalized] = record
+        return list(unique.values())
+
+    for raw_binding in source_bindings or []:
+        binding = dict(raw_binding)
+        matches = match_binding(binding)
+        if len(matches) == 1:
+            record = matches[0]
+            binding.update({
+                "status": "resolved",
+                "source_id": str(record.get("source_id") or ""),
+                "resolved_path": str(record.get("resolved_path") or ""),
+                "detected_format": str(record.get("detected_format") or "unknown"),
+            })
+            resolved_bindings.append(binding)
+            record.setdefault("source_bindings", []).append({
+                "binding_id": binding.get("binding_id", ""),
+                "role": binding.get("role", "custom"),
+                "purpose": binding.get("purpose", ""),
+                "allowed_operations": list(binding.get("allowed_operations") or []),
+                "exclusive": bool(binding.get("exclusive")),
+            })
+            record.setdefault("declared_roles", [])
+            role = str(binding.get("role") or "custom")
+            if role not in record["declared_roles"]:
+                record["declared_roles"].append(role)
+        elif not matches:
+            binding.update({"status": "missing", "source_id": "", "resolved_path": ""})
+            if binding.get("explicit") or binding.get("exclusive"):
+                missing.append(binding)
+            else:
+                optional_unresolved.append(binding)
+        else:
+            binding.update({
+                "status": "ambiguous",
+                "matches": [str(record.get("resolved_path") or "") for record in matches],
+            })
+            if binding.get("explicit") or binding.get("exclusive"):
+                ambiguous.append(binding)
+            else:
+                optional_unresolved.append(binding)
+
+    bindings = [*resolved_bindings, *missing, *ambiguous, *optional_unresolved]
+    return {
+        "binding_count": len(bindings),
+        "resolved_count": len(resolved_bindings),
+        "missing_count": len(missing),
+        "ambiguous_count": len(ambiguous),
+        "optional_unresolved_count": len(optional_unresolved),
+        "bindings": bindings,
+        "resolved_bindings": resolved_bindings,
+        "missing_bindings": missing,
+        "ambiguous_bindings": ambiguous,
+        "optional_unresolved_bindings": optional_unresolved,
+        "binding_complete": not missing and not ambiguous,
+    }
+
+
 def resolve_input_sources(
     input_files: Any = None,
     *,
@@ -418,6 +799,8 @@ def resolve_input_sources(
     max_reference_files: int = 50,
     max_candidates: int = 1000,
     max_depth: int = 4,
+    source_selection: Optional[Mapping[str, Any]] = None,
+    source_bindings: Optional[Iterable[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Resolve direct, directory-discovered, and manifest-referenced sources."""
 
@@ -542,6 +925,8 @@ def resolve_input_sources(
         add_record(record)
 
     records = [record.to_dict() for record in records_by_id.values()]
+    selection_manifest = _build_selection_manifest(records, source_selection)
+    binding_manifest = _build_binding_manifest(records, source_bindings)
     status_counts: Dict[str, int] = {}
     format_counts: Dict[str, int] = {}
     for record in records:
@@ -562,11 +947,34 @@ def resolve_input_sources(
         limitations.append("Remote references were reported but not downloaded.")
     if unresolved_variables:
         limitations.append("Some references contain unresolved environment/template variables and were not expanded.")
+    if selection_manifest.get("missing_explicit_sources"):
+        limitations.append(
+            f"{len(selection_manifest.get('missing_explicit_sources') or [])} explicitly requested source file(s) were not found."
+        )
+    if selection_manifest.get("ambiguous_explicit_sources"):
+        limitations.append(
+            f"{len(selection_manifest.get('ambiguous_explicit_sources') or [])} explicitly requested source file(s) matched more than one candidate."
+        )
+    if selection_manifest.get("out_of_range_indices"):
+        limitations.append(
+            "Requested one-based file positions are outside the resolved candidate set: "
+            + ", ".join(map(str, selection_manifest.get("out_of_range_indices") or []))
+        )
+    if binding_manifest.get("missing_count"):
+        limitations.append(
+            f"{binding_manifest.get('missing_count')} declared file-role binding(s) could not be resolved."
+        )
+    if binding_manifest.get("ambiguous_count"):
+        limitations.append(
+            f"{binding_manifest.get('ambiguous_count')} declared file-role binding(s) matched multiple files."
+        )
 
     return {
         "schema_version": UNDERSTANDING_SCHEMA_VERSION,
         "authorized_roots": [str(path) for path in roots],
         "sources": records,
+        "selection_manifest": selection_manifest,
+        "binding_manifest": binding_manifest,
         "references": references,
         "summary": {
             "source_count": len(records),

@@ -31,6 +31,17 @@ GeneResolver = Optional[Callable[[str], str]]
 # collection still runs in its own disposable process, but two GUI/Agent jobs
 # cannot overlap and recreate the original virtual-memory spike.
 _ENRICHMENT_SUBPROCESS_LOCK = threading.Lock()
+_ACTIVE_ENRICHMENT_PROCESSES = set()
+_ACTIVE_ENRICHMENT_PROCESSES_LOCK = threading.Lock()
+
+
+def terminate_active_enrichment_workers() -> int:
+    """Force-stop all currently running isolated enrichment children."""
+    with _ACTIVE_ENRICHMENT_PROCESSES_LOCK:
+        pids = list(_ACTIVE_ENRICHMENT_PROCESSES)
+    for pid in pids:
+        _terminate_windows_pid(int(pid))
+    return len(pids)
 
 
 def _atomic_write_json(path: str, payload: Mapping[str, Any]) -> None:
@@ -225,6 +236,8 @@ def _run_isolated_enrichment_job_unlocked(
                 creationflags=creationflags,
                 startupinfo=startupinfo,
             )
+            with _ACTIVE_ENRICHMENT_PROCESSES_LOCK:
+                _ACTIVE_ENRICHMENT_PROCESSES.add(int(process.pid))
             if release_input_callback is not None:
                 release_input_callback()
             last_progress_at = 0.0
@@ -235,6 +248,8 @@ def _run_isolated_enrichment_job_unlocked(
                     worker_pid = int(live_status.get("pid") or worker_pid)
                 except Exception:
                     worker_pid = int(process.pid)
+                with _ACTIVE_ENRICHMENT_PROCESSES_LOCK:
+                    _ACTIVE_ENRICHMENT_PROCESSES.add(int(worker_pid))
                 if cancel_check is not None:
                     try:
                         cancel_check()
@@ -295,6 +310,11 @@ def _run_isolated_enrichment_job_unlocked(
             result = pickle.load(handle)
         return result, status_path
     finally:
+        if process is not None:
+            with _ACTIVE_ENRICHMENT_PROCESSES_LOCK:
+                _ACTIVE_ENRICHMENT_PROCESSES.discard(int(process.pid))
+                if 'worker_pid' in locals():
+                    _ACTIVE_ENRICHMENT_PROCESSES.discard(int(worker_pid))
         if process is not None and process.poll() is None:
             final_status = _read_json_if_available(status_path)
             try:
@@ -717,13 +737,17 @@ def make_gseapy_safe_gene_sets(
 def prepare_ora_inputs(
     data: pd.DataFrame,
     gene_col: str,
-    significance_col: str,
+    significance_col: Optional[str],
     log2fc_col: Optional[str] = None,
     significance_threshold: float = 0.05,
     abs_log2fc_threshold: Optional[float] = 1.0,
     direction: str = "separate",
     background_genes: Optional[Iterable[str]] = None,
     resolver: GeneResolver = None,
+    apply_gene_filter: bool = True,
+    allow_empty_foreground: bool = False,
+    base_mean_col: Optional[str] = None,
+    base_mean_threshold: Optional[float] = None,
 ) -> Tuple[Dict[str, List[str]], List[str], Dict[str, object]]:
     """Derive ORA foreground(s) and experiment-specific background.
 
@@ -734,33 +758,70 @@ def prepare_ora_inputs(
         raise ValueError("ORA requires a non-empty statistical result table.")
     if gene_col not in data.columns:
         raise ValueError(f"ORA gene column was not found: {gene_col}")
-    if significance_col not in data.columns:
-        raise ValueError(f"ORA significance column was not found: {significance_col}")
-    if not 0 <= float(significance_threshold) <= 1:
-        raise ValueError("ORA significance threshold must be between 0 and 1.")
+    apply_gene_filter = bool(apply_gene_filter)
+    if apply_gene_filter:
+        if not significance_col or significance_col not in data.columns:
+            raise ValueError(
+                "ORA gene filtering requires a selected raw P-value or adjusted P/FDR column."
+            )
+        if not 0 <= float(significance_threshold) <= 1:
+            raise ValueError("ORA significance threshold must be between 0 and 1.")
 
-    work = pd.DataFrame({
+    work_values = {
         "gene": data[gene_col].map(lambda value: _clean_gene(value, resolver=resolver)),
-        "significance": pd.to_numeric(data[significance_col], errors="coerce"),
-    })
+    }
+    if apply_gene_filter:
+        work_values["significance"] = pd.to_numeric(
+            data[significance_col], errors="coerce"
+        )
+    else:
+        work_values["significance"] = pd.Series(
+            np.nan, index=data.index, dtype=float
+        )
+    work = pd.DataFrame(work_values)
     if log2fc_col and log2fc_col in data.columns:
         work["log2fc"] = pd.to_numeric(data[log2fc_col], errors="coerce")
     else:
         work["log2fc"] = np.nan
-    work = work[(work["gene"] != "") & work["significance"].notna()].copy()
+    if apply_gene_filter and base_mean_threshold is not None:
+        if not base_mean_col or base_mean_col not in data.columns:
+            raise ValueError("ORA baseMean filtering requires a valid baseMean column.")
+        work["base_mean"] = pd.to_numeric(data[base_mean_col], errors="coerce")
+    work = work[work["gene"] != ""].copy()
+    if apply_gene_filter:
+        work = work[work["significance"].notna()].copy()
 
+    tested_genes = _unique_genes(data[gene_col], resolver=resolver)
+    requested_background_count = None
     if background_genes is None:
-        background = _unique_genes(data[gene_col], resolver=resolver)
+        background = tested_genes
         background_source = "all_valid_genes_in_full_statistical_table"
     else:
-        background = _unique_genes(background_genes, resolver=resolver)
-        background_source = "custom_background"
+        requested_background = _unique_genes(background_genes, resolver=resolver)
+        requested_background_count = len(requested_background)
+        if apply_gene_filter:
+            tested_gene_set = set(tested_genes)
+            background = [gene for gene in requested_background if gene in tested_gene_set]
+            background_source = "custom_background_intersected_with_tested_genes"
+        else:
+            # An already screened foreground list may contain only a small
+            # subset of the experiment.  In no-filter mode the explicit
+            # background is therefore allowed to expand beyond the input rows.
+            background = requested_background
+            background_source = "custom_background_for_unfiltered_foreground"
     background_set = set(background)
     if not background:
         raise ValueError("ORA background is empty after identifier cleaning.")
 
-    selected = work[work["significance"] <= float(significance_threshold)].copy()
-    if abs_log2fc_threshold not in (None, ""):
+    if apply_gene_filter:
+        selected = work[
+            work["significance"] <= float(significance_threshold)
+        ].copy()
+        if base_mean_threshold is not None:
+            selected = selected[selected["base_mean"] > float(base_mean_threshold)].copy()
+    else:
+        selected = work.copy()
+    if apply_gene_filter and abs_log2fc_threshold not in (None, ""):
         if not log2fc_col or log2fc_col not in data.columns:
             raise ValueError("ORA |log2FC| filtering requires a valid log2FC column.")
         abs_threshold = float(abs_log2fc_threshold)
@@ -774,6 +835,12 @@ def prepare_ora_inputs(
     requested_direction = str(direction or "separate").strip().lower()
     if requested_direction not in {"all", "up", "down", "separate"}:
         raise ValueError("ORA direction must be all, up, down, or separate.")
+    if not apply_gene_filter and requested_direction != "all" and (
+        not log2fc_col or log2fc_col not in data.columns
+    ):
+        raise ValueError(
+            "ORA direction splitting without gene filtering requires a valid log2FC column."
+        )
 
     foregrounds: Dict[str, List[str]] = {}
     if requested_direction == "all":
@@ -787,21 +854,42 @@ def prepare_ora_inputs(
         foregrounds["down"] = _unique_genes(selected.loc[selected["log2fc"] < 0, "gene"])
 
     foregrounds = {key: genes for key, genes in foregrounds.items() if genes}
-    if not foregrounds:
-        raise ValueError("No ORA foreground genes remain after applying the selected thresholds.")
+    if (
+        not apply_gene_filter
+        and requested_direction == "all"
+        and foregrounds.get("all")
+        and set(foregrounds["all"]) == background_set
+    ):
+        raise ValueError(
+            "ORA without gene filtering cannot use the same genes as both foreground and background. "
+            "Select a custom background containing the larger experiment-wide tested-gene universe."
+        )
 
     audit = {
         "input_rows": int(len(data)),
         "valid_statistical_rows": int(len(work)),
+        "tested_genes": int(len(tested_genes)),
+        "requested_custom_background_genes": requested_background_count,
         "background_genes": int(len(background)),
         "background_source": background_source,
-        "significance_col": significance_col,
-        "significance_threshold": float(significance_threshold),
+        "apply_gene_filter": apply_gene_filter,
+        "foreground_selection_mode": (
+            "p_or_fdr_and_optional_log2fc_thresholds"
+            if apply_gene_filter else
+            "all_input_rows_without_significance_or_effect_thresholds"
+        ),
+        "significance_col": significance_col or "",
+        "significance_threshold": (
+            float(significance_threshold) if apply_gene_filter else None
+        ),
         "log2fc_col": log2fc_col or "",
         "abs_log2fc_threshold": abs_threshold,
         "direction": requested_direction,
         "foreground_counts": {key: int(len(genes)) for key, genes in foregrounds.items()},
+        "foreground_status": "nonempty" if foregrounds else "empty_after_thresholds",
     }
+    if not foregrounds and not allow_empty_foreground:
+        raise ValueError("No ORA foreground genes remain after applying the selected thresholds.")
     return foregrounds, background, audit
 
 
@@ -812,10 +900,15 @@ def _normalized_gene_sets(
     max_size: int,
 ) -> Dict[str, List[str]]:
     background_set = set(background)
+    # Gene symbols are conventionally case-insensitive.  User mapping files
+    # and GMT releases may differ only in letter case; normalize matching while
+    # retaining the canonical background spelling in output tables.
+    background_lookup = {str(gene).strip().casefold(): gene for gene in background_set}
     normalized: Dict[str, List[str]] = {}
     for term, members in (gene_sets or {}).items():
         cleaned = _unique_genes(members)
-        matched = [gene for gene in cleaned if gene in background_set]
+        matched = [background_lookup[str(gene).strip().casefold()] for gene in cleaned
+                   if str(gene).strip().casefold() in background_lookup]
         if int(min_size) <= len(matched) <= int(max_size):
             normalized[str(term).strip()] = matched
     return normalized
@@ -872,7 +965,10 @@ def run_local_ora(
 
     background = _unique_genes(background_genes)
     background_set = set(background)
-    foreground = [gene for gene in _unique_genes(foreground_genes) if gene in background_set]
+    background_lookup = {str(gene).strip().casefold(): gene for gene in background_set}
+    foreground = [background_lookup[str(gene).strip().casefold()]
+                  for gene in _unique_genes(foreground_genes)
+                  if str(gene).strip().casefold() in background_lookup]
     if not foreground:
         raise ValueError(f"ORA {direction} foreground is empty after background intersection.")
 

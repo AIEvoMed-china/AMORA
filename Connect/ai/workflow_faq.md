@@ -94,11 +94,11 @@ Read `multiomics_report.pdf` or `multiomics_report.txt` before final interpretat
 
 The integration does not silently convert ambiguous IDs. Significant/candidate metabolites are automatically checked against nearby metabolite annotations and then exact-name KEGG Compound/pathway REST queries; resolved rows and unresolved reasons are written separately. Protein UniProt conversion and exact metabolite-to-gene relationships still require curated evidence.
 
-If you already have a mapping table, pass it as `mapping_file=...`. Useful mapping columns include `source_id`, `input_id`, `feature_id`, `uniprot`, `hmdb`, or `kegg_compound` mapped to `canonical_id`, `mapped_feature`, `target_gene`, or `gene_symbol`.
+If you already have a mapping table, pass it as `mapping_file=...`. Useful mapping columns include `source_id`, `input_id`, `feature_id`, `uniprot`, `hmdb`, or `kegg_compound` mapped to `canonical_id`, `mapped_feature`, `target_gene`, or `gene_symbol`. Metabolite/HMDB/KEGG mappings are used as annotations and do not replace the original measured metabolite feature key.
 
 ## How does the Agent choose analysis methods?
 
-For expression matrices, the Agent first decides whether the numeric sample columns look like raw RNA-seq counts or normalized/log-scale values. Raw non-negative integer-like counts default to the same DESeq2 path as Data Matrix Analysis. Normalized/log-scale two-group data default to the simulated limma-style linear model with empirical Bayes moderation. There is no `auto` method in the method list: the resolved concrete method is recorded as `deseq2` or `limma`. Explicit t-test, paired, and non-parametric selections remain available, while multi-group data can use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn. The final method and reason are saved in `pvalue_parameters.txt`.
+For expression matrices, the Agent first decides whether the numeric sample columns look like raw RNA-seq counts or normalized/log-scale values. Raw non-negative integer-like counts default to the same DESeq2 path as Data Matrix Analysis. Normalized/log-scale two-group data use the same feature-wise NaN-aware limma-style core as Data Matrix Analysis: non-finite observations are omitted independently per feature without imputation, and full-rank saturated coefficients are retained for empirical-Bayes prior-only moderation. The result and `pvalue_parameters.txt` record observation counts, residual degrees of freedom, fit status, and the missing-value policy. There is no `auto` method in the method list: the resolved concrete method is recorded as `deseq2` or `limma`. Explicit t-test, paired, and non-parametric selections remain available, while multi-group data can use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn.
 
 For multi-group p-value output, the Agent can extract contrast tables from columns such as `groupA_vs_groupB_log2fc`, `groupA_vs_groupB_pvalue`, and `groupA_vs_groupB_padj`, then plot or enrich those contrast-level results when the required columns are available.
 
@@ -202,9 +202,34 @@ In the AI Agent flow, `query_gene_list` can create `network_graph_data.csv`, and
 
 Use the complete, unfiltered differential expression result with gene names and a continuous ranking statistic such as log2fc; do not use a significant-gene/DEG-only table for GSEA. If a filtered file is selected, the Agent looks for `full_de_file`, the current `last_pvalue_result`, or a sibling `pvalue_result.csv`/all-genes table and stops rather than running GSEA when no complete table is available. Add a GMT pathway file when you want a specific gene set library. The GMT file format is pathway_name, description or stable ID, and then one or more genes separated by tabs. In the AI Agent flow, if no GMT file is supplied, `run_pathway_enrichment` uses the bundled human KEGG gene sets by default and writes the exact GMT file used into the output folder. Set `gene_set_source=Reactome` to use the bundled human Reactome V97 GMT while retaining `R-HSA-*` stable pathway IDs. For GO/Gene Ontology enrichment, set `gene_set_source=GO` or `include_go=true`; the Agent uses the bundled local GO GMT when available, writes `gene_go_mapping.gmt`, and then runs the same Gene Set Enrichment engine on that GMT. If the local GO GMT is unavailable, it falls back to the built-in GO query.
 
+ORA foreground genes do not have to be selected by adjusted P/FDR. On the Gene Set Enrichment page, keep gene filtering enabled and choose either a raw P-value column or an adjusted P/FDR column, then set its threshold and an optional |log2FC| threshold. To analyze an already screened gene list without applying another statistical threshold, disable gene filtering; every input row becomes foreground. If Direction is All, supply a larger experiment-wide custom background because using identical foreground and background genes is not a meaningful over-representation test. The Agent exposes the same behavior through `apply_gene_filter`, `significance_type`/`significance_col`, `significance_threshold`, and `background_file`.
+
 To draw figures for selected pathways, enter one or more names in the `Target Pathways` field of Bubble Plot, Pathway Chart, Ridge Plot, Up-Down Pathway Chart, Chord Diagram, Network Pathway Chart, or Chord Chart. Separate multiple names with commas or semicolons, for example `cell cycle; apoptosis`. The Agent accepts the same selection through `pathway_filter` or `target_pathways` for `generate_visualization_plot`; enrichment runs can generate targeted Bubble/Ridge figures with `target_pathways` and `plot_types`. Matching is case-insensitive and treats underscores, hyphens, and spaces equivalently. All explicitly matched terms are retained even when the overview Top N is smaller; if a Ridge keyword has no `Term`-column match, the page identifies that keyword in a warning.
 
 The Agent should list and preview only software-supported figure outputs, such as PCA, Omics Correlation, Venn, UpSet, functional gene network, bubble, ridge, volcano, heatmap, network, pathway, box, violin, line, bar, pie, chord, and Figure Composer outputs. Internal GSEA engine running-score images are not treated as Scientific Visualization chart types.
+
+## How do I run gene-wise Cox analysis?
+
+In the AI Assistant, provide a normalized gene-by-sample expression table and a
+clinical table whose sample IDs align. Specify the sample, positive survival
+time, and 0/1 event columns. `run_gene_cox_analysis` runs an expression-only
+univariable model by default. Add continuous covariates such as age and
+categorical covariates such as sex or stage, and request `multivariable`, for an
+adjusted model. Results include log-HR/SE, HR and 95% CI, raw P, model-wise
+BH/BY, event/sample counts, and explicit fit failures. For several independent
+cohorts, use cohort definitions; G2D fits each cohort separately and can
+meta-analyze log-HR plus SE without pooling matrices.
+
+## How do I calculate pathway crosstalk evidence?
+
+In the AI Assistant, give `run_pathway_crosstalk` two or more labeled GSEA
+tables and, when gene filtering is enabled, each table's matching differential
+result. Choose the pathway FDR, raw-P/adjusted-P/none gene filter, minimum
+dataset support, and minimum number of eligible common pathways per gene. The
+ranked score is `sum[-log10(pathway FDR + epsilon)]` across unique
+gene-pathway-dataset leading-edge rows. It measures repeated enrichment
+evidence only. Intermediate intersection/master-table assembly may be done
+outside G2D and then supplied as a prebuilt long evidence table.
 
 ## How do I query the current Reactome database?
 
@@ -222,15 +247,21 @@ The input can also be a wide table where each non-empty feature-list column is o
 
 Use Scientific Visualization > Set & Enrichment > UpSet Plot. From Cache, prefer Data Matrix Analysis `Visualization_Plotting/Set_Enrichment/UpSet_Plot/upset_plot_data.csv` or AI `multiomics_upset_intersections.csv` when they exist; after selecting the file, click Load Data on the UpSet file row. These files already contain `set_signature`, `intersection_size`, and feature/member names.
 
+For the twelve Scientific Visualization > Multi-Omics Figures, the Style customization section lists only color elements used by the selected chart. Choose an element such as RNA, Protein, Up state, Group A, mixed direction, network edge, or heatmap positive effect, then click the color button. The same section controls title/axis/tick/legend fonts, point or node scale, line-width scale, opacity, grid visibility, and optional figure width/height. Reset Style restores that chart's defaults without changing its selected input files or analysis thresholds. The Agent exposes the same settings through `element_colors` and the common style parameters.
+
+Group State Comparison has four modes in the same module. Pairwise Groups keeps the original Group A→Group B plot. Time-Course Trajectory summarizes adjacent state flows for matching feature IDs. Graphical Trajectory Clustering (`comparison_mode=trajectory_cluster`) requires exactly two ordered strata, converts each feature into one complete joint-state sequence across the selected times, groups identical sequences, and displays Top N distinct paths; the Agent exports cluster summaries, per-omics counts, and exact feature membership. Cyclic / Phase Trajectory repeats the first phase after the last and should only be used for a real repeating-cycle design. For an all-no-change baseline, omit that baseline from `time_order` when the purpose is to compare post-baseline response patterns.
+
 UpSet Plot can also read wide set tables such as `Visualization_Plotting/Set_Enrichment/Venn_Plot/venn_plot_data.csv` or `multiomics_feature_sets_for_venn.csv`, and long membership tables with `item_col` plus `group_col`. Use it for four or more sets, or any situation where a Venn diagram would be crowded. The figure uses separate columns for set-size bars, set labels, and the membership matrix, so long omics names stay readable while exported CSV files keep the full original names. Colors can be adjusted for intersection bars, set-size bars, active/inactive dots, connector lines, and each set in the palette. When generated by the Agent, `upset_intersections.csv` records the members behind each intersection bar. Do not interpret the overlap itself as a statistical significance test.
 
 ## How do I reproduce the paper-style four-method hub gene workflow?
 
-Use a gene/protein/function interaction edge table and run Scientific Visualization > Network > Four-Method Hub Network, or ask the Agent for `plot_type=four_method_hub_network`. The edge table should contain `source` and `target` columns, or aliases such as `gene1`/`gene2`, `node1`/`node2`, or `gene`/`pathway`. Optional columns such as `weight`, `score`, or `combined_score` help the plot size edges and rank weighted interactions.
+Run Scientific Visualization > Network > Four-Method Hub Network, or ask the Agent for `plot_type=four_method_hub_network` with `ppi_query=auto`. Input can be an existing PPI `source`/`target` table, a gene/protein list, or a gene-pathway membership table. Auto mode preserves an existing gene/protein edge table; otherwise it maps the identifiers through STRING and retrieves a scored PPI network before hub analysis. Select the correct species, a STRING score threshold (default 400), `physical` or `functional` network type, and whether additional interaction partners should be added. Up to 2000 identifiers use the versioned API by default. Larger lists automatically use versioned public STRING protein-info and interaction downloads, map and filter them locally without sending the submitted identifiers, and require `ppi_add_nodes=0`. Gene count is not capped by default. Instead, the observed network is limited to 30000 connected nodes and 500000 retained edges by default; both guards are configurable and zero explicitly disables one.
 
-The software ranks nodes using four paper-style topology methods: Degree, EPC, MCC, and MNC. It writes `four_method_hub_method_scores.csv` for the per-method ranks and `four_method_hub_gene_classes.csv` for the final class, such as `consensus_4_methods`, `consensus_3_methods`, or `consensus_2_methods`. The Four-Method Hub Network figure shows the input interaction network, per-method hub subnetworks, a consensus hub network, and method-support bars. Large panels may hide lower-priority labels to keep the figure readable; the exported tables keep all ranked genes. The page and Agent both support `show_label_connectors` and `label_connector_color` for optional name leader lines.
+The software exports `four_method_ppi_proteins.csv` with STRING IDs and protein annotations, `four_method_ppi_unmapped_identifiers.csv`, `four_method_ppi_query_metadata.csv`, the full scored PPI edge table, per-method ranks for every connected protein by default, and consensus classes such as `consensus_4_methods`. Shared-pathway and feature-to-omics/status edges are not accepted as physical PPI; their gene/protein identifiers are used to seed the STRING query instead. Large panels may hide lower-priority labels, but `top_n`/`hub_top_n` only control the displayed Top N and the exported tables retain the complete network and rankings. Bulk STRING files provide the combined score but not the channel-specific API score components.
 
-Cytoscape is optional. If Cytoscape is already running and its local CyREST API is reachable, compatible functional network charts can import/export through that API. If CyREST is not reachable, the software saves the built-in high-resolution figure instead. EPC is a deterministic local approximation of edge-percolated component behavior when Cytoscape is not being run.
+Four-Method scoring is local and does not execute Cytoscape/cytoHubba. Degree and MNC are topology calculations; EPC is a deterministic edge-percolated-component approximation. MCC uses clique scoring for bounded networks and records when a large/dense network requires the bounded approximation.
+
+The Scientific Visualization GUI and Agent use the same `expanded_v2` Four-Method layout. It enlarges the Degree/EPC/MCC/MNC panels, reduces outer and inter-panel whitespace, and writes `four_method_hub_layout_profile.csv` with the exact layout settings.
 
 For large raster exports, the software uses dynamic publication DPI: large canvases are capped to avoid PNG files that are too large to open, while vector formats such as PDF/SVG remain the safest option for final manuscript assembly.
 
@@ -260,3 +291,10 @@ Any future custom-code execution should require user review, save outputs to a c
 
 The application saves API settings in the user's local application data folder, not in the repository. The repository contains the AI Assistant code and knowledge files, but not the user's API key.
 
+## How do I Fisher-combine p-values after calculating differential results separately?
+
+Attach or select at least two complete gene-level differential-result tables and ask the Agent to use `combine_differential_pvalues`. Each table needs a gene identifier and a raw/nominal p-value column; a log2FC column is optional. The Agent aligns genes, applies Fisher's method, performs BH or BY correction on the combined p-values, and writes complete, significant, and input-audit tables. Do not supply only padj/FDR/q-values: Fisher's method must use the raw p-value from each separate analysis. Use `require_all=true` when every dataset must contribute; with `require_all=false`, keep `min_valid_results` at 2 or higher. If cohorts share samples or tests are strongly correlated, interpret the combined significance cautiously because ordinary Fisher calibration assumes independent inputs.
+
+## How do I meta-analyze multiple datasets from the same omics layer?
+
+Attach at least two independent differential-result tables from the same omics layer and contrast, then ask the Agent to use `meta_analyze_differential_results`. Every contributing table needs a feature ID, an unshrunk common-scale effect, and its standard error. `omics_type` must be declared; record `independence_status` as confirmed, assumed, or unknown, while overlapping samples are rejected. PM random effects are primary by default; fixed effects, HKSJ, Q/I-squared/tau-squared, Fisher, and signed Stouffer are reported as sensitivity or heterogeneity evidence. Two-study results are retained but cannot enter the high-confidence output, and explicitly mixed omics are rejected.
