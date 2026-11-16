@@ -212,12 +212,15 @@ def filter_statistical_results(
     significance_threshold: float = 0.05,
     use_log2fc: bool = True,
     log2fc_threshold: float = 1.0,
+    use_base_mean: bool = False,
+    base_mean_threshold: float = 10.0,
 ) -> tuple[pd.DataFrame, dict]:
-    """Apply independently selectable significance and effect-size filters."""
-    if not use_significance and not use_log2fc:
-        raise ValueError("Select at least one export filter: P value or |log2FC|.")
-    if significance_threshold < 0 or log2fc_threshold < 0:
-        raise ValueError("Export thresholds cannot be negative.")
+    """Apply selected significance, effect-size, and baseMean filters with AND."""
+    if not use_significance and not use_log2fc and not use_base_mean:
+        raise ValueError("Select at least one export filter: P value, |log2FC|, or baseMean.")
+    thresholds = [significance_threshold, log2fc_threshold, base_mean_threshold]
+    if any(not np.isfinite(value) or value < 0 for value in thresholds):
+        raise ValueError("Export thresholds must be finite and non-negative.")
 
     mask = pd.Series(True, index=frame.index)
     info = {
@@ -229,6 +232,9 @@ def filter_statistical_results(
         "use_log2fc": bool(use_log2fc),
         "log2fc_column": "",
         "log2fc_threshold": None,
+        "use_base_mean": bool(use_base_mean),
+        "base_mean_column": "",
+        "base_mean_threshold": None,
     }
     if use_significance:
         kind = str(significance_kind or "adjusted").strip().casefold()
@@ -251,6 +257,20 @@ def filter_statistical_results(
         info.update({
             "log2fc_column": str(column),
             "log2fc_threshold": float(log2fc_threshold),
+        })
+
+    if use_base_mean:
+        column = find_first_column(frame, ("baseMean", "base_mean", "basemean"))
+        if column is None:
+            raise ValueError(
+                "The result table has no numeric baseMean column. "
+                "Re-run DESeq2 to export the fitted model's mean normalized counts."
+            )
+        base_mean = pd.to_numeric(frame[column], errors="coerce")
+        mask &= np.isfinite(base_mean) & (base_mean >= base_mean_threshold)
+        info.update({
+            "base_mean_column": str(column),
+            "base_mean_threshold": float(base_mean_threshold),
         })
 
     selected = frame.loc[mask].copy()

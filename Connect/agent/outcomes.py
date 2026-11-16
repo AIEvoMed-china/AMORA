@@ -193,6 +193,12 @@ def build_completion_summary(plan: Mapping[str, Any], results: Iterable[Mapping[
             for item in value:
                 yield from nested_resource_audits(item, depth + 1)
 
+    plan_warnings = plan.get("warnings") or []
+    if isinstance(plan_warnings, (str, Mapping)):
+        plan_warnings = [plan_warnings]
+    for index, warning in enumerate(plan_warnings, 1):
+        add_warning(warning, fallback_id=f"plan_warning_{index}")
+
     for position, row in enumerate(result_rows, 1):
         result = row.get("result") if isinstance(row.get("result"), Mapping) else {}
         plan_step = row.get("step") if isinstance(row.get("step"), Mapping) else {}
@@ -329,6 +335,21 @@ def build_completion_summary(plan: Mapping[str, Any], results: Iterable[Mapping[
                 fallback_status=STEP_UNSUPPORTED,
             )
         )
+
+    # Calculations alone do not satisfy requested saved-result answers.
+    for requirement in plan.get('requested_result_queries') or []:
+        sid, operation = requirement['step_id'], requirement['operation']
+        answer = next((row.get('result') or {} for row in result_rows
+                       if str(row.get('step_id') or '') == sid), {})
+        if not (answer.get('answer_operation') == operation and answer.get('answer_verified')
+                and answer.get('files') and normalize_step_status(answer) == STEP_COMPLETED):
+            if not any(item.get('id') == sid for item in incomplete):
+                incomplete.append({'id': sid, 'goal': 'Deliver requested pathway query: ' + operation,
+                    'status': STEP_FAILED, 'reason_code': 'requested_answer_missing',
+                    'reason': 'The requested count or gene-pathway answer was not verified and exported.',
+                    'outputs': [], 'expected_outputs': ['answer table and query audit'],
+                    'next_action': 'Run query_pathway_results on the saved analysis outputs.',
+                    'affects_completion': True})
 
     # Do not inflate the incomplete count when the same requested item was
     # surfaced both by a tool result and by the plan-level capability list.

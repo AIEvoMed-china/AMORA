@@ -4,7 +4,7 @@
 TRANSLATIONS = {
     'en': {
         # ===== 窗口标题 =====
-        'window_title': 'Gene-Disease Association Analysis Tool',
+        'window_title': 'Gene2Disease',
         'app_title': 'Gene2Disease',
 
         # ===== 侧边栏分区标题 =====
@@ -27,6 +27,8 @@ TRANSLATIONS = {
         'sidebar_files': 'Files',
         'sidebar_no_temp_files': 'No temp files',
         'sidebar_no_files': 'No files',
+        'storage_import_folder': 'Default Import Folder:',
+        'storage_output_folder': 'Output Folder:',
 
         # ===== 6个页面名称 =====
         'page_raw_data': 'Data Matrix Analysis',
@@ -212,6 +214,8 @@ TRANSLATIONS = {
         'page2_separator_parametric': '── Parametric ──',
         'page2_separator_nonparametric': '── Non-parametric ──',
         'page2_method_deseq2': 'PyDESeq2 (Recommended for raw counts)',
+        'page2_method_deseq2_r': 'R DESeq2 (Bioconductor; raw counts)',
+        'page2_separator_r_bioconductor': '── R / Bioconductor ──',
         'page2_checkbox_deseq2_lfc_shrinkage': 'Apply adaptive MAP LFC shrinkage',
         'page2_note_deseq2_lfc_shrinkage': 'Uses the PyDESeq2 heavy-tailed adaptive MAP prior; this is not an external R apeglm run. The saved log2fc becomes the shrunken estimate; Wald p-values and padj remain from the unshrunk fit.',
         'page2_method_limma': 'Limma-style (Recommended for normalized data)',
@@ -259,6 +263,8 @@ TRANSLATIONS = {
         'page2_significance_metric_nominal': 'Raw P-value (pvalue)',
         'page2_label_significance_threshold': 'Threshold:',
         'page2_checkbox_log2fc_filter': '|log2FC|',
+        'page2_checkbox_base_mean_filter': 'baseMean',
+        'page2_base_mean_filter_tooltip': 'Export rows with baseMean at or above this threshold. DESeq2 baseMean is the mean normalized count over all samples in the fitted model. This final filter does not refit the model or recalculate P/FDR.',
         'page2_label_filter_operator': '>',
         'page2_label_padj_threshold': 'Adjusted P-value (padj) Threshold:',
         'page2_placeholder_padj': 'adjusted P-value threshold',
@@ -1896,7 +1902,7 @@ EGFR         0.45      0.25      0.48
 
     'zh': {
         # ===== 窗口标题 =====
-        'window_title': '基因-疾病关联分析工具',
+        'window_title': 'Gene2Disease',
         'app_title': 'Gene2Disease',
 
         # ===== 侧边栏分区标题 =====
@@ -1919,6 +1925,8 @@ EGFR         0.45      0.25      0.48
         'sidebar_files': '已保存文件',
         'sidebar_no_temp_files': '暂无临时文件',
         'sidebar_no_files': '暂无文件',
+        'storage_import_folder': '导入文件默认目录：',
+        'storage_output_folder': '输出目录：',
 
         # ===== 6个页面名称 =====
         'page_raw_data': '数据矩阵分析',
@@ -2102,6 +2110,8 @@ EGFR         0.45      0.25      0.48
         'page2_separator_parametric': '── 参数检验 ──',
         'page2_separator_nonparametric': '── 非参数检验 ──',
         'page2_method_deseq2': 'PyDESeq2（推荐用于原始计数数据）',
+        'page2_method_deseq2_r': 'R DESeq2（Bioconductor；原始计数数据）',
+        'page2_separator_r_bioconductor': '── R / Bioconductor ──',
         'page2_checkbox_deseq2_lfc_shrinkage': '使用自适应 MAP 收缩 log2FC',
         'page2_note_deseq2_lfc_shrinkage': '使用 PyDESeq2 重尾自适应 MAP 先验，并非调用外部 R apeglm。启用后，保存结果中的 log2fc 为收缩值；Wald pvalue 和 padj 仍来自未收缩拟合。',
         'page2_method_limma': 'Limma-style（推荐用于标准化数据）',
@@ -2149,6 +2159,8 @@ EGFR         0.45      0.25      0.48
         'page2_significance_metric_nominal': '原始P值（pvalue）',
         'page2_label_significance_threshold': '阈值：',
         'page2_checkbox_log2fc_filter': '|log2FC|',
+        'page2_checkbox_base_mean_filter': 'baseMean',
+        'page2_base_mean_filter_tooltip': '保留 baseMean 大于或等于阈值的结果。DESeq2 的 baseMean 是拟合模型中全部样本的标准化计数均值。此项仅筛选最终结果，不重新拟合模型或计算 P/FDR。',
         'page2_label_filter_operator': '>',
         'page2_label_padj_threshold': 'padj阈值：',
         'page2_placeholder_padj': 'p值阈值',

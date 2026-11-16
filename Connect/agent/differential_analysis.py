@@ -12,11 +12,16 @@ import hashlib
 import json
 import os
 import tempfile
+import sys
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
 
 import pandas as pd
+
+from .cache_policy import cache_controlled, cache_reads_allowed, cache_writes_allowed
+
+from .deseq2_policy import current_deseq2_engine
 
 try:
     from function.deseq2_shrinkage import (
@@ -32,7 +37,7 @@ except ImportError:
     )
 
 
-MODEL_CACHE_SCHEMA = 4
+MODEL_CACHE_SCHEMA = 6
 _MODEL_MEMORY_CACHE: Dict[str, Dict[str, Any]] = {}
 
 PYDESEQ2_ENGINE_CAPABILITIES = {
@@ -59,7 +64,7 @@ def _source_digest(paths: Iterable[Path]) -> list[dict[str, Any]]:
 
 
 def _cache_root() -> Path:
-    root = Path(tempfile.gettempdir()) / "Gene2DiseaseTools" / "differential_analysis_cache"
+    root = Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast" / "differential_analysis_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -72,9 +77,36 @@ def _cache_key(
     contrasts: Mapping[str, Sequence[str]],
     shrink_coefficients: Mapping[str, str],
     pydeseq2_version: str,
+    prepared_counts: Optional[pd.DataFrame] = None,
+    prepared_metadata: Optional[pd.DataFrame] = None,
 ) -> str:
+    implementation=Path(__file__).with_name('precision_inference.py')
+    if implementation.is_file():
+        implementation_hash=hashlib.sha256(implementation.read_bytes()).hexdigest()
+    else:
+        manifest=Path(sys._MEIPASS)/'resources/runtime_manifest.json'
+        manifest_data=json.loads(manifest.read_text(encoding='utf-8'))
+        implementation_hash=next(row['sha256'] for row in manifest_data['source_files']
+            if row['path']=='Connect/agent/precision_inference.py')
+    prepared={}
+    for label,table in [('counts',prepared_counts),('metadata',prepared_metadata)]:
+        if table is not None:
+            digest=hashlib.sha256()
+            digest.update(json.dumps({'index':list(map(str,table.index)),
+                'columns':list(map(str,table.columns)),'dtypes':list(map(str,table.dtypes))},
+                ensure_ascii=False).encode('utf-8'))
+            if label=='counts':
+                digest.update(table.to_numpy(dtype='int64').tobytes())
+            else:
+                digest.update(table.astype(str).to_csv().encode('utf-8'))
+                for column in table:
+                    if isinstance(table[column].dtype,pd.CategoricalDtype):
+                        digest.update(repr(table[column].cat.categories.tolist()).encode('utf-8'))
+            prepared[label]=digest.hexdigest()
     payload = {
         "schema": MODEL_CACHE_SCHEMA,
+        "precision_implementation_sha256": implementation_hash,
+        "prepared_input_sha256": prepared,
         "namespace": namespace,
         "sources": _source_digest(source_files),
         "design": design,
@@ -91,15 +123,20 @@ def _copy_result(result: Dict[str, Any]) -> Dict[str, Any]:
     copied["raw_results"] = {name: frame.copy() for name, frame in result["raw_results"].items()}
     copied["shrunk_results"] = {name: frame.copy() for name, frame in result["shrunk_results"].items()}
     copied["dispersion_table"] = result["dispersion_table"].copy()
+    if 'precision_diagnostics' in result:
+        copied['precision_diagnostics']=result['precision_diagnostics'].copy()
     return copied
 
 
 def _load_disk_cache(key: str) -> Optional[Dict[str, Any]]:
+    if not cache_reads_allowed("deseq_disk"):
+        return None
     directory = _cache_root() / key
     metadata_path = directory / "metadata.json"
     tables_path = directory / "results.csv.gz"
     dispersion_path = directory / "dispersions.csv.gz"
-    if not metadata_path.exists() or not tables_path.exists() or not dispersion_path.exists():
+    diagnostics_path = directory / 'precision_diagnostics.csv.gz'
+    if not metadata_path.exists() or not tables_path.exists() or not dispersion_path.exists() or not diagnostics_path.exists():
         return None
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -126,12 +163,16 @@ def _load_disk_cache(key: str) -> Optional[Dict[str, Any]]:
             "analysis_contract": dict(metadata.get("analysis_contract") or {}),
             "cache_key": key,
             "cache_status": "disk_hit",
+            "precision_summary": metadata.get('precision_summary',{}),
+            "precision_diagnostics": pd.read_csv(diagnostics_path,low_memory=False),
         }
     except Exception:
         return None
 
 
 def _write_disk_cache(key: str, result: Dict[str, Any]) -> None:
+    if not cache_writes_allowed("deseq_disk"):
+        return
     directory = _cache_root() / key
     directory.mkdir(parents=True, exist_ok=True)
     tables: list[pd.DataFrame] = []
@@ -154,6 +195,7 @@ def _write_disk_cache(key: str, result: Dict[str, Any]) -> None:
             {
                 "schema": MODEL_CACHE_SCHEMA,
                 "cache_key": key,
+                "precision_summary": result.get('precision_summary',{}),
                 "pydeseq2_version": result["pydeseq2_version"],
                 "sample_count": result["sample_count"],
                 "gene_count": result["gene_count"],
@@ -168,6 +210,8 @@ def _write_disk_cache(key: str, result: Dict[str, Any]) -> None:
     )
     os.replace(temp_tables, directory / "results.csv.gz")
     os.replace(temp_dispersion, directory / "dispersions.csv.gz")
+    result['precision_diagnostics'].to_csv(directory/'precision_diagnostics.csv.gz',index=False,
+                                          compression='gzip',encoding='utf-8-sig')
     os.replace(temp_metadata, directory / "metadata.json")
 
 
@@ -180,6 +224,7 @@ def _coefficient_name(available: Sequence[str], requested: str, factor: str, num
     )
 
 
+@cache_controlled
 def run_pydeseq2_model(
     *,
     counts: pd.DataFrame,
@@ -189,32 +234,23 @@ def run_pydeseq2_model(
     source_files: Sequence[Path],
     cache_namespace: str,
     shrink_coefficients: Optional[Mapping[str, str]] = None,
+    artifact_context: Any = None,
+    force_recompute: bool = False,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     """Fit one PyDESeq2 model and return raw/shrunk results for all contrasts."""
 
     import pydeseq2
-    from pydeseq2.dds import DeseqDataSet
-    from pydeseq2.default_inference import DefaultInference
-    from pydeseq2.ds import DeseqStats
+    from .precision_inference import PrecisionDeseqDataSet as DeseqDataSet, record_precision_stage, POLICY_VERSION
+    from .precision_inference import PrecisionInference as DefaultInference
+    from .precision_inference import PrecisionDeseqStats as DeseqStats
+    from .task_artifacts import record_stage
+
+    # Cache hits still export the caller's prepared inputs and cached tables.
+    record_stage(artifact_context, "deseq_model_inputs", counts=counts, metadata=metadata,
+                 design=design, contrasts=contrasts, shrink_coefficients=shrink_coefficients)
 
     shrink_coefficients = dict(shrink_coefficients or {})
-    key = _cache_key(
-        namespace=cache_namespace,
-        source_files=source_files,
-        design=design,
-        contrasts=contrasts,
-        shrink_coefficients=shrink_coefficients,
-        pydeseq2_version=str(pydeseq2.__version__),
-    )
-    if key in _MODEL_MEMORY_CACHE:
-        result = _copy_result(_MODEL_MEMORY_CACHE[key])
-        result["cache_status"] = "memory_hit"
-        return result
-    cached = _load_disk_cache(key)
-    if cached is not None:
-        _MODEL_MEMORY_CACHE[key] = _copy_result(cached)
-        return cached
-
     counts = counts.copy()
     metadata = metadata.copy()
     counts.index = counts.index.astype(str)
@@ -231,6 +267,24 @@ def run_pydeseq2_model(
     counts = counts.loc[:, counts.sum(axis=0).gt(0)]
     if counts.empty:
         raise ValueError("No expressed genes remain for DESeq2 analysis.")
+    key = _cache_key(namespace=cache_namespace,source_files=source_files,design=design,
+        contrasts=contrasts,shrink_coefficients=shrink_coefficients,
+        pydeseq2_version=str(pydeseq2.__version__),prepared_counts=counts,prepared_metadata=metadata)
+
+    record_stage(artifact_context, "deseq_effective_inputs", counts=counts, metadata=metadata,
+                 design=design, contrasts=contrasts)
+
+    if cache_reads_allowed("deseq_model") and key in _MODEL_MEMORY_CACHE:
+        result = _copy_result(_MODEL_MEMORY_CACHE[key])
+        result["cache_status"] = "memory_hit"
+        record_stage(artifact_context, "deseq_model_results", **result)
+        return result
+    cached = _load_disk_cache(key)
+    if cached is not None:
+        if cache_writes_allowed("deseq_model"):
+            _MODEL_MEMORY_CACHE[key] = _copy_result(cached)
+        record_stage(artifact_context, "deseq_model_results", **cached)
+        return cached
 
     inference = DefaultInference(n_cpus=1)
     dds = DeseqDataSet(
@@ -247,6 +301,7 @@ def run_pydeseq2_model(
         warnings.simplefilter("always")
         dds.deseq2()
     analysis_warnings.extend(str(item.message) for item in caught)
+    record_precision_stage(artifact_context, dds)
     coefficient_names = [str(name) for name in dds.varm["LFC"].columns]
     dispersion_table = pd.DataFrame(index=counts.columns.astype(str))
     for name in ("genewise_dispersions", "fitted_dispersions", "dispersions"):
@@ -352,6 +407,9 @@ def run_pydeseq2_model(
 
     analysis_contract = {
         "operation": "differential_expression",
+        "numerical_precision_policy": POLICY_VERSION,
+        "prior_fixed": False,
+        "precision_summary": dds.precision_summary,
         "engine": "pydeseq2",
         "engine_version": str(pydeseq2.__version__),
         "engine_capabilities": dict(PYDESEQ2_ENGINE_CAPABILITIES),
@@ -384,6 +442,8 @@ def run_pydeseq2_model(
         "analysis_contract": analysis_contract,
         "cache_key": key,
         "cache_status": "miss",
+        "precision_summary": dds.precision_summary,
+        "precision_diagnostics": dds.precision_diagnostics,
     }
     try:
         _write_disk_cache(key, result)
@@ -391,5 +451,112 @@ def run_pydeseq2_model(
         # A read-only or full temp directory must not make the scientific
         # analysis fail; the in-process cache remains available.
         pass
-    _MODEL_MEMORY_CACHE[key] = _copy_result(result)
+    if cache_writes_allowed("deseq_model"):
+        _MODEL_MEMORY_CACHE[key] = _copy_result(result)
+    record_stage(artifact_context, "deseq_model_results", **result)
+    return result
+
+
+@cache_controlled
+def run_deseq2_model(*, counts, metadata, design, contrasts, source_files,
+                     cache_namespace, shrink_coefficients=None, artifact_context=None,
+                     engine=None, rscript_path=None, force_recompute=False, use_cache=True):
+    """Agent model dispatcher: Python by default, with explicit R support."""
+    selected = engine or current_deseq2_engine()
+    if selected == 'pydeseq2':
+        result = run_pydeseq2_model(
+            counts=counts, metadata=metadata, design=design, contrasts=contrasts,
+            source_files=source_files, cache_namespace=cache_namespace,
+            shrink_coefficients=shrink_coefficients, artifact_context=artifact_context)
+        result['engine'] = 'pydeseq2'
+        result['engine_version'] = result['pydeseq2_version']
+        return result
+    if selected != 'r':
+        raise ValueError('DESeq2 engine must be r or pydeseq2.')
+    try:
+        from function.r_deseq2 import run_r_deseq2
+    except ImportError:
+        from Connect.function.r_deseq2 import run_r_deseq2
+    from .task_artifacts import record_stage
+
+    import numpy as np
+    counts, metadata = counts.copy(), metadata.copy()
+    counts.index, counts.columns = counts.index.astype(str), counts.columns.astype(str)
+    metadata.index = metadata.index.astype(str)
+    if counts.index.has_duplicates or metadata.index.has_duplicates:
+        raise ValueError('DESeq2 sample identifiers must be unique.')
+    if set(metadata.index) != set(counts.index):
+        raise ValueError('DESeq2 count matrix and metadata must contain the same samples.')
+    counts = counts.loc[metadata.index]
+    counts = counts.apply(pd.to_numeric, errors='coerce')
+    if not np.isfinite(counts.to_numpy(dtype=float)).all() or (counts < 0).any().any():
+        raise ValueError('DESeq2 counts must be finite, non-negative values.')
+    counts = counts.loc[:, counts.sum(axis=0).gt(0)]
+    if counts.empty or not contrasts:
+        raise ValueError('DESeq2 requires expressed genes and at least one contrast.')
+    factors = set()
+    for contrast in contrasts.values():
+        if len(contrast) != 3:
+            raise ValueError('DESeq2 contrasts require factor, numerator, and denominator.')
+        factor, _, reference = map(str, contrast)
+        if factor not in factors:
+            values = metadata[factor].astype(str)
+            levels = list(metadata[factor].cat.categories) if isinstance(metadata[factor].dtype, pd.CategoricalDtype) else sorted(values.unique())
+            metadata[factor] = pd.Categorical(values, categories=[reference] + [str(value) for value in levels if str(value) != reference])
+            factors.add(factor)
+    record_stage(artifact_context, 'deseq_model_inputs', counts=counts, metadata=metadata,
+                 design=design, contrasts=contrasts, engine='r_deseq2')
+    raw, shrunk, runtime, cache_statuses, runtime_by_contrast = {}, {}, {}, {}, {}
+    for name, contrast in contrasts.items():
+        fitted = run_r_deseq2(counts.T, metadata, design, contrast,
+                              cache_key=cache_namespace, rscript_path=rscript_path,
+                              alpha=0.05, shrinkage='apeglm' if name in (shrink_coefficients or {}) else 'none')
+        runtime = fitted['runtime']
+        runtime_by_contrast[name] = runtime.copy()
+        cache_statuses[name] = runtime['cache_status']
+        frame = fitted['results'].copy()
+        frame['log2fc_raw'] = frame['log2FoldChange']
+        frame['lfcSE_raw'] = frame['lfcSE']
+        frame['wald_stat'] = frame['stat']
+        frame['pvalue_source'] = 'unshrunk R DESeq2 Wald test'
+        frame['lfc_shrinkage_method'] = 'none'
+        frame['log2fc'] = frame['log2FoldChange']
+        frame['log2fc_source'] = 'unshrunk R DESeq2 Wald GLM coefficient'
+        raw[name] = frame
+        if fitted['shrunk_results'] is not None:
+            item = fitted['shrunk_results'].copy()
+            for column in ('pvalue', 'padj', 'stat', 'log2fc_raw', 'lfcSE_raw', 'wald_stat', 'pvalue_source'):
+                item[column] = frame[column]
+            item['log2fc_shrunk'] = item['log2FoldChange']
+            item['lfcSE_shrunk'] = item['lfcSE']
+            item['log2fc'] = item['log2FoldChange']
+            item['lfc_shrinkage_method'] = 'r_apeglm'
+            item['log2fc_source'] = 'R DESeq2 apeglm posterior mode'
+            shrunk[name] = item
+    contract = {
+        'operation': 'differential_expression', 'engine': 'r_deseq2',
+        'engine_version': runtime['engine_version'], 'r_version': runtime['r_version'],
+        'rscript_path': runtime['rscript_path'], 'design': design,
+        'contrasts': {name: list(value) for name, value in contrasts.items()},
+        'shrinkage_method': 'apeglm' if shrunk else 'none',
+        'engine_capabilities': {'engine': 'r_deseq2', 'apeglm_shrinkage': True,
+                                'multiple_testing': 'native R DESeq2 BH/BY with independent filtering'},
+        'shrinkage_inference_policy': 'Wald statistics, p-values, and adjusted p-values remain unshrunk',
+        'independent_filtering': True, 'alpha': 0.05,
+        'sample_count': len(counts), 'gene_count': len(counts.columns),
+        'cache_status_by_contrast': cache_statuses,
+        'runtime_by_contrast': runtime_by_contrast,
+        'dispersion_fit_policy': runtime.get('fit_policy'),
+        'dispersion_fit_type': runtime.get('dispersion_fit_type'),
+        'locfit_capacity_retries': runtime.get('locfit_capacity_retries', 0),
+        'locfit_maxk_used': runtime.get('locfit_maxk_used'),
+    }
+    result = {'raw_results': raw, 'shrunk_results': shrunk,
+              'dispersion_table': fitted['dispersion_table'], 'pydeseq2_version': None,
+              'engine': 'r_deseq2', 'engine_version': runtime['engine_version'],
+              'sample_count': len(counts), 'gene_count': len(counts.columns),
+              'coefficient_names': [], 'analysis_contract': contract,
+              'analysis_warnings': [runtime['r_messages']] if runtime.get('r_messages') else [],
+              'cache_key': cache_namespace, 'cache_status': 'miss' if 'miss' in cache_statuses.values() else 'hit'}
+    record_stage(artifact_context, 'deseq_model_results', **result)
     return result

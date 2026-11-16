@@ -4,8 +4,13 @@ import os
 from pydeseq2.dds import DeseqDataSet
 from pydeseq2.ds import DeseqStats
 
+try:
+    from .resource_paths import get_resource_path
+except ImportError:
+    from resource_paths import get_resource_path
+
 def _resource_path(filename):
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+    return get_resource_path(os.path.join('function', filename))
 
 def GeneCompInfo(): #读入总基因   
     data=pd.read_excel(_resource_path("GeneInfo.xlsx"),header=0,index_col=0)

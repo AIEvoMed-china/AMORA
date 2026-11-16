@@ -17,6 +17,7 @@ from typing import Any, Dict
 
 from .headless import Gene2DiseaseHeadlessRunner, to_json
 from .schemas import list_tool_schemas
+from .cache_policy import cache_scope
 
 
 def _load_json_arg(value: str, label: str) -> Dict[str, Any]:
@@ -58,6 +59,7 @@ def _runner_from_args(args: argparse.Namespace) -> Gene2DiseaseHeadlessRunner:
         output_root=getattr(args, "output_root", "") or "",
         allow_external_paths=getattr(args, "allow_external_paths", False),
         progress_callback=progress,
+        detail_mode=getattr(args, "detail_mode", "auto"),
     )
 
 
@@ -261,12 +263,15 @@ def cmd_auto_analyze(args: argparse.Namespace) -> int:
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--force-recompute', action='store_true', help='Skip existing cache reads; save fresh valid results.')
+    parser.add_argument('--no-cache', dest='use_cache', action='store_false', default=True, help='Disable cache reads and writes for this execution.')
     parser.add_argument("--output-root", default="", help="Agent output root. Defaults to outputs/ai_tasks.")
     parser.add_argument(
         "--allow-external-paths",
         action="store_true",
         help="Allow input/output paths outside the Gene2DiseaseTools workspace.",
     )
+    parser.add_argument("--detail-mode", choices=["auto", "detailed", "standard"], default="auto", help="Save detailed steps, parameters and intermediate results; auto follows the request.")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
     parser.add_argument("--show-progress", action="store_true", help="Write progress events to stderr.")
     parser.add_argument("--user-request", default="", help="Original natural-language request for reproducibility records.")
@@ -388,7 +393,8 @@ def main(argv: Any = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return int(args.func(args) or 0)
+        with cache_scope(vars(args)):
+            return int(args.func(args) or 0)
     except Exception as exc:
         _print({"status": "error", "error": str(exc)}, getattr(args, "pretty", False))
         return 1

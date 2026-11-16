@@ -1,5 +1,9 @@
 # AI Agent Tool Specification
 
+## Question-directed selection
+
+Honor the requested raw P versus adjusted P/FDR, numeric cutoffs and strict/inclusive boundaries. Explicit thresholds never trigger fallback. For an implicit significant population or unspecified ORA foreground, select BH<0.05, then raw P<0.05 if empty, then all candidates if still empty. Preserve all explicit LFC, expression and direction constraints throughout, and record the effective metric and counts. An unrestricted ranking or lookup includes non-significant rows. Upstream foreground selection and final pathway-answer selection are independent. Never label a fallback-to-all result statistically significant. `run_pathway_enrichment` accepts a `significance_policy` object with mode `explicit`, `prefer_bh` or `none` and exact constraints. Explicit structured tool thresholds and GUI choices retain their selected behavior.
+
 The AI Assistant works as a local chat Agent by generating a JSON plan from the conversation. The model does not directly control the GUI. It may request local white-listed tools, and the application executes the plan automatically after the user sends a task with enough required inputs.
 
 ## Plan Format
@@ -27,7 +31,7 @@ Return only JSON when asked to build an Agent plan from the chat:
 }
 ```
 
-Decompose each user request into the smallest meaningful operations and deliverables. If only part of one task is supported, keep every supported operation in `steps` and list every unsupported or input-blocked requested operation in `unfulfilled_requirements`; never reject the useful supported part and never silently drop the unsupported part. For example, if differential significance can be calculated but requested significance ranking cannot be executed, run the significance calculation, return its unranked result, and list ranking plus the ranked output as unfulfilled. Give every executable step a stable `id`; use `depends_on` so a failed prerequisite blocks only its dependents while independent steps continue. Use `partial_execution_policy: "best_effort"` unless the user explicitly requires all-or-nothing execution.
+Decompose each user request into the smallest meaningful operations and deliverables. If only part of one task is supported, keep every supported operation in `steps` and list every unsupported or input-blocked requested operation in `unfulfilled_requirements`; never reject the useful supported part and never silently drop the unsupported part. Viewing, sorting, ranking, Top-N extraction, selection of columns, conditional filtering and summary counts on saved results are supported by `query_result_table`; plan that tool directly or after the required analysis instead of listing these ordinary table operations as unfulfilled. Give every executable step a stable `id`; use `depends_on` so a failed prerequisite blocks only its dependents while independent steps continue. Use `partial_execution_policy: "best_effort"` unless the user explicitly requires all-or-nothing execution.
 
 Use `ATTACHED_FILE` when the user has dragged one or more input files into the chat input or pasted one or more file paths. When multiple raw expression tables are attached, the Agent uses the same merge behavior as Data Matrix Analysis: first column as gene identifier, filename prefix added to every sample column, horizontal merge by gene, and missing values filled with -1. Use `last_pvalue_result` when a plot should use the p-value result produced by an earlier step. After `run_robust_rank_aggregation`, use `last_rra_result` for the complete standard RRA result, `last_rra_significant_result` for its BH-thresholded subset, or `last_rra_rank_matrix` for normalized input ranks. After `combine_differential_pvalues`, use `last_fisher_result` for successfully combined genes or `last_fisher_significant_result` for the FDR-thresholded subset. After `meta_analyze_differential_results`, use `last_meta_result` for pooled features, `last_meta_evidence_result` for evidence-graded results, `last_meta_significant_result` for the primary-FDR subset, and `last_meta_conflicting_result` for opposing study effects.
 Use `last_enrichment_result` when a plot should use the pathway/GSEA plotting table produced by an earlier enrichment step.
@@ -51,7 +55,7 @@ PCA boundaries: PCA Plot can display PC coordinate columns and variance columns 
 
 Log-transform preflight: for PCA, p-value, fold-change, and other numeric tasks that mention log/log2/log10/transformed/pseudocount, first decide whether the wording describes the current input state or requests a new transform. Then inspect the data scale when files are available. Record value range, q95/q99, integer-like fraction, inferred log state, requested transform, resolved transform, and any wording/data conflict. Do not silently apply a second log transform to data that already looks log-transformed. If the task says the matrix is already log-transformed, use the stored values directly while recording whether the numeric profile agrees or conflicts.
 
-When a tool has adjustable parameters, include concrete values in `args` instead of relying on vague defaults whenever the user request or data profile makes a reasonable choice possible. Important values include `top_n`, `pvalue_threshold`, `fdr_threshold`, `log2fc_threshold`, `export_formats`, `test_group`, `control_group`, statistical method/data scale, downstream filtering rule, `run_downstream`, and Excel export settings. Default figure export is `["pdf"]`; request PNG/SVG or multiple formats only when the user explicitly asks for them. Every executable tool corresponds to a GUI page and settings area; the executor writes `ai_manual_reproduction_guide.md` so users can rerun the same settings manually. The application will show these values in the visible progress log and write user-readable parameter `.txt` files for reproducibility. Internal JSON may exist for machine audit but should not be presented as the main user-facing record.
+When a tool has adjustable parameters, include concrete values in `args` instead of relying on vague defaults whenever the user request or data profile makes a reasonable choice possible. Important values include `top_n`, `pvalue_threshold`, `fdr_threshold`, `log2fc_threshold`, `export_formats`, `test_group`, `control_group`, statistical method/data scale, downstream filtering rule, `run_downstream`, and Excel export settings. Default figure export is `["pdf"]`; request PNG/SVG or multiple formats only when the user explicitly asks for them. Scientific analysis tools correspond to GUI pages and settings areas; `query_result_table` is a built-in Agent result utility with saved query rules; the executor writes `ai_manual_reproduction_guide.md` so users can rerun the same settings manually. The application will show these values in the visible progress log and write user-readable parameter `.txt` files for reproducibility. Internal JSON may exist for machine audit but should not be presented as the main user-facing record.
 
 ## Tools
 
@@ -224,6 +228,24 @@ Args:
 
 This tool does not run calculations or visualizations. It only recommends possible next tools and lists limitations.
 
+### query_result_table
+
+Purpose: read and query any saved CSV/TSV/Excel result without rerunning its analysis. Supported operations include viewing rows; exact numeric comparisons and strict/inclusive boundaries; absolute-value filters; text equality, literal substring/prefix/suffix matching; membership and missing values; nested AND/OR; multi-column ascending/descending sorting; stable ties; Top N, pagination, column projection, deduplication and grouped/simple summary counts. These are allowed built-in operations, not unsupported tasks or plotting operations.
+
+Use directly on existing results or after differential/enrichment/other analysis. `file_path` accepts `last_pvalue_result`, `last_enrichment_result`, `last_table_query_result`, or `STEP_RESULT:<id>:<state_key>`. `file_paths` queries each selected file separately; unspecified Excel worksheets/logical tables are processed separately. Specify sheet_name/table_name/table_index to select one. Never merge independent result files as raw expression matrices.
+
+```json
+{"tool":"query_result_table","args":{"file_path":"last_pvalue_result","sort_by":[{"column":"padj","type":"number","ascending":true}],"top_n":10,"columns":["gene_name","log2fc","pvalue","padj"]}}
+```
+
+```json
+{"tool":"query_result_table","args":{"file_path":"last_enrichment_result","filters":{"all":[{"column":"FDR","operator":"<","value":0.05},{"any":[{"column":"Term","operator":"contains","value":"immune","case_sensitive":false},{"column":"Term","operator":"contains","value":"cell cycle","case_sensitive":false}]}]},"sort_by":[{"column":"FDR","ascending":true}],"top_n":5}}
+```
+
+Predicate fields: column, operator (`== != < <= > >= in not_in between contains starts_with ends_with isna notna`), value, optional type (`auto`, `number`, `text`), absolute and case_sensitive. `between` takes [lower,upper] and inclusive=both/left/right/neither. A filters list means AND. Text operations are literal. Sort keys accept absolute, type and ascending. Missing values sort last; ties retain input order. Omit top_n/limit to save all matching rows; only the displayed preview is limited to 20. `columns` selects output fields after filtering/sorting. `offset` is zero-based. `distinct=true` removes exact duplicate rows; a list selects deduplication keys. `aggregations` lists {column,operator,name} using count/size/min/max/mean/median/sum/nunique; optional group_by lists grouping columns. size counts rows, count counts non-missing values. Never claim a simple mean/count is a new fitted statistical result.
+
+No implicit significance or LFC filtering is added. For explicit thresholds, use exact predicates. For a truly unspecified significant population, pass the shared `significance_policy` (mode prefer_bh) and retain every explicit non-P constraint; report the actual metric and fallback. Most-significant ranking alone uses the full eligible table. Explicit column names win; missing or ambiguous columns are reported rather than substituted with a different statistic. Queries export a full CSV, answer preview and readable/auditable rules including source hash and per-stage row counts. An empty match is a valid zero-row result, not an unavailable operation. No additional confirmation is needed for ordinary queries.
+
 ### inspect_table_columns
 
 Purpose: read one CSV, TSV, table-like TXT, XLS, XLSX (including the common `.xlxs` filename typo), or GMT file, or merge multiple raw expression tables with the Data Matrix Analysis method. It inspects every Excel worksheet and every detected logical table region, then reports per-table shape, columns, dtypes, first/tail previews, missingness, inferred table role, useful fields, and a request-aware recommended table.
@@ -270,7 +292,7 @@ Behavior:
 - If multiple transcriptome/proteome/metabolome result tables are attached and the user asks for multi-omics integration, use `integrate_multiomics_results` instead of merging them as raw expression matrices.
 - For pure numeric, transcriptome, proteome, and metabolome matrices, mirror Data Matrix Analysis output behavior: create cache-ready CSV/TXT files for Scientific Visualization rather than treating Data Matrix Analysis as a plotting page. Data Matrix Analysis starts with General Numerical Analysis or Omics Feature Analysis. General Numerical Analysis hides omics controls and uses no omics suffix. Omics Feature Analysis has independent ID Conversion and Omics Type controls; each imported file keeps the omics type selected at import time. Do not describe Data Matrix Analysis as mirroring the Gene Set Annotation species selector. Automatic ID conversion currently applies only to transcriptome-style Human ENSG IDs through GeneInfo/MyGene; protein/metabolite IDs require curated mapping. Saving writes a structured `<input>_raw_results` folder whose `Visualization_Plotting` subfolders match chart names only when those files are actually produced, such as `Volcano_Plot/volcano_plot_data.csv`, `Heatmap/heatmap_matrix.csv`, `PCA_Plot/pca_plot_data.csv`, `Venn_Plot/venn_plot_data.csv`, `UpSet_Plot/upset_plot_data.csv`, and `Omics_Correlation_Plot/omics_correlation_plot_data.csv`. Single-omics runs do not create empty Multi_Omics folders. When Data Matrix Analysis imports at least two files tagged as different omics layers and the files already look like differential/statistical result tables, saving also runs multi-omics integration and writes plot-ready files into the corresponding multi-omics chart folders. Raw matrices should produce an integration note rather than a false integrated conclusion. Explain which chart folder/file supports which downstream plot or review task.
 - For broad file tasks and analysis tasks, set `run_downstream: true` by default so the executor prioritizes every relevant built-in workflow the detected data can support: p-value/statistical output, cache-ready Data Matrix Analysis files, downstream significant-gene filtering, pathway enrichment, gene/disease/pathway annotation, supported Scientific Visualization images, result exports, and reproducibility records. Use `run_downstream: false` only for quick inspection, format checking, or when the user explicitly asks to avoid downstream work.
-- Before p-value analysis, inspect expression values and choose parameters from the data: raw non-negative integer count matrices default to PyDESeq2; normalized/log-scale two-group matrices use the shared feature-wise NaN-aware limma-style linear model with empirical Bayes moderation. It omits non-finite observations independently per feature without imputation, retains full-rank saturated coefficients for prior-only moderation, and records observation counts, residual degrees of freedom, fit status, and missing-value policy. Explicit t-test/non-parametric selections remain available. Multi-group choices use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn according to data and group structure. Save the selected method and reason in `pvalue_parameters.txt`.
+- Before p-value analysis, inspect expression values and choose parameters from the data: raw non-negative integer count matrices default to PyDESeq2 (`pydeseq2`); explicitly requested R/Bioconductor DESeq2 uses `deseq2_r`; normalized/log-scale two-group matrices use the shared feature-wise NaN-aware limma-style linear model with empirical Bayes moderation. It omits non-finite observations independently per feature without imputation, retains full-rank saturated coefficients for prior-only moderation, and records observation counts, residual degrees of freedom, fit status, and missing-value policy. Explicit t-test/non-parametric selections remain available. Multi-group choices use ANOVA/Tukey, Welch ANOVA/Games-Howell, or Kruskal/Dunn according to data and group structure. Save the selected method and reason in `pvalue_parameters.txt`.
 - If expression scale or sample grouping is ambiguous, stop after inspection/profile output and ask the user for the missing choice instead of running p-value analysis. The user can reply with inline hints such as `data_scale=raw_count`, `data_scale=log2`, `data_scale=normalized_unlogged`, and `conditions={"Control":["C1","C2"],"Treatment":["T1","T2"]}`. If the user then clearly insists on continuing, include `force_continue: true`, `assume_if_ambiguous: true`, and `allow_inferred_groups: true`; the executor will continue only with a recorded default assumption and will write that assumption to `dataset_profile.txt`, `pvalue_parameters.txt`, and the manual reproduction guide.
 - If the table looks like differential expression output with gene, log2fc, and p-value/FDR columns, generate a Volcano Plot and run pathway enrichment with the same GSEA implementation used by Gene Set Enrichment, then generate enrichment plots when possible. When `include_go` is true, automatic downstream analysis also runs a separate GO GSEA in `GO_enrichment_builtin_local_gmt` so GO and KEGG standard filenames do not overwrite each other.
 - For differential expression output, also create a downstream significant-gene table before gene-level downstream work. Unless the user requests otherwise, filter by `pvalue <= 0.05` when a pvalue column exists, otherwise by the available adjusted/FDR column. Use this processed downstream file for Gene Set Annotation-style disease/pathway annotation and every supported downstream plot that can be built from those outputs, such as Network Chart, gene-disease Heatmap, Pathway Chart, Network Pathway Chart, Chord Chart, and Up-Down Pathway Chart.
@@ -319,7 +341,7 @@ Args:
   },
   "test_group": "Treatment",
   "control_group": "Control",
-  "test_method": "deseq2",
+  "test_method": "pydeseq2",
   "lfc_shrinkage": "pydeseq2_adaptive_map",
   "lfc_shrinkage_adapt": true,
   "combine_method": "fisher",
@@ -342,6 +364,96 @@ Allowed `test_method` values:
 - kruskal
 - deseq2
 - limma
+- deseq2_r
+- pydeseq2
+- voom
+
+`voom` runs native R limma-voom through Rscript: `edgeR::DGEList` -> optional `filterByExpr` -> `calcNormFactors` -> `limma::voom` -> weighted `lmFit` -> `eBayes`. Honor explicit voom/limma-voom requests rather than selecting DESeq2 or Python limma-style. Use raw counts (`data_scale="raw_count"`, `is_log2=false`); reject normalized/log2/TPM/FPKM/CPM input and missing/negative counts. Non-negative estimated counts are supported. R, limma, and edgeR must be available; errors never trigger a different model.
+
+Use `test_group` and `control_group` for effect direction (test minus control). When `conditions` contains more than two groups, both contrast names are required and all supplied groups enter the fitted design. Add continuous/categorical covariates through metadata parameters, and batches through `batch_info` with `batch_correction_method="design"`. Do not pre-correct counts with ComBat. Fisher stratification is supported, with independent fits and diagnostics per stratum.
+
+Voom parameters and defaults:
+- `voom_normalization="TMM"`: count library normalization; alternatives TMMwsp/RLE/upperquartile/none.
+- `voom_normalize_method="none"`: optional log-CPM between-sample normalization; alternatives scale/quantile/cyclicloess.
+- `voom_span=0.5`, `voom_adaptive_span=true`: adaptive span overrides the supplied span; set false for a fixed span. Older limma without adaptive.span requires false or a package update.
+- `voom_filter_by_expr=true`, `voom_min_count=10`, `voom_min_total_count=15`, `voom_large_n=10`, `voom_min_prop=0.7`: native edgeR filtering. All-zero features are always excluded. Library sizes are recomputed after filtering, then normalization factors are calculated. Filtered rows stay in the result with NA effect/P/FDR and are excluded from the adjustment family.
+- `voom_robust=false`, `voom_trend=false`: native eBayes options. Robust moderation may require statmod. Voom already models the mean-variance relationship, so trend remains false unless explicitly requested.
+- `voom_timeout=1800` seconds; `rscript_path` selects R; `p_adjust_method` is BH or BY.
+- `lfc_shrinkage="none"` is the only supported LFC mode here. eBayes moderates variances without shrinking log2FC.
+
+The normal result keeps `pvalue`, `padj`, `log2fc`, IDs, and original/processed expression. `export_model_statistics=true` adds the moderated statistic, SE, fit status and source. Diagnostics under `voom/` include observation weights, log2-CPM, filter flags, design, library sizes, normalization factors, trend points/curve, and actual R/limma/edgeR versions and resolved settings. These are native R results; Python limma-style remains separate. This route fits independent observations; voomWithQualityWeights and block/duplicateCorrelation are not exposed. Each voom model is computed afresh.
+
+Example:
+```json
+{
+  "file_path": "ATTACHED_FILE",
+  "test_method": "voom",
+  "data_scale": "raw_count",
+  "is_log2": false,
+  "conditions": {"Control": ["C1", "C2", "C3"], "Treatment": ["T1", "T2", "T3"]},
+  "test_group": "Treatment",
+  "control_group": "Control",
+  "voom_normalization": "TMM",
+  "voom_filter_by_expr": true,
+  "lfc_shrinkage": "none",
+  "export_model_statistics": true
+}
+```
+
+`deseq2_r` calls the actual R/Bioconductor DESeq2 package through Rscript.
+Use this method when the user requests R DESeq2, R包的DESeq2, R版DESeq2, or
+Bioconductor DESeq2. The Agent defaults to PyDESeq2 for count-model calculations,
+including batch-task adapters and multi-group count normalization, preserving the
+existing Python precision workflow. An omitted count-data method or bare
+`test_method="deseq2"` uses `pydeseq2` unless the request explicitly selects R.
+Use `test_method="deseq2_r"` for R and `test_method="pydeseq2"` for Python.
+Explicit natural-language engine choices override planner-generated defaults;
+unrequested planner R choices must follow the PyDESeq2 default.
+Missing R/packages produce an actionable error for an explicit R request;
+never silently switch away from the selected engine.
+
+R DESeq2 requires finite, non-negative integer raw RNA-seq counts. Do not use
+TPM/FPKM or log2/normalized matrices. It shares the existing selected-feature
+prefilter (default total count >= 10 and enough nonzero samples for the design),
+sample alignment, batch and optional covariate preparation. The comparison is
+`test_group / control_group`: positive log2FC means higher in the test group.
+It calls `DESeq()` and `results(contrast=..., pAdjustMethod="BH" or "BY")`,
+preserving native pvalues, padj, and NA from Cook's outliers or independent
+filtering. `deseq2_alpha` defaults to 0.05 and controls R independent filtering;
+it is distinct from downstream result selection thresholds. Results use the
+unshrunk Wald GLM coefficient. Currently only `lfc_shrinkage="none"` is supported
+for this p-value tool's R route; PyDESeq2 adaptive MAP options are rejected.
+Batch RNA-seq adapters that already require shrinkage use R `apeglm` and require
+the R package apeglm; their pvalues/padj remain from the unshrunk Wald fit.
+
+The installer includes R, DESeq2, apeglm and their required dependency packages.
+Source-only execution needs an available R runtime with these packages. The
+optional `rscript_path` argument chooses an Rscript executable; otherwise the
+bridge checks `G2D_RSCRIPT`, `R_HOME`, PATH, then Windows R installation folders.
+Use standard `R_LIBS_USER`/`R_LIBS` for custom libraries. Missing R/packages or an
+R execution error fail explicitly. Package installation is never automatic.
+R package version, R version, executable, alpha and independent-filtering policy
+are saved in `pvalue_parameters.json` and its readable companion. Explicit
+`deseq2_fit_groups`/`deseq2_joint_model_id` support repeated contrasts from one
+fitted multi-level R model. For more than two groups, specify a test/control
+contrast and the fit-group list; an R omnibus LRT is not exposed here.
+
+Example Agent arguments:
+
+```json
+{
+  "file_path": "counts.csv",
+  "gene_col": "GeneID",
+  "conditions": {"Control": ["C1", "C2", "C3"], "Treatment": ["T1", "T2", "T3"]},
+  "control_group": "Control",
+  "test_group": "Treatment",
+  "test_method": "deseq2_r",
+  "data_scale": "raw_count",
+  "is_log2": false,
+  "lfc_shrinkage": "none",
+  "deseq2_alpha": 0.05
+}
+```
 
 For more than two condition groups, use multi-group settings instead of two-group contrast:
 
@@ -372,7 +484,7 @@ for each feature without imputation. The shared GUI/Agent fitting core records
 full-rank saturated fit keeps its coefficient and uses the empirical-Bayes
 prior for inferential variance.
 
-Use `deseq2` (implemented by PyDESeq2) for raw integer count data and `limma` for normalized/log2 expression matrices. The Agent `limma` route is the same feature-wise NaN-aware implementation used by Data Matrix Analysis, not a separate approximation. No `auto` method is exposed: when `test_method` is omitted, the local Agent resolves the concrete default from the confirmed data scale and records either `deseq2` or `limma` in `pvalue_parameters.txt`. Explicit t-test, paired, or non-parametric methods remain available.
+Use `pydeseq2` (the Agent default) for raw integer count data and `limma` for normalized/log2 expression matrices. The Agent `limma` route is the same feature-wise NaN-aware implementation used by Data Matrix Analysis, not a separate approximation. No `auto` method is exposed: when `test_method` is omitted, the local Agent resolves the concrete default from the confirmed data scale and records `pydeseq2` for raw counts or `limma` for normalized data; an explicit R request is recorded as `deseq2_r` in `pvalue_parameters.txt`. Bare `deseq2` follows the current engine preference. Explicit t-test, paired, or non-parametric methods remain available.
 For PyDESeq2 results, `lfc_shrinkage` accepts `none` (the default) or
 `pydeseq2_adaptive_map`. The latter applies PyDESeq2's heavy-tailed adaptive MAP
 prior to the safely resolved contrast coefficient. It is not advertised as an
@@ -1365,3 +1477,16 @@ The overall run status is `completed` only when every requested deliverable is c
 
 The chat should return output folder, result file paths, and image paths so users can extract result files and images. Generated image files should be previewed inline in the conversation when possible. For plots and result tables, include practical explanations of why the output was produced and what it is useful for. The reproducibility files should include AI model/API Base/output folder settings and per-step effective parameters, but never the API key. Users can ask the chat to open the output folder or copy the output path.
 
+
+## Detailed workflow records
+
+Cache controls: every registered tool and `run_agent_plan` accepts `force_recompute` (default false) and `use_cache` (default true). The original human request also controls the executor directly: “不要读取缓存 / 强制重算 / bypass cache” skips existing task, mapping, enrichment, parsed table and model cache reads and saves fresh valid results. “禁用缓存 / 不要使用缓存 / disable cache” disables both reads and writes. A child step cannot weaken an inherited bypass. `force_continue` only permits disclosed analysis assumptions; it does not bypass caches. No existing caches are deleted and the default is restored for the next request. Scientific input resources (bundled R, GMT, annotation databases) remain available. The run records the effective policy and bypass counters in `04_parameters/cache_policy.json`, task summaries, step results and logs. Empty online acquisition results are not cached as biological negatives.
+
+The executor records factual operations automatically when detail_mode is detailed or the original request asks for detailed steps, full workflow records, tool/parameter rationale, or intermediate materials. Preserve the user's scientific scope, all dependency steps and explicit parameters; do not add scientific tasks merely to create a longer report. The local executor resolves this reporting policy separately from method/threshold selection. Use plan-level detail_mode: auto/detailed/standard when explicitly specified. Reports and full materials are saved under 08_detailed_record; per-question records are indexed under 07_tasks. New metadata includes detailed_report_path, detail_record_status and detail_record_errors. Saved-evidence reconstruction uses build_detailed_report with the existing task_dir; it never reruns analysis and must mark unavailable historical materials. For requests to explain a previous completed task, prefer this tool; rerun only if the user requests a new analysis. Record limma-style as the actual Python implementation, ORA foreground/background and GSEA full rankings. Full usage: detailed_record_usage.md.
+
+完整的运行记录、完整运行日志、完整的执行记录、complete execution report、full run record 均自动启用详细记录；对应否定表达会关闭本次记录。历史批量任务补充报告会读取已有阶段材料，并保留未保存信息的缺项说明，不重跑分析。
+
+
+### Saved pathway answers (`query_pathway_results`)
+
+After analysis, finish requested answer extraction instead of stopping at a generic table. Use `file_paths: ["STEP_RESULT:analysis_step:result_files"]` (or explicit saved output paths). `operation: gene_membership` ranks the complete DE result using question-directed thresholds, then joins exact gene tokens to the actual GMT; exports Top-N genes, all memberships, significant memberships, BRITE separately and explicit no-match rows. `operation: category_counts` applies the requested pathway significance policy to one full collection/method and counts unique pathway IDs by the bundled KEGG hierarchy. Immune includes 09151 (immune system) and 09163 (immune disease), with separate subtotals; metabolism is 09100. Custom categories accept explicit `category_roots`. Report the method, collection, threshold/fallback, union count and classification source. Never substitute leading-edge membership for full GMT membership, truncated-name keyword matching for hierarchy classification, missing inputs for zero, or completed calculations for a completed requested answer. GUI, CLI and MCP use the same executor and completion guard.

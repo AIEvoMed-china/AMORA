@@ -1,4 +1,10 @@
 import pandas as pd
+
+try:
+    from Connect.agent.cache_policy import cache_reads_allowed, cache_writes_allowed
+except ImportError:
+    from agent.cache_policy import cache_reads_allowed, cache_writes_allowed
+
 import numpy as np
 import mygene
 import gzip
@@ -31,8 +37,10 @@ _JOBLIB_TEMP = _choose_joblib_temp_dir()
 os.environ.setdefault('LOKY_MAX_CPU_COUNT', '1')
 os.environ.setdefault('JOBLIB_TEMP_FOLDER', _JOBLIB_TEMP)
 
-from pydeseq2.dds import DeseqDataSet
-from pydeseq2.ds import DeseqStats
+try:
+    from agent.precision_inference import PrecisionDeseqDataSet as DeseqDataSet, PrecisionDeseqStats as DeseqStats
+except ImportError:
+    from Connect.agent.precision_inference import PrecisionDeseqDataSet as DeseqDataSet, PrecisionDeseqStats as DeseqStats
 try:
     from function.matrix_io import validate_feature_identifiers
 except ImportError:
@@ -83,7 +91,7 @@ def _deseq2_model_fingerprint(counts, metadata, design_formula):
 
 
 def _get_cached_deseq2_model(model_cache_key, fingerprint):
-    if not model_cache_key:
+    if not cache_reads_allowed("gui_deseq_model") or not model_cache_key:
         return None
     key = (str(model_cache_key), str(fingerprint))
     cached = _DESEQ2_MODEL_CACHE.get(key)
@@ -93,7 +101,7 @@ def _get_cached_deseq2_model(model_cache_key, fingerprint):
 
 
 def _put_cached_deseq2_model(model_cache_key, fingerprint, dds):
-    if not model_cache_key:
+    if not cache_writes_allowed("gui_deseq_model") or not model_cache_key:
         return
     key = (str(model_cache_key), str(fingerprint))
     _DESEQ2_MODEL_CACHE[key] = dds
@@ -314,7 +322,9 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
               model_cache_key=None,
               lfc_shrinkage=LFC_SHRINKAGE_NONE,
               lfc_shrinkage_adapt=True,
-              lfc_shrinkage_coefficient=None):#计算p值，排序并返回结果
+              lfc_shrinkage_coefficient=None,
+              deseq2_engine='pydeseq2', rscript_path=None,
+              deseq2_alpha=0.05):#计算p值，排序并返回结果
     """
     计算p值、log2FC和排序并返回结果
     
@@ -333,7 +343,21 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
         log2FC/lfcSE；Wald stat、pvalue 和 padj 始终保留未收缩结果。
     lfc_shrinkage_adapt : bool, optional
         是否由拟合的 LFC 自适应估计重尾先验尺度，默认 True。
+    deseq2_engine : str, optional
+        pydeseq2（默认）或 r。r 通过 Rscript 调用 Bioconductor DESeq2，
+        保留原生独立过滤后的 BH/BY padj，目前仅支持未收缩 Wald 结果。
+    rscript_path : str, optional
+        Rscript 可执行文件；省略时按 G2D_RSCRIPT、R_HOME、PATH 自动查找。
+    deseq2_alpha : float, optional
+        R DESeq2 独立过滤使用的 alpha，默认 0.05。
     """
+    deseq2_engine = str(deseq2_engine).strip().lower()
+    if deseq2_engine not in ('pydeseq2', 'r'):
+        raise ValueError('deseq2_engine must be pydeseq2 or r.')
+    if deseq2_engine == 'r' and str(lfc_shrinkage or 'none').lower() != 'none':
+        raise ValueError('R DESeq2 currently supports lfc_shrinkage="none"; PyDESeq2 shrinkage cannot be applied to an R fit.')
+    engine_label = 'R DESeq2' if deseq2_engine == 'r' else 'PyDESeq2'
+    r_result = None
     # 如果没有提供条件，使用默认设置
     validate_feature_identifiers(data.index, data.index.name or 'GeneID')
 
@@ -367,6 +391,11 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
         filtered_count = int(missing_row_mask.sum())
         print(f"GetPValue: Filtered out {filtered_count} genes with missing data (-1). Remaining: {len(counts_data)}")
     
+    if deseq2_engine == 'r':
+        values = counts_data.apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+        if (not np.isfinite(values).all() or (values < 0).any()
+                or not np.equal(values, np.floor(values)).all()):
+            raise ValueError('R DESeq2 requires finite, non-negative integer raw counts; normalized/log2 data and missing values are not accepted.')
     # 获取基因 ID 信息 - 优先使用 DataFrame 的 index 作为 geneid
     gene_ids = counts_data.index.values
     
@@ -462,60 +491,79 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
     model_fingerprint = _deseq2_model_fingerprint(
         counts_data_t, sample_info, design_formula
     )
-    dds = _get_cached_deseq2_model(model_cache_key, model_fingerprint)
-    if dds is None:
-        # 创建DeseqDataSet对象。在PyInstaller打包的应用中禁用多进程，
-        # 以避免弹出多个窗口。
-        dds = DeseqDataSet(
-            counts=counts_data_t,
-            metadata=sample_info,
-            design=design_formula,
-            n_cpus=1
-        )
-
-        # 一个 model_cache_key 对应一次完整多水平拟合；后续 contrast
-        # 只运行 DeseqStats，不重新估计 size factor 或 dispersion。
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            dds.deseq2()
-        _put_cached_deseq2_model(model_cache_key, model_fingerprint, dds)
-        model_cache_status = 'miss' if model_cache_key else 'disabled'
-    else:
-        model_cache_status = 'hit'
-    
-    # 执行统计分析
-    stat_res = DeseqStats(dds, contrast=contrast, n_cpus=1)
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        stat_res.summary()
-
-    # Preserve the unshrunk Wald result for inference, then optionally apply
-    # PyDESeq2's heavy-tailed adaptive MAP prior to the requested coefficient.
-    # lfc_shrink() leaves p-values unchanged by design; all exported p-values,
-    # adjusted p-values, and Wald statistics below come from the raw fit.
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        shrinkage = apply_deseq2_lfc_shrinkage(
-            stat_res,
-            factor=str(contrast[0]),
-            numerator=str(contrast[1]),
-            denominator=str(contrast[2]),
-            method=lfc_shrinkage,
-            adapt=bool(lfc_shrinkage_adapt),
-            requested_coefficient=lfc_shrinkage_coefficient,
-        )
-    
-    # 获取结果。PyDESeq2 提供原始 p 值和默认 BH padj；这里保留 BH
-    # 兼容性，并允许用户选择纯 Python 的 BY 校正。
-    results = shrinkage['raw_results'].copy()
-    shrunk_results = shrinkage['shrunk_results']
-    try:
-        from Connect.function.advanced_statistics import adjust_pvalues
-    except ImportError:
+    if deseq2_engine == 'r':
         try:
-            from function.advanced_statistics import adjust_pvalues
+            from function.r_deseq2 import run_r_deseq2
         except ImportError:
-            from advanced_statistics import adjust_pvalues
-    results['padj'], adjustment_diagnostics = adjust_pvalues(
-        results['pvalue'].to_numpy(), method=p_adjust_method
-    )
+            from Connect.function.r_deseq2 import run_r_deseq2
+        r_result = run_r_deseq2(
+            counts_data, sample_info, design_formula, contrast,
+            p_adjust_method=p_adjust_method, rscript_path=rscript_path,
+            cache_key=(str(model_cache_key) + '|' + model_fingerprint) if model_cache_key else None,
+            alpha=deseq2_alpha,
+        )
+        results = r_result['results'].copy()
+        normalized_counts = r_result['normalized_counts']
+        model_cache_status = r_result['runtime']['cache_status'] if model_cache_key else 'disabled'
+        shrunk_results = None
+        shrinkage = {'method': 'none', 'coefficient': '', 'adapt': False,
+                     'converged': pd.Series(pd.NA, index=results.index, dtype='boolean')}
+        adjustment_diagnostics = {'method': str(p_adjust_method).upper()}
+    else:
+        dds = _get_cached_deseq2_model(model_cache_key, model_fingerprint)
+        if dds is None:
+            # 创建DeseqDataSet对象。在PyInstaller打包的应用中禁用多进程，
+            # 以避免弹出多个窗口。
+            dds = DeseqDataSet(
+                counts=counts_data_t,
+                metadata=sample_info,
+                design=design_formula,
+                n_cpus=1
+            )
+
+            # 一个 model_cache_key 对应一次完整多水平拟合；后续 contrast
+            # 只运行 DeseqStats，不重新估计 size factor 或 dispersion。
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                dds.deseq2()
+            _put_cached_deseq2_model(model_cache_key, model_fingerprint, dds)
+            model_cache_status = 'miss' if model_cache_key else 'disabled'
+        else:
+            model_cache_status = 'hit'
+
+        # 执行统计分析
+        stat_res = DeseqStats(dds, contrast=contrast, n_cpus=1)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            stat_res.summary()
+
+        # Preserve the unshrunk Wald result for inference, then optionally apply
+        # PyDESeq2's heavy-tailed adaptive MAP prior to the requested coefficient.
+        # lfc_shrink() leaves p-values unchanged by design; all exported p-values,
+        # adjusted p-values, and Wald statistics below come from the raw fit.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            shrinkage = apply_deseq2_lfc_shrinkage(
+                stat_res,
+                factor=str(contrast[0]),
+                numerator=str(contrast[1]),
+                denominator=str(contrast[2]),
+                method=lfc_shrinkage,
+                adapt=bool(lfc_shrinkage_adapt),
+                requested_coefficient=lfc_shrinkage_coefficient,
+            )
+    
+        # 获取结果。PyDESeq2 提供原始 p 值和默认 BH padj；这里保留 BH
+        # 兼容性，并允许用户选择纯 Python 的 BY 校正。
+        results = shrinkage['raw_results'].copy()
+        shrunk_results = shrinkage['shrunk_results']
+        try:
+            from Connect.function.advanced_statistics import adjust_pvalues
+        except ImportError:
+            try:
+                from function.advanced_statistics import adjust_pvalues
+            except ImportError:
+                from advanced_statistics import adjust_pvalues
+        results['padj'], adjustment_diagnostics = adjust_pvalues(
+            results['pvalue'].to_numpy(), method=p_adjust_method
+        )
     
     # 确保results的索引与基因ID正确对应
     # 只有当results的长度与gene_ids匹配时才替换索引
@@ -545,7 +593,8 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
     # model. PyDESeq2 0.5 stores it in ``layers['normed_counts']`` and stores
     # size factors in ``obs['size_factors']``; it does not expose the legacy
     # ``dds.size_factors``/``dds.sizeFactors()`` attributes.
-    normalized_counts = _extract_deseq2_normalized_counts(dds, counts_data)
+    if deseq2_engine != 'r':
+        normalized_counts = _extract_deseq2_normalized_counts(dds, counts_data)
     
     # 计算log2FC值（基于标准化后的数据）
     # 从contrast中获取测试组和对照组
@@ -578,17 +627,25 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
     # fitted model includes dispersion, covariates, or unbalanced samples.
     if 'log2FoldChange' not in results_sorted.columns:
         raise RuntimeError(
-            'PyDESeq2 did not return log2FoldChange; the standard model log2FC '
+            f'{engine_label} did not return log2FoldChange; the standard model log2FC '
             'cannot be produced safely.'
         )
     model_columns = [
-        column for column in ('log2FoldChange', 'lfcSE', 'stat', 'pvalue', 'padj')
+        column for column in ('baseMean', 'log2FoldChange', 'lfcSE', 'stat', 'pvalue', 'padj')
         if column in results_sorted.columns
     ]
     AllendSel = results_sorted[model_columns].copy()
     AllendSel['geneid'] = AllendSel.index
     AllendSel['p_adjust_method'] = adjustment_diagnostics['method']
-    AllendSel['analysis_method'] = 'pydeseq2_covariate' if prepared_covariates.terms else 'pydeseq2'
+    engine_name = 'r_deseq2' if deseq2_engine == 'r' else 'pydeseq2'
+    AllendSel['analysis_method'] = engine_name + ('_covariate' if prepared_covariates.terms else '')
+    AllendSel['analysis_engine'] = engine_name
+    if r_result is not None:
+        for key in ('engine_version', 'r_version', 'rscript_path', 'independent_filtering', 'alpha'):
+            AllendSel['deseq2_' + key] = r_result['runtime'][key]
+        for key in ('fit_policy', 'dispersion_fit_type', 'locfit_maxk_used', 'locfit_capacity_retries'):
+            AllendSel['deseq2_' + key] = r_result['runtime'].get(key)
+        AllendSel.attrs['r_deseq2_runtime'] = r_result['runtime']
     AllendSel['model_formula'] = design_formula
     AllendSel['design_rank'] = design_diagnostics['design_rank']
     AllendSel['residual_df'] = design_diagnostics['residual_df']
@@ -615,7 +672,7 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
     AllendSel['log2fc_raw'] = model_log2fc
     AllendSel['lfcSE_raw'] = pd.to_numeric(AllendSel.get('lfcSE'), errors='coerce')
     AllendSel['wald_stat'] = pd.to_numeric(AllendSel.get('stat'), errors='coerce')
-    AllendSel['pvalue_source'] = 'unshrunk PyDESeq2 Wald test'
+    AllendSel['pvalue_source'] = f'unshrunk {engine_label} Wald test'
     AllendSel['lfc_shrinkage_method'] = shrinkage['method']
     AllendSel['lfc_shrinkage_coefficient'] = shrinkage['coefficient']
     AllendSel['lfc_shrinkage_adapt'] = bool(
@@ -652,7 +709,7 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
         AllendSel['lfc_shrinkage_status'] = 'not_requested'
         AllendSel['log2fc'] = model_log2fc
         AllendSel['log2fc_source'] = (
-            'PyDESeq2 log2FoldChange (Wald GLM coefficient)'
+            f'{engine_label} log2FoldChange (Wald GLM coefficient)'
         )
     
     # 计算每组的标准化后平均值
@@ -675,9 +732,11 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
         import gc
         # A cached dds must remain alive for later contrasts in the same joint
         # model.  Non-cached models can be released immediately.
-        if not model_cache_key:
-            del dds
-        del stat_res, results, results_sorted, normalized_counts, counts_data_t
+        if deseq2_engine != 'r':
+            if not model_cache_key:
+                del dds
+            del stat_res
+        del results, results_sorted, normalized_counts, counts_data_t
         gc.collect()
     except Exception:
         pass
@@ -698,7 +757,8 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
                         continuous_covariates=None,
                         categorical_covariates=None,
                         covariate_sample_column=None,
-                        standardize_covariates=True):
+                        standardize_covariates=True,
+                        deseq2_engine='pydeseq2', rscript_path=None):
     """
     多组比较 p 值计算（Omnibus + Post-hoc 分离模式）
     
@@ -853,24 +913,38 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
         counts_t = counts_df.T.astype(int)
         counts_t.index = all_samples
         
-        # 创建 DESeq2 数据集
-        dds = DeseqDataSet(
-            counts=counts_t,
-            metadata=metadata,
-            design=covariate_formula(prepared_covariates),
-            refit_cooks=True,
-            n_cpus=1
-        )
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            dds.deseq2()
+        if deseq2_engine == 'r':
+            try:
+                from function.r_deseq2 import run_r_deseq2
+            except ImportError:
+                from Connect.function.r_deseq2 import run_r_deseq2
+            target = next(group for group in condition_names if group != selected_reference)
+            fitted = run_r_deseq2(counts_df, metadata, covariate_formula(prepared_covariates),
+                                  ['condition', target, selected_reference], rscript_path=rscript_path)
+            normalized_counts = fitted['normalized_counts']
+            _log('R DESeq2 normalization completed; downstream omnibus/post-hoc methods are unchanged.')
+        elif deseq2_engine == 'pydeseq2':
+            # 创建 DESeq2 数据集
+            dds = DeseqDataSet(
+                counts=counts_t,
+                metadata=metadata,
+                design=covariate_formula(prepared_covariates),
+                refit_cooks=True,
+                n_cpus=1
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                dds.deseq2()
         
-        # 获取归一化计数
-        normalized_counts = pd.DataFrame(
-            dds.layers['normed_counts'],
-            index=all_samples,
-            columns=gene_ids
-        ).T  # genes x samples
+            # 获取归一化计数
+            normalized_counts = pd.DataFrame(
+                dds.layers['normed_counts'],
+                index=all_samples,
+                columns=gene_ids
+            ).T  # genes x samples
         
+        else:
+            raise ValueError('deseq2_engine must be r or pydeseq2.')
+
         # 使用归一化数据进行后续分析
         analysis_df = normalized_counts
         if use_pycombat:
@@ -984,6 +1058,10 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
     
     # 构建结果 DataFrame
     results_df = pd.DataFrame({'geneid': gene_ids})
+    results_df['count_normalization_engine'] = ('r_deseq2' if deseq2_engine == 'r' else 'pydeseq2') if is_raw_count else 'none'
+    if is_raw_count and deseq2_engine == 'r':
+        results_df['deseq2_engine_version'] = fitted['runtime']['engine_version']
+        results_df['deseq2_r_version'] = fitted['runtime']['r_version']
     # 保持向后兼容的列名
     results_df['anova_fstat'] = omnibus_stats
     results_df['anova_pvalue'] = omnibus_pvalues
@@ -1018,7 +1096,11 @@ def GetMultiGroupPValue(data, conditions, batch_info=None, is_log2=False,
                 p_adjust_method=p_adjust_method,
             )
         elif posthoc_method == 'games_howell':
-            _run_posthoc_games_howell(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs)
+            _run_posthoc_games_howell(
+                results_df, analysis_df, gene_ids, conditions,
+                condition_names, comparison_pairs,
+                p_adjust_method=p_adjust_method,
+            )
         elif posthoc_method == 'dunn':
             _run_posthoc_dunn(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs)
         elif posthoc_method == 'bonferroni':
@@ -1197,71 +1279,85 @@ def _run_posthoc_tukey(results_df, analysis_df, gene_ids, conditions,
         results_df[f'{pair_key}_padj'] = all_padj[start:stop]
 
 
-def _run_posthoc_games_howell(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs):
-    """Games-Howell post-hoc test"""
-    import scikit_posthocs as sp
-    from statsmodels.stats.multitest import multipletests
-    import numpy as np
-    import pandas as pd
-    
-    all_pvalues = []
-    pair_results = {f"{a}_vs_{b}": {'log2fc': [], 'pvalue': []} for a, b in comparison_pairs}
-    
-    for gene in gene_ids:
-        # Build dataframe for this gene
-        vals_list = []
-        groups_list = []
-        group_means = {}
-        for cond_name in condition_names:
-            valid_samples = [s for s in conditions[cond_name] if s in analysis_df.columns]
-            if valid_samples:
-                vals = analysis_df.loc[gene, valid_samples].values.astype(float)
-                vals = vals[~np.isnan(vals)]
-                vals_list.extend(vals)
-                groups_list.extend([cond_name] * len(vals))
-                group_means[cond_name] = np.mean(vals) if len(vals) > 0 else 0.0
-        
-        gene_pvals = {}
-        if len(set(groups_list)) >= 2 and len(vals_list) >= 3:
-            try:
-                df_gene = pd.DataFrame({'value': vals_list, 'group': groups_list})
-                ph_result = sp.posthoc_gameshowell(df_gene, val_col='value', group_col='group')
-                for cond_a, cond_b in comparison_pairs:
-                    if cond_a in ph_result.index and cond_b in ph_result.columns:
-                        gene_pvals[(cond_a, cond_b)] = ph_result.loc[cond_a, cond_b]
-                    elif cond_b in ph_result.index and cond_a in ph_result.columns:
-                        gene_pvals[(cond_a, cond_b)] = ph_result.loc[cond_b, cond_a]
-            except Exception:
-                pass
-        
-        for cond_a, cond_b in comparison_pairs:
-            pair_key = f"{cond_a}_vs_{cond_b}"
-            log2fc = group_means.get(cond_a, 0) - group_means.get(cond_b, 0)
-            pair_results[pair_key]['log2fc'].append(log2fc)
-            pval = gene_pvals.get((cond_a, cond_b), 1.0)
-            pair_results[pair_key]['pvalue'].append(pval)
-            all_pvalues.append(pval)
-    
-    # FDR correction
-    if all_pvalues:
-        valid_mask = np.array([not np.isnan(p) for p in all_pvalues])
-        if valid_mask.sum() > 0:
-            valid_pvals = np.array(all_pvalues)[valid_mask]
-            _, padj_vals, _, _ = multipletests(valid_pvals, method='fdr_bh')
-            all_padj = np.full(len(all_pvalues), np.nan)
-            all_padj[valid_mask] = padj_vals
-        else:
-            all_padj = np.full(len(all_pvalues), np.nan)
-    else:
-        all_padj = np.array([])
-    
-    idx = 0
+def _run_posthoc_games_howell(results_df, analysis_df, gene_ids, conditions,
+                            condition_names, comparison_pairs,
+                            p_adjust_method='BH'):
+    """Games-Howell using pairwise variances and Welch-Satterthwaite df.
+
+    The pvalue column already accounts for within-feature group comparisons
+    via the studentized range distribution. The padj column additionally
+    applies the selected BH/BY correction across all valid feature/pair tests.
+    Non-finite observations are omitted per feature. A pair needs two finite
+    observations per group and positive combined variance; undefined tests
+    remain NaN instead of being reported as nonsignificant.
+    """
+    from scipy.stats import studentized_range
+    try:
+        from function.advanced_statistics import adjust_pvalues
+    except ImportError:
+        from Connect.function.advanced_statistics import adjust_pvalues
+
+    gene_ids = list(gene_ids)
     n_genes = len(gene_ids)
-    for pair_key in pair_results:
-        results_df[f'{pair_key}_log2fc'] = pair_results[pair_key]['log2fc']
-        results_df[f'{pair_key}_pvalue'] = pair_results[pair_key]['pvalue']
-        results_df[f'{pair_key}_padj'] = all_padj[idx:idx + n_genes].tolist() if len(all_padj) > 0 else [1.0] * n_genes
-        idx += n_genes
+    means, counts, variance_of_mean = {}, {}, {}
+    # Include every observed group in the family, even if a particular pair
+    # cannot estimate a variance because one group has only one observation.
+    present_groups = np.zeros(n_genes, dtype=int)
+    for condition in condition_names:
+        columns = [s for s in conditions[condition] if s in analysis_df.columns]
+        values = analysis_df.loc[gene_ids, columns].to_numpy(dtype=float)
+        finite = np.isfinite(values)
+        n = finite.sum(axis=1)
+        mean = np.divide(
+            np.where(finite, values, 0.0).sum(axis=1), n,
+            out=np.full(n_genes, np.nan), where=n > 0,
+        )
+        centered = np.where(finite, values - mean[:, None], 0.0)
+        sample_variance = np.divide(
+            np.square(centered).sum(axis=1), n - 1,
+            out=np.full(n_genes, np.nan), where=n > 1,
+        )
+        means[condition], counts[condition] = mean, n
+        variance_of_mean[condition] = np.divide(
+            sample_variance, n, out=np.full(n_genes, np.nan), where=n > 1,
+        )
+        present_groups += n > 0
+
+    pair_results = {}
+    for a, b in comparison_pairs:
+        difference = means[a] - means[b]
+        v_a, v_b = variance_of_mean[a], variance_of_mean[b]
+        combined = v_a + v_b
+        valid = (
+            (counts[a] > 1) & (counts[b] > 1) & (present_groups > 1)
+            & np.isfinite(difference) & np.isfinite(combined) & (combined > 0)
+        )
+        pvalues = np.full(n_genes, np.nan)
+        if valid.any():
+            # Normalized weights avoid squaring very small or large variances.
+            weight_a = v_a[valid] / combined[valid]
+            weight_b = v_b[valid] / combined[valid]
+            df = 1.0 / (
+                weight_a ** 2 / (counts[a][valid] - 1)
+                + weight_b ** 2 / (counts[b][valid] - 1)
+            )
+            q = np.abs(difference[valid]) / np.sqrt(combined[valid] / 2.0)
+            pvalues[valid] = np.clip(
+                studentized_range.sf(q, present_groups[valid], df), 0.0, 1.0,
+            )
+        pair_results[f'{a}_vs_{b}'] = {'log2fc': difference, 'pvalue': pvalues}
+
+    if not pair_results:
+        return
+    # Flatten and restore in the same pair-major order. The previous code
+    # collected gene-major values and assigned them to pair-major columns.
+    all_pvalues = np.concatenate([item['pvalue'] for item in pair_results.values()])
+    all_padj, _ = adjust_pvalues(all_pvalues, method=p_adjust_method)
+    for pair_index, (key, item) in enumerate(pair_results.items()):
+        start = pair_index * n_genes
+        results_df[f'{key}_log2fc'] = item['log2fc']
+        results_df[f'{key}_pvalue'] = item['pvalue']
+        results_df[f'{key}_padj'] = all_padj[start:start + n_genes]
 
 
 def _run_posthoc_dunn(results_df, analysis_df, gene_ids, conditions, condition_names, comparison_pairs):

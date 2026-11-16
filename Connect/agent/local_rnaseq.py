@@ -14,7 +14,11 @@ from typing import Any, Dict, Iterable, Optional, Sequence
 
 import pandas as pd
 
-from .differential_analysis import run_pydeseq2_model
+from .cache_policy import cache_reads_allowed, cache_writes_allowed
+
+from .differential_analysis import run_deseq2_model
+from .deseq2_policy import current_deseq2_engine
+from .task_artifacts import archive_snapshot, restore_snapshot
 
 
 _ADAPTER_CACHE: Dict[tuple[Any, ...], Dict[str, Any]] = {}
@@ -30,7 +34,7 @@ def _adapter_key(namespace: str, paths: Sequence[Path]) -> tuple[Any, ...]:
                 handle.seek(offset)
                 digest.update(handle.read(8192))
         records.append((path.name.casefold(), size, digest.hexdigest()))
-    return (namespace, *records)
+    return (namespace, current_deseq2_engine(), *records)
 
 
 def _named(paths: Iterable[Path], *tokens: str) -> Optional[Path]:
@@ -55,13 +59,13 @@ def _extend_contract(result: Dict[str, Any], **values: Any) -> None:
     result["analysis_contract"] = contract
 
 
-def strain_mutant_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
+def strain_mutant_analysis(paths: Sequence[Path], *, artifact_context: Any = None) -> Dict[str, Any]:
     counts_path = _named(paths, "raw_counts")
     metadata_path = _named(paths, "experiment_metadata")
     if not counts_path or not metadata_path:
         raise ValueError("Raw counts and experiment metadata are required.")
     cache_key = _adapter_key("strain_mutants", [counts_path, metadata_path])
-    if cache_key in _ADAPTER_CACHE:
+    if cache_reads_allowed("rnaseq_adapter") and cache_key in _ADAPTER_CACHE and restore_snapshot(artifact_context, _ADAPTER_CACHE[cache_key].get("_artifact_snapshot")):
         return _ADAPTER_CACHE[cache_key]
     counts = pd.read_csv(counts_path, index_col=0, low_memory=False)
     metadata = pd.read_csv(metadata_path)
@@ -76,7 +80,7 @@ def strain_mutant_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
     metadata["Replicate"] = metadata["Replicate"].astype(str)
     metadata["Media"] = metadata["Media"].astype(str).str.replace("-", "", regex=False)
     counts = counts.loc[:, [sample for sample in metadata.index if sample in counts.columns]].T
-    result = run_pydeseq2_model(
+    result = run_deseq2_model(
         counts=counts,
         metadata=metadata[["Replicate", "Strain", "Media"]],
         design="~Replicate+Strain+Media",
@@ -87,6 +91,7 @@ def strain_mutant_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
         },
         source_files=[counts_path, metadata_path],
         cache_namespace="strain_mutants_replicate_media_v1",
+        artifact_context=artifact_context,
     )
     _extend_contract(
         result,
@@ -95,11 +100,13 @@ def strain_mutant_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
         sample_id_normalization="removed hyphens from Azenta sample identifiers",
     )
     result["files"] = [str(counts_path), str(metadata_path)]
-    _ADAPTER_CACHE[cache_key] = result
+    result["_artifact_snapshot"] = archive_snapshot(artifact_context)
+    if cache_writes_allowed("rnaseq_adapter"):
+        _ADAPTER_CACHE[cache_key] = result
     return result
 
 
-def asxl1_analysis(paths: Sequence[Path], *, tissue: str) -> Dict[str, Any]:
+def asxl1_analysis(paths: Sequence[Path], *, tissue: str, artifact_context: Any = None) -> Dict[str, Any]:
     counts_path = next(
         (path for path in paths if tissue.casefold() in path.name.casefold() and "featurecounts" in path.name.casefold()),
         None,
@@ -113,7 +120,7 @@ def asxl1_analysis(paths: Sequence[Path], *, tissue: str) -> Dict[str, Any]:
         raise ValueError(f"ASXL1 {tissue} count data and metadata are required.")
     source_paths = [counts_path, metadata_path] + ([annotation_path] if annotation_path else [])
     cache_key = _adapter_key(f"asxl1_{tissue.casefold()}", source_paths)
-    if cache_key in _ADAPTER_CACHE:
+    if cache_reads_allowed("rnaseq_adapter") and cache_key in _ADAPTER_CACHE and restore_snapshot(artifact_context, _ADAPTER_CACHE[cache_key].get("_artifact_snapshot")):
         return _ADAPTER_CACHE[cache_key]
     counts = pd.read_csv(counts_path, sep=r"\s+", index_col=0, low_memory=False)
     metadata = pd.read_excel(metadata_path)
@@ -127,7 +134,7 @@ def asxl1_analysis(paths: Sequence[Path], *, tissue: str) -> Dict[str, Any]:
     shared = [sample for sample in metadata.index if sample in counts.columns]
     counts = counts.loc[:, shared].T
     metadata = metadata.loc[shared]
-    result = run_pydeseq2_model(
+    result = run_deseq2_model(
         counts=counts,
         metadata=metadata[["sex", "condition"]],
         design="~sex+condition",
@@ -135,6 +142,7 @@ def asxl1_analysis(paths: Sequence[Path], *, tissue: str) -> Dict[str, Any]:
         shrink_coefficients={"disease_vs_control": "condition[T.disease]"},
         source_files=[counts_path, metadata_path],
         cache_namespace=f"asxl1_{tissue.casefold()}_sex_condition_v1",
+        artifact_context=artifact_context,
     )
     _extend_contract(
         result,
@@ -149,18 +157,20 @@ def asxl1_analysis(paths: Sequence[Path], *, tissue: str) -> Dict[str, Any]:
             gene_names = dict(zip(annotation["gene_id"].astype(str), annotation["gene_name"].astype(str)))
     result["gene_names"] = gene_names
     result["files"] = [str(counts_path), str(metadata_path)] + ([str(annotation_path)] if annotation_path else [])
-    _ADAPTER_CACHE[cache_key] = result
+    result["_artifact_snapshot"] = archive_snapshot(artifact_context)
+    if cache_writes_allowed("rnaseq_adapter"):
+        _ADAPTER_CACHE[cache_key] = result
     return result
 
 
-def immune_sex_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
+def immune_sex_analysis(paths: Sequence[Path], *, artifact_context: Any = None) -> Dict[str, Any]:
     counts_path = _named(paths, "batchcorrectedreadcounts")
     metadata_path = _named(paths, "sample_annotated")
     annotation_path = _named(paths, "genemetainfo")
     if not counts_path or not metadata_path or not annotation_path:
         raise ValueError("Batch-corrected counts, sample annotations, and gene metadata are required.")
     cache_key = _adapter_key("immune_sex", [counts_path, metadata_path, annotation_path])
-    if cache_key in _ADAPTER_CACHE:
+    if cache_reads_allowed("rnaseq_adapter") and cache_key in _ADAPTER_CACHE and restore_snapshot(artifact_context, _ADAPTER_CACHE[cache_key].get("_artifact_snapshot")):
         return _ADAPTER_CACHE[cache_key]
     metadata = pd.read_csv(metadata_path, index_col=0)
     metadata.index = metadata.index.astype(str)
@@ -194,7 +204,7 @@ def immune_sex_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
         ).T
         counts = counts.loc[:, counts.sum(axis=0).ge(10)]
         subset_metadata = subset_metadata.loc[sample_ids]
-        model_results[subset_name] = run_pydeseq2_model(
+        model_results[subset_name] = run_deseq2_model(
             counts=counts,
             metadata=subset_metadata,
             design=str(spec["design"]),
@@ -202,6 +212,7 @@ def immune_sex_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
             shrink_coefficients={"male_vs_female": "sex[T.M]"},
             source_files=[counts_path, metadata_path],
             cache_namespace=f"immune_sex_{subset_name}_v1",
+            artifact_context=artifact_context,
         )
         _extend_contract(
             model_results[subset_name],
@@ -220,18 +231,20 @@ def immune_sex_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
         "protein_coding_genes": protein_coding,
         "non_protein_coding_genes": all_annotated - protein_coding,
         "files": [str(counts_path), str(metadata_path), str(annotation_path)],
+        "_artifact_snapshot": archive_snapshot(artifact_context),
     }
-    _ADAPTER_CACHE[cache_key] = result
+    if cache_writes_allowed("rnaseq_adapter"):
+        _ADAPTER_CACHE[cache_key] = result
     return result
 
 
-def combination_treatment_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
+def combination_treatment_analysis(paths: Sequence[Path], *, artifact_context: Any = None) -> Dict[str, Any]:
     counts_path = _named(paths, "counts_raw_unfiltered")
     metadata_path = _named(paths, "sample_layout")
     if not counts_path or not metadata_path:
         raise ValueError("Raw treatment counts and sample layout are required.")
     cache_key = _adapter_key("combination_treatment", [counts_path, metadata_path])
-    if cache_key in _ADAPTER_CACHE:
+    if cache_reads_allowed("rnaseq_adapter") and cache_key in _ADAPTER_CACHE and restore_snapshot(artifact_context, _ADAPTER_CACHE[cache_key].get("_artifact_snapshot")):
         return _ADAPTER_CACHE[cache_key]
     raw = pd.read_csv(counts_path, index_col=0, low_memory=False)
     raw = raw.loc[(raw > 10).sum(axis=1).gt(0)]
@@ -244,7 +257,7 @@ def combination_treatment_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
     samples = [sample for sample in metadata.index if sample in raw.columns]
     counts = raw.loc[:, samples].T
     metadata = metadata.loc[samples]
-    result = run_pydeseq2_model(
+    result = run_deseq2_model(
         counts=counts,
         metadata=metadata,
         design="~Group",
@@ -253,6 +266,7 @@ def combination_treatment_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
         },
         source_files=[counts_path, metadata_path],
         cache_namespace="cisplatin_cbd_combo_group_v1",
+        artifact_context=artifact_context,
     )
     _extend_contract(
         result,
@@ -261,16 +275,18 @@ def combination_treatment_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
         prefilter_source="dataset_adapter_rule",
     )
     result["files"] = [str(counts_path), str(metadata_path)]
-    _ADAPTER_CACHE[cache_key] = result
+    result["_artifact_snapshot"] = archive_snapshot(artifact_context)
+    if cache_writes_allowed("rnaseq_adapter"):
+        _ADAPTER_CACHE[cache_key] = result
     return result
 
 
-def knockdown_replicate_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
+def knockdown_replicate_analysis(paths: Sequence[Path], *, artifact_context: Any = None) -> Dict[str, Any]:
     counts_path = _named(paths, "count")
     if not counts_path:
         raise ValueError("A count.csv table is required.")
     cache_key = _adapter_key("knockdown_replicates", [counts_path])
-    if cache_key in _ADAPTER_CACHE:
+    if cache_reads_allowed("rnaseq_adapter") and cache_key in _ADAPTER_CACHE and restore_snapshot(artifact_context, _ADAPTER_CACHE[cache_key].get("_artifact_snapshot")):
         return _ADAPTER_CACHE[cache_key]
     genes_by_samples = pd.read_csv(counts_path, index_col=0, low_memory=False)
     genes_by_samples = genes_by_samples.loc[(genes_by_samples > 10).sum(axis=1).gt(0)]
@@ -288,7 +304,7 @@ def knockdown_replicate_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
         "without_third_replicates": ["KL1", "KL2", "WL1", "WL2"],
     }.items():
         samples = [sample for sample in sample_ids if sample in genes_by_samples.columns]
-        models[name] = run_pydeseq2_model(
+        models[name] = run_deseq2_model(
             counts=genes_by_samples.loc[:, samples].T,
             metadata=metadata.loc[samples],
             design="~condition",
@@ -296,6 +312,7 @@ def knockdown_replicate_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
             shrink_coefficients={"wt_vs_kd": "condition[T.WT]"},
             source_files=[counts_path],
             cache_namespace=f"ube2m_{name}_v1",
+            artifact_context=artifact_context,
         )
         _extend_contract(
             models[name],
@@ -306,5 +323,7 @@ def knockdown_replicate_analysis(paths: Sequence[Path]) -> Dict[str, Any]:
             exclusion_source="explicit_user" if name == "without_third_replicates" else "none",
         )
     result = {"models": models, "files": [str(counts_path)]}
-    _ADAPTER_CACHE[cache_key] = result
+    result["_artifact_snapshot"] = archive_snapshot(artifact_context)
+    if cache_writes_allowed("rnaseq_adapter"):
+        _ADAPTER_CACHE[cache_key] = result
     return result

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+from collections import Counter
 from typing import Any
 
 import pandas as pd
@@ -31,6 +33,34 @@ _IDENTIFIER_NAME_SCORES = {
 }
 
 _MISSING_IDENTIFIER_TEXT = {"", "nan", "none", "null", "na", "n/a"}
+
+
+def matrix_file_prefixes(file_paths) -> list[str]:
+    """Keep source stems, adding parent folders/suffixes for repeated names.
+
+    Multiple omics exports often share both a filename and sample columns.
+    Their prefixes must differ before merging so label lookup remains 1-D and
+    per-sample omics/scale metadata cannot overwrite another source's values.
+    """
+    paths = [os.fspath(path) for path in file_paths]
+    stems = [os.path.splitext(os.path.basename(path))[0] for path in paths]
+    counts = Counter(stem.casefold() for stem in stems)
+    used = {stem.casefold() for stem in stems if counts[stem.casefold()] == 1}
+    prefixes = []
+    for path, stem in zip(paths, stems):
+        if counts[stem.casefold()] == 1:
+            prefixes.append(stem)
+            continue
+        parent = os.path.basename(os.path.dirname(path))
+        base = f'{parent}_{stem}' if parent else stem
+        prefix = base
+        suffix = 2
+        while prefix.casefold() in used:
+            prefix = f'{base}_{suffix}'
+            suffix += 1
+        used.add(prefix.casefold())
+        prefixes.append(prefix)
+    return prefixes
 
 
 def _normalized_name(value: Any) -> str:

@@ -67,6 +67,7 @@ class RequirementSpec(JsonContract):
     aggregation: Dict[str, Any] = field(default_factory=dict)
     rounding_digits: Optional[int] = None
     requested_output: str = "unspecified"
+    reporting: Dict[str, Any] = field(default_factory=dict)
     explicit_source_hints: List[str] = field(default_factory=list)
     source_selection: Dict[str, Any] = field(default_factory=dict)
     source_bindings: List[Dict[str, Any]] = field(default_factory=list)
@@ -103,6 +104,7 @@ class RequirementSpec(JsonContract):
             aggregation=dict(source.get("aggregation") or {}) if isinstance(source.get("aggregation"), Mapping) else {},
             rounding_digits=rounding,
             requested_output=str(source.get("requested_output") or "unspecified"),
+            reporting=dict(source.get("reporting") or {}) if isinstance(source.get("reporting"), Mapping) else {},
             explicit_source_hints=_string_list(source.get("explicit_source_hints")),
             source_selection=(
                 dict(source.get("source_selection") or {})

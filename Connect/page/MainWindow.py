@@ -1,6 +1,11 @@
 import sys
 import os
 
+# Isolated precision-test process profile, before numerical imports.
+for _precision_thread_variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_precision_thread_variable] = "1"
+os.environ["G2D_PRECISION_POLICY"] = "g2d-precision-fast-20261015-r1"
+
 
 def _run_enrichment_worker_before_gui_imports():
     """Dispatch frozen enrichment workers before loading the full GUI stack."""
@@ -37,8 +42,8 @@ import warnings
 
 def _choose_joblib_temp_dir():
     candidates = [
-        os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'Gene2DiseaseTools', 'joblib_tmp'),
-        os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools_joblib_tmp'),
+        os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'Gene2DiseaseTools_PrecisionFast', 'joblib_tmp'),
+        os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools_PrecisionFast_joblib_tmp'),
     ]
     for candidate in candidates:
         try:
@@ -74,13 +79,11 @@ _IS_FROZEN = getattr(sys, 'frozen', False)
 
 def get_resource_path(relative_path):
     """Get the correct path for resource files, supporting PyInstaller packaged environment"""
-    if _IS_FROZEN:
-        # After PyInstaller packaging, resource files are in the _MEIPASS directory
-        base_path = sys._MEIPASS
-    else:
-        # Development environment, use parent directory of the file
-        base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base_path, relative_path)
+    try:
+        from Connect.function.resource_paths import get_resource_path as resolve
+    except ImportError:
+        from function.resource_paths import get_resource_path as resolve
+    return resolve(relative_path)
 
 # Add project, Connect, and function directories to Python path to enable
 # imports in both source runs and PyInstaller worker threads.
@@ -90,26 +93,37 @@ for _path in (_PROJECT_ROOT, _CONNECT_ROOT, os.path.join(_CONNECT_ROOT, 'functio
     if _path and _path not in sys.path:
         sys.path.append(_path)
 
+try:
+    from Connect.agent.detailed_record import DetailedRecorder, recorded_tool as _record_detail_tool, recorder_for as _detail_recorder_for, resolve_detail_policy, recorded_computation as _record_detail_computation, recorded_operation as _record_detail_operation
+    from Connect.agent import detailed_materials as _detail_materials
+except ImportError:
+    from agent.detailed_record import DetailedRecorder, recorded_tool as _record_detail_tool, recorder_for as _detail_recorder_for, resolve_detail_policy, recorded_computation as _record_detail_computation, recorded_operation as _record_detail_operation
+    from agent import detailed_materials as _detail_materials
+
 _TASK_UNDERSTANDING_MODULE = None
 _TASK_SOLVER_MODULE = None
 _AGENT_OUTCOMES_MODULE = None
 _RESOURCE_VERSIONING_MODULE = None
+_PLOT_INTENT_MODULE = None
 try:
     from Connect.agent import task_understanding as _TASK_UNDERSTANDING_MODULE
     from Connect.agent import task_solver as _TASK_SOLVER_MODULE
     from Connect.agent import outcomes as _AGENT_OUTCOMES_MODULE
     from Connect.agent import resource_versioning as _RESOURCE_VERSIONING_MODULE
+    from Connect.agent import plot_intent as _PLOT_INTENT_MODULE
 except Exception:
     try:
         from agent import task_understanding as _TASK_UNDERSTANDING_MODULE
         from agent import task_solver as _TASK_SOLVER_MODULE
         from agent import outcomes as _AGENT_OUTCOMES_MODULE
         from agent import resource_versioning as _RESOURCE_VERSIONING_MODULE
+        from agent import plot_intent as _PLOT_INTENT_MODULE
     except Exception:
         _TASK_UNDERSTANDING_MODULE = None
         _TASK_SOLVER_MODULE = None
         _AGENT_OUTCOMES_MODULE = None
         _RESOURCE_VERSIONING_MODULE = None
+        _PLOT_INTENT_MODULE = None
 
 def _import_task_understanding_attr(attr_name):
     import importlib
@@ -171,6 +185,22 @@ def _import_resource_versioning_attr(attr_name):
             errors.append(f'{module_name}: {exc}')
     raise ImportError(f'Could not import resource_versioning.{attr_name}: ' + ' | '.join(errors))
 
+
+def _import_plot_intent_attr(attr_name):
+    import importlib
+
+    if _PLOT_INTENT_MODULE is not None and hasattr(_PLOT_INTENT_MODULE, attr_name):
+        return getattr(_PLOT_INTENT_MODULE, attr_name)
+
+    errors = []
+    for module_name in ('Connect.agent.plot_intent', 'agent.plot_intent'):
+        try:
+            module = importlib.import_module(module_name)
+            return getattr(module, attr_name)
+        except Exception as exc:
+            errors.append(f'{module_name}: {exc}')
+    raise ImportError(f'Could not import plot_intent.{attr_name}: ' + ' | '.join(errors))
+
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                               QHBoxLayout, QLabel, QLineEdit, QPushButton, 
                               QTextEdit, QTextBrowser, QTabWidget, QFileDialog, QMessageBox,
@@ -200,7 +230,7 @@ try:
 except Exception:
     pass
 from function.GetInfo import GetPValue, generate_condition_config, Excel_Read, analyze_gene_pathways
-from function.matrix_io import prepare_feature_index, validate_feature_identifiers
+from function.matrix_io import matrix_file_prefixes, prepare_feature_index, validate_feature_identifiers
 from function.covariate_design import prepare_covariates, build_linear_design
 from function.getdisease import get_gene_diseases
 from function.species_config import get_species_config
@@ -354,6 +384,7 @@ except ImportError:
 # Import HelpWindow
 from page.help_window import HelpWindow
 from page.translations import TRANSLATIONS
+from page.message_boxes import QMessageBox
 from page.help_content import HELP_PAGE_ORDER, HELP_PAGE_TARGETS, build_help_html
 
 
@@ -774,7 +805,7 @@ class PValueCalculationWorker(QThread):
             
             # Limma-style has its own linear-model/eBayes path. Other
             # non-DESeq2 methods use the simpler scipy-based tests.
-            if self.test_method not in ('deseq2', 'limma'):
+            if self.test_method not in ('deseq2', 'deseq2_r', 'limma'):
                 self.progress_signal.emit(f"Using {self.test_method} statistical test...")
                 self.progress_percent_signal.emit(15)
                 results = self._run_scipy_test()
@@ -784,9 +815,12 @@ class PValueCalculationWorker(QThread):
                     self.result_signal.emit(results)
                 return
             
-            if is_raw_count and self.test_method == 'deseq2':
+            if self.test_method == 'deseq2_r' and self.is_log2_scale:
+                raise ValueError('R DESeq2 requires raw integer counts, not log2 expression data.')
+            if (is_raw_count and self.test_method == 'deseq2') or self.test_method == 'deseq2_r':
                 # Use original GetPValue method for raw count data
-                self.progress_signal.emit("Using PyDESeq2 for raw count data...")
+                engine_label = "R DESeq2" if self.test_method == "deseq2_r" else "PyDESeq2"
+                self.progress_signal.emit(f"Using {engine_label} for raw count data...")
                 self.progress_percent_signal.emit(15)
                 if self.lfc_shrinkage != 'none':
                     self.progress_signal.emit(
@@ -819,6 +853,7 @@ class PValueCalculationWorker(QThread):
                         standardize_covariates=self.standardize_covariates,
                         lfc_shrinkage=self.lfc_shrinkage,
                         lfc_shrinkage_adapt=self.lfc_shrinkage_adapt,
+                        deseq2_engine='r' if self.test_method == 'deseq2_r' else 'pydeseq2',
                     )
                 except (AttributeError, TypeError, pickle.PicklingError) as pe:
                     # Handle serialization errors specifically
@@ -1233,6 +1268,28 @@ class PValueCalculationWorker(QThread):
                         results_with_expr = results_df.copy()
                     
                     results = results_with_expr
+                    if getattr(self, 'detail_enabled', False):
+                        detail_ids = self.data['GeneID'].astype(str).to_numpy() if 'GeneID' in self.data else self.data.index.astype(str).to_numpy()
+                        results.attrs['detail_materials'] = {
+                            'model_input_matrix': pd.DataFrame(expr_normalized, index=detail_ids, columns=expression_matrix.columns),
+                            'design_matrix': pd.DataFrame(X, index=expression_matrix.columns, columns=linear_design.column_names),
+                            'model_diagnostics': pd.DataFrame({
+                                'coefficient': featurewise_fit.coefficients,
+                                'residual_variance': featurewise_fit.residual_variances,
+                                'residual_df': featurewise_fit.residual_df,
+                                'coefficient_unscaled_se': featurewise_fit.coefficient_unscaled_se,
+                                'n_observations': featurewise_fit.observation_counts,
+                                'estimable': featurewise_fit.estimable, 'fit_status': featurewise_fit.status,
+                                'sentinel_excluded': sentinel_excluded,
+                            }, index=detail_ids),
+                            'moderated_diagnostics': pd.DataFrame({
+                                'posterior_variance': moderated.posterior_variances,
+                                'total_df': moderated.total_df, 'lfcSE': moderated.standard_errors,
+                                'stat': moderated.statistics, 'lfc_shrinkage_factor': limma_shrinkage.shrinkage_factors,
+                            }, index=np.asarray(detail_ids)[kept_indices]),
+                            'prior_df': float(d0), 'prior_variance': float(s0_sq),
+                            'effect_prior_variance': float(limma_shrinkage.prior_variance),
+                        }
                     
                     self.progress_signal.emit(f"limma-style analysis completed! Results shape: {results.shape}")
                     self.progress_percent_signal.emit(100)
@@ -1900,7 +1957,7 @@ class StratifiedFisherPValueWorker(QThread):
                 combined['pvalue'] = combined['fisher_pvalue']
                 combined['padj'] = combined['fisher_padj']
                 combined['log2fc'] = combined.get('mean_log2fc', np.nan)
-                if self.test_method in ('deseq2', 'limma'):
+                if self.test_method in ('deseq2', 'deseq2_r', 'limma'):
                     def _mean_stratum_effect(column):
                         series = []
                         for label, table in tables_for_combination.items():
@@ -1970,6 +2027,9 @@ class StratifiedFisherPValueWorker(QThread):
                             else 'mean per-stratum unshrunk limma-style OLS coefficient'
                         )
                     )
+                if self.test_method == 'deseq2_r':
+                    combined['pvalue_source'] = 'Fisher combination of per-stratum R DESeq2 Wald p-values'
+                    combined['log2fc_source'] = 'mean per-stratum R DESeq2 Wald GLM coefficient'
                 combined = combined.sort_values('padj', na_position='last')
 
             combined['combine_method'] = 'fisher'
@@ -2409,6 +2469,8 @@ class ImageDisplayWindow(QWidget):
 
 class AIAssistantWorker(QThread):
     """Call an OpenAI-compatible chat API without blocking the UI."""
+    CONNECT_TIMEOUT_SECONDS = 15
+    READ_TIMEOUT_SECONDS = 300
     finished_signal = pyqtSignal(str)
     error_signal = pyqtSignal(str)
     progress_signal = pyqtSignal(str)
@@ -2471,9 +2533,17 @@ class AIAssistantWorker(QThread):
                 self.error_signal.emit('Request cancelled.')
                 return
 
-            self.progress_signal.emit('Sending request to model...')
+            self.progress_signal.emit(
+                f'Sending request to model; waiting for its reply '
+                f'(read timeout: {self.READ_TIMEOUT_SECONDS} seconds)...'
+            )
             self._session = requests.Session()
-            response = self._session.post(endpoint, headers=headers, json=payload, timeout=90)
+            # Planning can take longer than a short chat response. Keep connection
+            # establishment bounded separately from waiting for response data.
+            response = self._session.post(
+                endpoint, headers=headers, json=payload,
+                timeout=(self.CONNECT_TIMEOUT_SECONDS, self.READ_TIMEOUT_SECONDS),
+            )
             if self._cancel_requested:
                 return
             if response.status_code >= 400:
@@ -2495,11 +2565,32 @@ class AIAssistantWorker(QThread):
             if self._cancel_requested:
                 return
             self.finished_signal.emit(answer)
+        except requests.exceptions.ConnectTimeout:
+            self.error_signal.emit(
+                'Request cancelled.' if self._cancel_requested else
+                f'Could not connect to the model service within {self.CONNECT_TIMEOUT_SECONDS} seconds. '
+                'Check the API Base URL, network/proxy, and provider availability, then retry.'
+            )
+        except requests.exceptions.ReadTimeout:
+            self.error_signal.emit(
+                'Request cancelled.' if self._cancel_requested else
+                f'Model response timed out: no response data arrived for {self.READ_TIMEOUT_SECONDS} seconds. '
+                'A complete model reply was not received. The provider or network may be slow. '
+                'Retry later or check the provider. This request was not automatically retried.'
+            )
         except Exception as e:
             if self._cancel_requested:
                 self.error_signal.emit('Request cancelled.')
             else:
                 self.error_signal.emit(str(e))
+        finally:
+            session = self._session
+            self._session = None
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
 
 
 class FunctionTaskWorker(QThread):
@@ -2777,11 +2868,38 @@ class GeneDiseaseApp(QMainWindow):
         app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return os.path.join(app_root, 'temp_files')
 
+    def _default_import_files_dir(self):
+        documents = os.path.join(os.path.expanduser('~'), 'Documents')
+        return documents if os.path.isdir(documents) else os.path.expanduser('~')
+
+    def _default_output_files_dir(self):
+        if _IS_FROZEN:
+            return os.path.join(os.path.expanduser('~'), 'Documents', 'Gene2DiseaseTools_PrecisionFast', 'outputs')
+        return os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'outputs'))
+
+    def _storage_import_files_dir(self):
+        settings = getattr(self, '_storage_settings', {}) or {}
+        return self._normalize_storage_dir(
+            settings.get('import_files_dir', settings.get('page_selection_files_dir')),
+            self._default_import_files_dir(),
+        )
+
+    def _storage_output_files_dir(self):
+        settings = getattr(self, '_storage_settings', {}) or {}
+        return self._normalize_storage_dir(
+            settings.get('output_files_dir', settings.get('page_selection_files_dir')),
+            self._default_output_files_dir(),
+        )
+
+    def _storage_import_start_dir(self):
+        directory = self._storage_import_files_dir()
+        return directory if os.path.isdir(directory) else self._default_import_files_dir()
+
     def _normalize_storage_dir(self, value, default_value):
         path = str(value or '').strip()
         if not path:
             path = default_value
-        path = os.path.abspath(os.path.expanduser(path))
+        path = os.path.abspath(os.path.expandvars(os.path.expanduser(path)))
         return path
 
     def _load_storage_settings(self):
@@ -2799,10 +2917,11 @@ class GeneDiseaseApp(QMainWindow):
         return config
 
     def _save_storage_settings(self):
-        self._storage_settings = {
-            'page_selection_files_dir': self._storage_page_selection_files_dir(),
-            'temp_files_dir': self._storage_temp_files_dir(),
-        }
+        self._storage_settings = dict(getattr(self, '_storage_settings', {}) or {})
+        self._storage_settings.update({
+            'import_files_dir': self._storage_import_files_dir(),
+            'output_files_dir': self._storage_output_files_dir(),
+        })
         config_path = self._app_storage_config_path()
         try:
             os.makedirs(os.path.dirname(config_path), exist_ok=True)
@@ -2820,17 +2939,30 @@ class GeneDiseaseApp(QMainWindow):
         )
 
     def _storage_temp_files_dir(self):
-        return self._normalize_storage_dir(
+        """Allocate a private folder once per application session."""
+        session_dir = getattr(self, '_temp_session_dir', None)
+        if session_dir:
+            return session_dir
+        requested_parent = self._normalize_storage_dir(
             (getattr(self, '_storage_settings', {}) or {}).get('temp_files_dir'),
             self._default_temp_files_dir(),
         )
+        parent = self._ensure_storage_dir_with_fallback(
+            requested_parent, 'temp_files', self._default_temp_files_dir(),
+        )
+        self._temp_session_parent = os.path.realpath(parent)
+        self._temp_session_dir = tempfile.mkdtemp(
+            prefix=time.strftime('session_%Y%m%d_%H%M%S_'), dir=parent,
+        )
+        self._temp_owned_paths = set()
+        return self._temp_session_dir
 
     def _runtime_storage_fallback_dir(self, folder_name):
         """Return a writable per-user fallback for unavailable custom drives."""
         user_root = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
         if not user_root or user_root == '~':
             user_root = tempfile.gettempdir()
-        return os.path.abspath(os.path.join(user_root, 'Gene2DiseaseTools', folder_name))
+        return os.path.abspath(os.path.join(user_root, 'Gene2DiseaseTools_PrecisionFast', folder_name))
 
     def _ensure_storage_dir_with_fallback(self, requested_path, folder_name, default_path):
         """Create a storage directory, falling back when its drive is unavailable."""
@@ -2838,7 +2970,7 @@ class GeneDiseaseApp(QMainWindow):
             requested_path,
             self._runtime_storage_fallback_dir(folder_name),
             default_path,
-            os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools', folder_name),
+            os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools_PrecisionFast', folder_name),
         ]
         attempted = set()
         errors = []
@@ -2858,50 +2990,30 @@ class GeneDiseaseApp(QMainWindow):
 
     def _ensure_storage_dirs(self):
         requested_page_dir = self._storage_page_selection_files_dir()
-        requested_temp_dir = self._storage_temp_files_dir()
         page_dir = self._ensure_storage_dir_with_fallback(
-            requested_page_dir,
-            'cache_files',
-            self._default_page_selection_files_dir(),
+            requested_page_dir, 'cache_files', self._default_page_selection_files_dir(),
         )
-        temp_dir = self._ensure_storage_dir_with_fallback(
-            requested_temp_dir,
-            'temp_files',
-            self._default_temp_files_dir(),
-        )
-
-        # Keep the configured file untouched. These are runtime-only fallbacks, so
-        # a temporarily disconnected external drive remains the preferred path on
-        # the next launch.
+        # Keep unavailable custom drives configured for the next launch.
         self._storage_runtime_fallbacks = {}
         if os.path.normcase(page_dir) != os.path.normcase(requested_page_dir):
             self._storage_runtime_fallbacks['page_selection_files_dir'] = {
-                'requested': requested_page_dir,
-                'active': page_dir,
+                'requested': requested_page_dir, 'active': page_dir,
             }
-        if os.path.normcase(temp_dir) != os.path.normcase(requested_temp_dir):
-            self._storage_runtime_fallbacks['temp_files_dir'] = {
-                'requested': requested_temp_dir,
-                'active': temp_dir,
-            }
-        if self._storage_runtime_fallbacks:
             runtime_settings = dict(getattr(self, '_storage_settings', {}) or {})
             runtime_settings['page_selection_files_dir'] = page_dir
-            runtime_settings['temp_files_dir'] = temp_dir
             self._storage_settings = runtime_settings
-
         self.cache_dir = page_dir
-        self.temp_dir = temp_dir
-        return page_dir, temp_dir
+        self.temp_dir = self._storage_temp_files_dir()
+        return page_dir, self.temp_dir
 
     def _storage_export_start_dir(self):
         """Initial folder for user-facing export/save dialogs."""
-        start_dir = self._storage_page_selection_files_dir()
+        start_dir = self._storage_output_files_dir()
         try:
             os.makedirs(start_dir, exist_ok=True)
             return start_dir
         except Exception:
-            fallback = self._default_page_selection_files_dir()
+            fallback = self._default_output_files_dir()
             try:
                 os.makedirs(fallback, exist_ok=True)
             except Exception:
@@ -2914,10 +3026,10 @@ class GeneDiseaseApp(QMainWindow):
         return os.path.join(self._storage_export_start_dir(), safe_name)
 
     def _refresh_storage_setting_fields(self):
-        if hasattr(self, 'page_selection_files_dir_edit'):
-            self.page_selection_files_dir_edit.setText(self._storage_page_selection_files_dir())
-        if hasattr(self, 'temp_files_dir_edit'):
-            self.temp_files_dir_edit.setText(self._storage_temp_files_dir())
+        if hasattr(self, 'import_files_dir_edit'):
+            self.import_files_dir_edit.setText(self._storage_import_files_dir())
+        if hasattr(self, 'output_files_dir_edit'):
+            self.output_files_dir_edit.setText(self._storage_output_files_dir())
         if hasattr(self, 'page2_storage_content_widget'):
             self._set_page2_storage_settings_collapsed(getattr(self, 'page2_storage_collapsed', False))
 
@@ -2943,12 +3055,12 @@ class GeneDiseaseApp(QMainWindow):
         )
         self.page2_storage_group.setMaximumHeight(collapsed_height if self.page2_storage_collapsed else 16777215)
         if self.page2_storage_collapsed:
-            page_dir = self._short_storage_setting_text(self._storage_page_selection_files_dir())
-            temp_dir = self._short_storage_setting_text(self._storage_temp_files_dir())
-            self.page2_storage_status_label.setText(f'Page: {page_dir} | Temp: {temp_dir}')
+            import_dir = self._short_storage_setting_text(self._storage_import_files_dir())
+            output_dir = self._short_storage_setting_text(self._storage_output_files_dir())
+            self.page2_storage_status_label.setText(f'Import: {import_dir} | Output: {output_dir}')
             self.page2_storage_status_label.setToolTip(
-                f'Page Selection Files: {self._storage_page_selection_files_dir()}\n'
-                f'Temp Files: {self._storage_temp_files_dir()}'
+                f'Default Import Folder: {self._storage_import_files_dir()}\n'
+                f'Output Folder: {self._storage_output_files_dir()}'
             )
         else:
             self.page2_storage_status_label.setText('')
@@ -2958,50 +3070,42 @@ class GeneDiseaseApp(QMainWindow):
             self.page2_storage_group.layout().invalidate()
             self.page2_storage_group.layout().activate()
 
-    def _browse_page_selection_files_dir(self):
-        start_dir = self.page_selection_files_dir_edit.text().strip() if hasattr(self, 'page_selection_files_dir_edit') else self._storage_page_selection_files_dir()
-        path = QFileDialog.getExistingDirectory(self, 'Select Page Selection Files Folder', start_dir)
-        if path and hasattr(self, 'page_selection_files_dir_edit'):
-            self.page_selection_files_dir_edit.setText(path)
+    def _browse_import_files_dir(self):
+        start_dir = self.import_files_dir_edit.text().strip() or self._storage_import_start_dir()
+        path = QFileDialog.getExistingDirectory(self, 'Select Default Import Folder', start_dir)
+        if path:
+            self.import_files_dir_edit.setText(path)
 
-    def _browse_temp_files_dir(self):
-        start_dir = self.temp_files_dir_edit.text().strip() if hasattr(self, 'temp_files_dir_edit') else self._storage_temp_files_dir()
-        path = QFileDialog.getExistingDirectory(self, 'Select Temp Files Folder', start_dir)
-        if path and hasattr(self, 'temp_files_dir_edit'):
-            self.temp_files_dir_edit.setText(path)
+    def _browse_output_files_dir(self):
+        start_dir = self.output_files_dir_edit.text().strip() or self._storage_output_files_dir()
+        path = QFileDialog.getExistingDirectory(self, 'Select Output Folder', start_dir)
+        if path:
+            self.output_files_dir_edit.setText(path)
 
     def _apply_storage_settings_from_ui(self, silent=False):
-        page_dir = self.page_selection_files_dir_edit.text().strip() if hasattr(self, 'page_selection_files_dir_edit') else ''
-        temp_dir = self.temp_files_dir_edit.text().strip() if hasattr(self, 'temp_files_dir_edit') else ''
-        page_dir = self._normalize_storage_dir(page_dir, self._default_page_selection_files_dir())
-        temp_dir = self._normalize_storage_dir(temp_dir, self._default_temp_files_dir())
+        import_dir = self._normalize_storage_dir(self.import_files_dir_edit.text(), self._default_import_files_dir())
+        output_dir = self._normalize_storage_dir(self.output_files_dir_edit.text(), self._default_output_files_dir())
         try:
-            os.makedirs(page_dir, exist_ok=True)
-            os.makedirs(temp_dir, exist_ok=True)
+            os.makedirs(import_dir, exist_ok=True)
+            os.makedirs(output_dir, exist_ok=True)
         except Exception as e:
             if not silent:
                 QMessageBox.warning(self, 'Setting', f'Could not create storage folder:\n{e}')
             return False
 
-        old_temp_dir = getattr(self, 'temp_dir', None) or self._storage_temp_files_dir()
-        if hasattr(self, 'temp_file_list') and os.path.abspath(old_temp_dir) != os.path.abspath(temp_dir):
-            self._migrate_visible_temp_files_to_dir(temp_dir, old_temp_dir)
-
-        self._storage_settings = {
-            'page_selection_files_dir': page_dir,
-            'temp_files_dir': temp_dir,
-        }
-        self.cache_dir = page_dir
-        self.temp_dir = temp_dir
+        previous_settings = dict(getattr(self, '_storage_settings', {}) or {})
+        self._storage_settings = dict(previous_settings)
+        self._storage_settings.update({
+            'import_files_dir': import_dir,
+            'output_files_dir': output_dir,
+        })
         ok, detail = self._save_storage_settings()
+        if not ok:
+            self._storage_settings = previous_settings
         self._refresh_storage_setting_fields()
-        if hasattr(self, 'cache_file_list'):
-            self._load_permanent_cache_files()
-        if hasattr(self, 'temp_file_list'):
-            self._load_temp_files()
         if not silent:
             if ok:
-                QMessageBox.information(self, 'Setting', 'Storage settings saved.')
+                QMessageBox.success(self, 'Setting', 'Storage settings saved.')
             else:
                 QMessageBox.warning(self, 'Setting', f'Could not save storage settings:\n{detail}')
         return ok
@@ -4223,7 +4327,7 @@ class GeneDiseaseApp(QMainWindow):
             '2. Scientific Visualization chart folders contain direct From Cache CSV files for the matching plot type.',
             pathway_relationship_line,
             '4. Networks folders are written only by the disease/pathway query save workflow, not by Gene Set Annotation pathway exports.',
-            '5. Supporting_Files keeps the original P-value/statistical result and complete GMT file for reuse.',
+            '5. Supporting_Files keeps the supplied statistical result and GMT. Query-exported GMT contains submitted hits only; GSEA needs a full reference library matched to the full ranked table.',
             f'6. Open {manifest_filename} for a table linking each file to its downstream plot.',
             '',
             'Folder layout',
@@ -6456,7 +6560,8 @@ class GeneDiseaseApp(QMainWindow):
             two_keys = ['page2_separator_parametric', 'page2_method_deseq2', 'page2_method_limma',
                         'page2_method_ttest_ind', 'page2_method_ttest_paired', 'page2_method_anova',
                         'page2_separator_nonparametric', 'page2_method_mannwhitney',
-                        'page2_method_wilcoxon', 'page2_method_kruskal']
+                        'page2_method_wilcoxon', 'page2_method_kruskal',
+                        'page2_separator_r_bioconductor', 'page2_method_deseq2_r']
             for i, key in enumerate(two_keys):
                 if i < self.two_group_test_combo.count():
                     self.two_group_test_combo.setItemText(i, self._tr(key))
@@ -6702,8 +6807,8 @@ class GeneDiseaseApp(QMainWindow):
     # ==================== End Language Translation Methods ====================
 
     def initUI(self):# Initialize user interface
-        self.setWindowTitle('Gene-Disease Association Analysis Tool')
-        icon_path = get_resource_path(os.path.join('assets', 'app_icon_lightbridge.ico'))
+        self.setWindowTitle('Gene2Disease')
+        icon_path = get_resource_path(os.path.join('assets', 'app_icon_g2d_wordmark.ico'))
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
         
@@ -7676,7 +7781,7 @@ class GeneDiseaseApp(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(
             self,
             self._tr('rra_file_label'),
-            '',
+            self._storage_import_start_dir(),
             'Table Files (*.csv *.tsv *.txt *.xlsx *.xls);;All Files (*)',
         )
         if path:
@@ -7689,7 +7794,7 @@ class GeneDiseaseApp(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             self._tr('rra_ranked_files'),
-            '',
+            self._storage_import_start_dir(),
             'Table Files (*.csv *.tsv *.txt *.xlsx *.xls);;All Files (*)',
         )
         existing = {
@@ -8001,7 +8106,7 @@ class GeneDiseaseApp(QMainWindow):
         if self.rra_analysis_result is None:
             QMessageBox.warning(self, self._tr('dialog_warning'), 'Run RRA before saving results.')
             return
-        directory = QFileDialog.getExistingDirectory(self, self._tr('rra_save'))
+        directory = QFileDialog.getExistingDirectory(self, self._tr('rra_save'), self._storage_export_start_dir())
         if not directory:
             return
         try:
@@ -8609,34 +8714,36 @@ class GeneDiseaseApp(QMainWindow):
         storage_layout.setVerticalSpacing(8)
         storage_layout.setColumnStretch(1, 1)
 
-        self.page_selection_files_dir_label = QLabel('Page Selection Files Folder:')
-        self.set_label_style(self.page_selection_files_dir_label)
-        self.page_selection_files_dir_edit = QLineEdit()
-        self.page_selection_files_dir_edit.setReadOnly(False)
-        self.set_input_style(self.page_selection_files_dir_edit)
-        self.page_selection_files_dir_btn = QPushButton('Browse')
-        self.set_button_style(self.page_selection_files_dir_btn)
-        self.page_selection_files_dir_btn.clicked.connect(self._browse_page_selection_files_dir)
+        self.import_files_dir_label = QLabel('Default Import Folder:')
+        self._register_widget(self.import_files_dir_label, 'storage_import_folder', 'setText')
+        self.set_label_style(self.import_files_dir_label)
+        self.import_files_dir_edit = QLineEdit()
+        self.import_files_dir_edit.setReadOnly(False)
+        self.set_input_style(self.import_files_dir_edit)
+        self.import_files_dir_btn = QPushButton('Browse')
+        self.set_button_style(self.import_files_dir_btn)
+        self.import_files_dir_btn.clicked.connect(self._browse_import_files_dir)
 
-        self.temp_files_dir_label = QLabel('Temp Files Folder:')
-        self.set_label_style(self.temp_files_dir_label)
-        self.temp_files_dir_edit = QLineEdit()
-        self.temp_files_dir_edit.setReadOnly(False)
-        self.set_input_style(self.temp_files_dir_edit)
-        self.temp_files_dir_btn = QPushButton('Browse')
-        self.set_button_style(self.temp_files_dir_btn)
-        self.temp_files_dir_btn.clicked.connect(self._browse_temp_files_dir)
+        self.output_files_dir_label = QLabel('Output Folder:')
+        self._register_widget(self.output_files_dir_label, 'storage_output_folder', 'setText')
+        self.set_label_style(self.output_files_dir_label)
+        self.output_files_dir_edit = QLineEdit()
+        self.output_files_dir_edit.setReadOnly(False)
+        self.set_input_style(self.output_files_dir_edit)
+        self.output_files_dir_btn = QPushButton('Browse')
+        self.set_button_style(self.output_files_dir_btn)
+        self.output_files_dir_btn.clicked.connect(self._browse_output_files_dir)
 
         self.storage_settings_save_btn = QPushButton('Save Setting')
         self.set_button_style(self.storage_settings_save_btn)
         self.storage_settings_save_btn.clicked.connect(self._apply_storage_settings_from_ui)
 
-        storage_layout.addWidget(self.page_selection_files_dir_label, 0, 0)
-        storage_layout.addWidget(self.page_selection_files_dir_edit, 0, 1)
-        storage_layout.addWidget(self.page_selection_files_dir_btn, 0, 2)
-        storage_layout.addWidget(self.temp_files_dir_label, 1, 0)
-        storage_layout.addWidget(self.temp_files_dir_edit, 1, 1)
-        storage_layout.addWidget(self.temp_files_dir_btn, 1, 2)
+        storage_layout.addWidget(self.import_files_dir_label, 0, 0)
+        storage_layout.addWidget(self.import_files_dir_edit, 0, 1)
+        storage_layout.addWidget(self.import_files_dir_btn, 0, 2)
+        storage_layout.addWidget(self.output_files_dir_label, 1, 0)
+        storage_layout.addWidget(self.output_files_dir_edit, 1, 1)
+        storage_layout.addWidget(self.output_files_dir_btn, 1, 2)
         storage_layout.addWidget(self.storage_settings_save_btn, 2, 2)
         storage_panel_layout.addWidget(self.page2_storage_content_widget)
         self._refresh_storage_setting_fields()
@@ -9181,12 +9288,15 @@ class GeneDiseaseApp(QMainWindow):
             '── Non-parametric ──',
             'Mann-Whitney U test',
             'Paired samples Wilcoxon test',
-            'Kruskal-Wallis test'
+            'Kruskal-Wallis test',
+            '── R / Bioconductor ──',
+            'R DESeq2 (Bioconductor; raw counts)'
         ])
         # Set separator items as non-selectable
         model = self.two_group_test_combo.model()
         model.item(0).setEnabled(False)  # ── Parametric ──
         model.item(6).setEnabled(False)  # ── Non-parametric ──
+        model.item(10).setEnabled(False)  # ── R / Bioconductor ──
         self.two_group_test_combo.setCurrentIndex(1)  # Default DESeq2
         two_group_test_layout.addWidget(self.two_group_test_combo)
 
@@ -9491,7 +9601,9 @@ class GeneDiseaseApp(QMainWindow):
         # Action buttons
         self.page2_action_group = QGroupBox('Run and Export')
         self.set_groupbox_style(self.page2_action_group)
-        action_layout = QHBoxLayout(self.page2_action_group)
+        action_group_layout = QVBoxLayout(self.page2_action_group)
+        action_layout = QHBoxLayout()
+        action_group_layout.addLayout(action_layout)
         self.calculate_pvalue_button = QPushButton('Run Differential Analysis')
         self.set_button_style(self.calculate_pvalue_button)
         self._register_widget(self.calculate_pvalue_button, 'page2_btn_calculate', 'setText')
@@ -9578,6 +9690,28 @@ class GeneDiseaseApp(QMainWindow):
         
         action_layout.addLayout(save_group_layout)
         action_layout.addStretch()
+
+        base_mean_filter_layout = QHBoxLayout()
+        self.base_mean_filter_checkbox = QCheckBox('baseMean')
+        self.base_mean_filter_checkbox.setChecked(False)
+        self.base_mean_filter_checkbox.setEnabled(False)
+        self._register_widget(
+            self.base_mean_filter_checkbox, 'page2_checkbox_base_mean_filter', 'setText'
+        )
+        self._register_widget(
+            self.base_mean_filter_checkbox, 'page2_base_mean_filter_tooltip', 'setToolTip'
+        )
+        self.base_mean_filter_checkbox.toggled.connect(self.toggle_threshold_input)
+        base_mean_filter_layout.addWidget(self.base_mean_filter_checkbox)
+        base_mean_filter_layout.addWidget(QLabel('≥'))
+        self.base_mean_threshold_input = QLineEdit('10')
+        self.base_mean_threshold_input.setPlaceholderText('baseMean threshold')
+        self.set_input_style(self.base_mean_threshold_input)
+        self.base_mean_threshold_input.setMaximumWidth(100)
+        self.base_mean_threshold_input.setEnabled(False)
+        base_mean_filter_layout.addWidget(self.base_mean_threshold_input)
+        base_mean_filter_layout.addStretch()
+        action_group_layout.addLayout(base_mean_filter_layout)
         layout.addWidget(self.page2_action_group)
         
         # Result display area
@@ -9623,7 +9757,7 @@ class GeneDiseaseApp(QMainWindow):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             self._tr('dlg_select_group_config_file'),
-            '',
+            self._storage_import_start_dir(),
             'Group Files (*.csv *.xlsx *.xls *.xlxs);;Excel Files (*.xlsx *.xls *.xlxs);;CSV Files (*.csv);;All Files (*)'
         )
         if file_path:
@@ -10050,15 +10184,15 @@ class GeneDiseaseApp(QMainWindow):
             sample_log2_map = {}
             file_log2_map = self._raw_file_log2_by_path()
             total_files = len(file_paths)
+            file_prefixes = matrix_file_prefixes(file_paths)
 
             for i, file_path in enumerate(file_paths):
                 progress.setLabelText(self._tr('progress_reading_file').format(idx=i+1, total=total_files, name=os.path.basename(file_path)))
                 progress.setValue(int((i / total_files) * 60))
                 QApplication.processEvents()
                     
-                # Get filename without extension for prefix
-                file_basename = os.path.basename(file_path)
-                file_name = os.path.splitext(file_basename)[0]
+                # Distinguish same-named exports from different source folders.
+                file_name = file_prefixes[i]
                     
                 # Select reading method based on file extension
                 file_ext = os.path.splitext(file_path)[1].lower()
@@ -11974,7 +12108,7 @@ class GeneDiseaseApp(QMainWindow):
 
         def browse_keg_file():
             path, _ = QFileDialog.getOpenFileName(
-                dialog, self._tr('species_mgr_file_label'), '',
+                dialog, self._tr('species_mgr_file_label'), self._storage_import_start_dir(),
                 self._tr('species_mgr_kegg_file_filter')
             )
             if path:
@@ -12388,7 +12522,8 @@ class GeneDiseaseApp(QMainWindow):
         # 8=wilcoxon, 9=kruskal.
         test_method_idx_map = {
             1: 'deseq2', 2: 'limma', 3: 'ttest_ind', 4: 'ttest_paired',
-            5: 'anova', 7: 'mannwhitneyu', 8: 'wilcoxon', 9: 'kruskal'
+            5: 'anova', 7: 'mannwhitneyu', 8: 'wilcoxon', 9: 'kruskal',
+            11: 'deseq2_r'
         }
         test_method = test_method_idx_map.get(test_method_idx, 'deseq2')
         lfc_shrinkage = (
@@ -12738,6 +12873,11 @@ class GeneDiseaseApp(QMainWindow):
         if hasattr(self, 'log2fc_filter_checkbox'):
             self.log2fc_filter_checkbox.setEnabled(filter_selected)
         self.log2fc_threshold_input.setEnabled(filter_selected and use_log2fc)
+        if hasattr(self, 'base_mean_filter_checkbox'):
+            self.base_mean_filter_checkbox.setEnabled(filter_selected)
+            self.base_mean_threshold_input.setEnabled(
+                filter_selected and self.base_mean_filter_checkbox.isChecked()
+            )
         self._on_raw_significance_filter_metric_changed()
 
     def _raw_export_filter_settings(self):
@@ -12750,8 +12890,12 @@ class GeneDiseaseApp(QMainWindow):
             self.log2fc_filter_checkbox.isChecked()
             if hasattr(self, 'log2fc_filter_checkbox') else True
         )
-        if not use_significance and not use_log2fc:
-            raise ValueError('Select at least one export filter: P value or |log2FC|.')
+        use_base_mean = (
+            self.base_mean_filter_checkbox.isChecked()
+            if hasattr(self, 'base_mean_filter_checkbox') else False
+        )
+        if not use_significance and not use_log2fc and not use_base_mean:
+            raise ValueError('Select at least one export filter: P value, |log2FC|, or baseMean.')
         significance_kind = (
             self.significance_filter_metric_combo.currentData()
             if hasattr(self, 'significance_filter_metric_combo') else 'adjusted'
@@ -12759,16 +12903,23 @@ class GeneDiseaseApp(QMainWindow):
         try:
             significance_threshold = float(self.padj_threshold_input.text().strip() or '0.05')
             log2fc_threshold = float(self.log2fc_threshold_input.text().strip() or '1')
+            base_mean_threshold = (
+                float(self.base_mean_threshold_input.text().strip() or '10')
+                if hasattr(self, 'base_mean_threshold_input') else 10.0
+            )
         except Exception as exc:
             raise ValueError(f'Invalid export threshold: {exc}') from exc
-        if significance_threshold < 0 or log2fc_threshold < 0:
-            raise ValueError('Export thresholds cannot be negative.')
+        thresholds = (significance_threshold, log2fc_threshold, base_mean_threshold)
+        if any(not np.isfinite(value) or value < 0 for value in thresholds):
+            raise ValueError('Export thresholds must be finite and non-negative.')
         return {
             'use_significance': bool(use_significance),
             'significance_kind': str(significance_kind),
             'significance_threshold': significance_threshold,
             'use_log2fc': bool(use_log2fc),
             'log2fc_threshold': log2fc_threshold,
+            'use_base_mean': bool(use_base_mean),
+            'base_mean_threshold': base_mean_threshold,
         }
 
     def _filter_raw_result_dataframe(self, frame):
@@ -12792,6 +12943,11 @@ class GeneDiseaseApp(QMainWindow):
                 f"abs({filter_info.get('log2fc_column')}) > "
                 f"{filter_info.get('log2fc_threshold')}"
             )
+        if filter_info.get('use_base_mean'):
+            criteria.append(
+                f"{filter_info.get('base_mean_column')} >= "
+                f"{filter_info.get('base_mean_threshold')}"
+            )
         return ' AND '.join(criteria) if criteria else 'No final result filter was applied.'
 
     def browse_batch_files(self):
@@ -12799,7 +12955,7 @@ class GeneDiseaseApp(QMainWindow):
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
             self._tr('dlg_select_batch_files'),
-            '',
+            self._storage_import_start_dir(),
             'Batch/Data Files (*.csv *.tsv *.txt *.xlsx *.xls *.xlxs);;'
             'Excel Files (*.xlsx *.xls *.xlxs);;'
             'Delimited Text Files (*.csv *.tsv *.txt);;All Files (*)',
@@ -13655,6 +13811,7 @@ class GeneDiseaseApp(QMainWindow):
                 if independent_column in row.index:
                     result_dict[independent_column] = row[independent_column]
             statistical_audit_columns = (
+                'baseMean', 'base_mean', 'basemean',
                 'log2FoldChange', 'lfcSE', 'stat', 'model_log2fc',
                 'log2fc_raw', 'log2fc_shrunk', 'lfcSE_raw', 'lfcSE_shrunk',
                 'wald_stat', 'descriptive_log2_mean_ratio',
@@ -15739,6 +15896,12 @@ class GeneDiseaseApp(QMainWindow):
             lines.append('Multiple file-level omics categories were selected. Check that the merged matrix and sample groups represent a valid comparison before interpreting cross-omics outputs.')
         else:
             lines.append('The matrix is treated as normalized/log-scale or generic continuous expression data based on the detected profile.')
+        if isinstance(result_table, pd.DataFrame) and not result_table.empty and 'deseq2_engine_version' in result_table:
+            lines.extend(['', 'R DESeq2 runtime', '----------------'])
+            for key in ('analysis_engine', 'deseq2_engine_version', 'deseq2_r_version',
+                        'deseq2_rscript_path', 'deseq2_independent_filtering', 'deseq2_alpha'):
+                if key in result_table:
+                    lines.append(f'{key}: {result_table[key].iloc[0]}')
         warnings = profile.get('warnings') or []
         if warnings:
             lines.extend(['', 'Warnings', '--------'])
@@ -16487,7 +16650,7 @@ class GeneDiseaseApp(QMainWindow):
         file_path, _ = QFileDialog.getOpenFileName(
             self, 
             self._tr('dlg_select_data_file'),
-            '', 
+            self._storage_import_start_dir(),
             'Data Matrix Files (*.csv *.xlsx *.xls *.xlxs);;Excel Files (*.xlsx *.xls *.xlxs);;CSV Files (*.csv);;All Files (*)'
         )
         if file_path:
@@ -17015,7 +17178,7 @@ class GeneDiseaseApp(QMainWindow):
         related_genes = []
         try:
             # Get gn.txt file path
-            gn_file_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'sql', 'gn.txt')
+            gn_file_path = get_resource_path('sql/gn.txt')
             
             # Check if file exists
             if not os.path.exists(gn_file_path):
@@ -17044,7 +17207,7 @@ class GeneDiseaseApp(QMainWindow):
         file_path, _ = QFileDialog.getOpenFileName(
             self, 
             self._tr('dlg_select_gene_list_file'),
-            '', 
+            self._storage_import_start_dir(),
             'CSV Files (*.csv);;Excel Files (*.xlsx *.xls);;All Files (*)'
         )
         if file_path:
@@ -17056,7 +17219,7 @@ class GeneDiseaseApp(QMainWindow):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             'Select metabolite mapping CSV/GMT file',
-            '',
+            self._storage_import_start_dir(),
             'Pathway Files (*.csv *.tsv *.txt *.gmt *.xlsx *.xls);;CSV Files (*.csv);;GMT Files (*.gmt);;Excel Files (*.xlsx *.xls);;All Files (*)'
         )
         if file_path:
@@ -17722,8 +17885,24 @@ class GeneDiseaseApp(QMainWindow):
         # Reset select-all box state
         self.select_all_checkbox.setChecked(True)
 
+    def _gene_list_annotation_export_text(self, display, exclude_reactome_links=False):
+        """Exclude progress text and optional per-pathway Reactome links from exports."""
+        transient_messages = {
+            translations['display_kegg_processing'].strip()
+            for translations in TRANSLATIONS.values()
+            if 'display_kegg_processing' in translations
+        }
+        return '\n'.join(
+            line for line in display.toPlainText().splitlines()
+            if line.strip() not in transient_messages
+            and not (
+                exclude_reactome_links
+                and re.match(r'^\s*Reactome:\s*https?://', line, re.IGNORECASE)
+            )
+        )
+
     def save_pathway_results(self):# Save pathway query results to file
-        """Save pathway to gene mapping information, including GMT file in GSEA format"""
+        """Save query annotations and hit-overlap GMTs for pathway relationship plots"""
         file_path_text = self.gene_file_path_edit.text().strip()
         
         if not file_path_text:
@@ -17767,7 +17946,7 @@ class GeneDiseaseApp(QMainWindow):
                     # Write pathway information
                     f.write(f"[Pathway-{feature_label.capitalize()} Mapping Information]\n")
                     f.write("-" * 40 + "\n")
-                    pathways_text = self.pathways_result_display.toPlainText()
+                    pathways_text = self._gene_list_annotation_export_text(self.pathways_result_display)
                     f.write(pathways_text)
                     f.write("\n\n")
                     
@@ -17781,7 +17960,9 @@ class GeneDiseaseApp(QMainWindow):
                     # Write Reactome annotation information
                     f.write("[Reactome Annotation Information]\n")
                     f.write("-" * 40 + "\n")
-                    reactome_text = self.reactome_result_display.toPlainText() if hasattr(self, 'reactome_result_display') else ''
+                    reactome_text = self._gene_list_annotation_export_text(
+                        self.reactome_result_display, exclude_reactome_links=True,
+                    ) if hasattr(self, 'reactome_result_display') else ''
                     f.write(reactome_text)
                 
                 base_path, _ = os.path.splitext(file_path)
@@ -17869,6 +18050,19 @@ class GeneDiseaseApp(QMainWindow):
                             f.write("%s\t%s\t%s\n" % (pathway, pathway, genes_join_str))
                             kegg_gmt_count += 1
                 
+                # Query hits are a subset of each reference pathway, not its full membership.
+                gmt_scope_path = kegg_gmt_path + '.scope.json'
+                with open(gmt_scope_path, 'w', encoding='utf-8') as handle:
+                    json.dump({
+                        'member_scope': 'query_hit_members_only',
+                        'reference_library_complete': False,
+                        'source_input': file_path_text,
+                        'selected_identifier_count': selection_info.get('selected_identifiers', selection_info.get('selected_rows')),
+                        'pathway_count': kegg_gmt_count,
+                        'usage_note': 'Query-exported GMT contains submitted hits only. For GSEA of a full ranked table, load a full reference gene-set library rather than a significant-query overlap GMT.',
+                    }, handle, ensure_ascii=False, indent=2)
+                input_selection_files.append(gmt_scope_path)
+
                 # 3. Generate GMT file for GO pathways
                 go_gmt_path = f'{base_path}_go.gmt'
                 go_pathways = {}
@@ -17981,7 +18175,7 @@ class GeneDiseaseApp(QMainWindow):
                     pd.DataFrame(reactome_rows, columns=[
                         'source_database', 'pathway_id', 'stable_id', 'pathway_name', 'pathway',
                         'hit_count', 'pathway_size', 'hit_genes', 'pvalue', 'fdr', 'analysis_token',
-                        'source_release', 'source_mode', 'reactome_url',
+                        'source_release', 'source_mode',
                     ]).to_csv(reactome_summary_path, index=False, encoding='utf-8-sig')
 
                     mapping_rows = []
@@ -18046,7 +18240,7 @@ class GeneDiseaseApp(QMainWindow):
                         f'\n4. Feature-to-KEGG-Compound audit: {metabolite_mapping_audit_path}'
                         if metabolite_export_files else ''
                     )
-                    QMessageBox.information(self, self._tr('dialog_save_successful'), f'Results saved to:\n1. Text format: {file_path}\n2. Metabolite pathway GMT file: {kegg_gmt_path} (Total {kegg_gmt_count} pathways saved)\n3. GO GMT file: {go_gmt_path} (not used for metabolite query)\nInput selection metadata: {input_selection_metadata_path}{mapping_audit_message}')
+                    QMessageBox.information(self, self._tr('dialog_save_successful'), f'Results saved to:\n1. Text format: {file_path}\n2. Metabolite pathway GMT file: {kegg_gmt_path} (Total {kegg_gmt_count} pathways saved)\n3. GO query-hit GMT: {go_gmt_path} (not used for metabolite query)\nInput selection metadata: {input_selection_metadata_path}{mapping_audit_message}')
                 else:
                     reactome_message = (
                         f'\n4. Reactome overlap GMT: {reactome_gmt_path} (Total {reactome_gmt_count} pathways saved)'
@@ -18057,7 +18251,7 @@ class GeneDiseaseApp(QMainWindow):
                         f'\nGO mapping audit: {go_audit_path}\nGO query metadata: {go_metadata_path}'
                         if go_export_files else ''
                     )
-                    QMessageBox.information(self, self._tr('dialog_save_successful'), f'Results saved to:\n1. Text format: {file_path}\n2. KEGG GMT file: {kegg_gmt_path} (Total {kegg_gmt_count} pathways saved)\n3. GO GMT file: {go_gmt_path} (Total {go_gmt_count} pathways saved)\nInput selection metadata: {input_selection_metadata_path}{go_audit_message}{reactome_message}{network_message}')
+                    QMessageBox.information(self, self._tr('dialog_save_successful'), f'Results saved to:\n1. Text format: {file_path}\n2. KEGG query-hit GMT (annotation/plots): {kegg_gmt_path} (Total {kegg_gmt_count} pathways saved)\n3. GO query-hit GMT: {go_gmt_path} (Total {go_gmt_count} pathways saved)\nInput selection metadata: {input_selection_metadata_path}{go_audit_message}{reactome_message}{network_message}')
             except Exception as e:
                 QMessageBox.critical(self, self._tr('dialog_save_failed'), self._tr('msg_error_saving_file').format(error=str(e)))
     
@@ -18724,7 +18918,7 @@ class GeneDiseaseApp(QMainWindow):
                     # Stay below the official 5,000-ID ceiling because requests
                     # at the exact limit are more prone to transient 520 errors.
                     batch_size=4000,
-                    max_results=500,
+                    max_results=None,
                     page_size=500,
                     project_to_human=False,
                     include_disease=True,
@@ -18735,7 +18929,7 @@ class GeneDiseaseApp(QMainWindow):
                 species=species,
                 keywords=pathway_filter_terms,
                 min_hits=1,
-                max_results=500,
+                max_results=None,
                 mode=mode,
                 page_size=500,
                 project_to_human=project_to_human,
@@ -19179,10 +19373,9 @@ class GeneDiseaseApp(QMainWindow):
                                         if matched_gene_name not in result_pathway_genes_map[pathway_name]['genes']:
                                             result_pathway_genes_map[pathway_name]['genes'].append(matched_gene_name)
                         
-                        # Batch process pathway information
-                        # Since KEGG.txt file already contains complete pathway names, no need to query via API
+                        # Processing belongs in the progress dialog, not exported results.
                         if result_pathway_genes_map:
-                            self.pathways_result_display.append(self._tr('display_kegg_processing') + "\n")
+                            progress.setLabelText(self._tr('display_kegg_processing'))
                         
                         # Save KEGG pathway gene mapping to instance variable
                         if pathway_filter_terms:
@@ -20028,7 +20221,7 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_output_folder_label = QLabel('Output Folder:')
         settings_layout.addWidget(self.ai_output_folder_label, 4, 0)
         self.ai_output_folder_edit = QLineEdit()
-        self.ai_output_folder_edit.setPlaceholderText('Leave empty to use the default outputs/ai_tasks folder')
+        self.ai_output_folder_edit.setPlaceholderText('Leave empty to use the configured Output Folder / ai_tasks')
         self.set_input_style(self.ai_output_folder_edit)
         settings_layout.addWidget(self.ai_output_folder_edit, 4, 1, 1, 2)
 
@@ -20072,9 +20265,18 @@ class GeneDiseaseApp(QMainWindow):
         """)
         self.ai_save_settings_btn.clicked.connect(self._save_ai_settings)
         self.ai_save_settings_btn.setMaximumWidth(170)
-        settings_layout.addWidget(self.ai_save_settings_btn, 5, 0, 1, 2)
+        self.ai_detail_mode_label = QLabel('过程记录 / Process record:')
+        self.ai_detail_mode_combo = QComboBox()
+        self.ai_detail_mode_combo.addItem('自动 / Auto', 'auto')
+        self.ai_detail_mode_combo.addItem('详细 / Detailed', 'detailed')
+        self.ai_detail_mode_combo.addItem('标准 / Standard', 'standard')
+        self.ai_detail_mode_combo.setToolTip('详细模式保存每步工具、参数、全量统计和中间结果；自动模式依据本次要求。')
+        settings_layout.addWidget(self.ai_detail_mode_label, 5, 0)
+        settings_layout.addWidget(self.ai_detail_mode_combo, 5, 1, 1, 3)
+        settings_layout.addWidget(self.ai_save_settings_btn, 6, 0, 1, 2)
 
         self.ai_settings_detail_widgets = [
+            self.ai_detail_mode_label, self.ai_detail_mode_combo,
             self.ai_api_base_label,
             self.ai_api_base_edit,
             self.ai_api_key_label,
@@ -20620,7 +20822,7 @@ class GeneDiseaseApp(QMainWindow):
 
     def _get_ai_config_path(self):
         base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        return os.path.join(base_dir, 'Gene2DiseaseTools', 'ai_assistant_config.json')
+        return os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_assistant_config.json')
 
     def _load_ai_settings(self):
         """Load locally saved AI settings into the form."""
@@ -20641,6 +20843,8 @@ class GeneDiseaseApp(QMainWindow):
             self._set_selected_ai_model(config.get('model', ''))
             if hasattr(self, 'ai_output_folder_edit'):
                 self.ai_output_folder_edit.setText(config.get('output_folder', '') or '')
+            if hasattr(self, 'ai_detail_mode_combo'):
+                self.ai_detail_mode_combo.setCurrentIndex(max(0, self.ai_detail_mode_combo.findData(config.get('detail_mode', 'auto'))))
             self.ai_settings_status_label.setText('Loaded local settings.')
             self.ai_settings_status_label.setToolTip(config_path)
             return True
@@ -20661,6 +20865,7 @@ class GeneDiseaseApp(QMainWindow):
                 'api_key': self.ai_api_key_edit.text().strip(),
                 'model': self._get_selected_ai_model(),
                 'output_folder': self._get_ai_output_root_setting(),
+                'detail_mode': self.ai_detail_mode_combo.currentData() if hasattr(self, 'ai_detail_mode_combo') else 'auto',
             }
             with open(config_path, 'w', encoding='utf-8') as f:
                 json.dump(config, f, ensure_ascii=False, indent=2)
@@ -20670,7 +20875,7 @@ class GeneDiseaseApp(QMainWindow):
             if getattr(self, 'ai_settings_collapsed', False):
                 self._set_ai_settings_collapsed(True)
             if not silent:
-                QMessageBox.information(self, 'AI Assistant', 'AI settings saved locally.')
+                QMessageBox.success(self, 'AI Assistant', 'AI settings saved locally.')
             return True
         except Exception as e:
             self.ai_settings_status_label.setText('Could not save settings.')
@@ -20681,7 +20886,7 @@ class GeneDiseaseApp(QMainWindow):
 
     def _get_ai_conversations_path(self):
         base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        return os.path.join(base_dir, 'Gene2DiseaseTools', 'ai_assistant_conversations.json')
+        return os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_assistant_conversations.json')
 
     def _ai_now_iso(self):
         from datetime import datetime
@@ -21553,7 +21758,7 @@ class GeneDiseaseApp(QMainWindow):
                 'Save Temp Files',
                 f'Temp Files contains {len(temp_paths)} file(s).\n\n'
                 f'Yes: keep them in:\n{getattr(self, "temp_dir", None) or self._storage_temp_files_dir()}\n\n'
-                'No: delete all Temp Files now.\n'
+                'No: delete only temporary copies from this session.\n'
                 'Cancel: return to the application.',
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
                 QMessageBox.Yes
@@ -21683,48 +21888,80 @@ class GeneDiseaseApp(QMainWindow):
 
     def _extract_ai_agent_path_mentions(self, text):
         import re
+        from urllib.parse import unquote
 
         text = str(text or '')
         candidates = []
+        trim_chars = ' \t\r\n.,;:)]}>' + '\u3002\uff0c\uff1b\uff1a\uff09\u3001'
+        root_pattern = r'(?:file:/+)?[A-Za-z]:[\\/]|\\\\[^\\\s]+[\\/]'
+        # Spaces and Chinese characters can belong to a filename. Only split
+        # at prose/list boundaries, never at an arbitrary existing parent.
+        prose_pattern = (
+            r'[,;，；。]|\s+(?=(?:file\s*:|please(?=\s|$)|'
+            r'(?:run|execute|complete|solve|analy[sz]e|process|read|inspect|use)(?=\s|$)|'
+            r'(?:请|帮我|然后|并且|运行|执行|完成|求解|分析|处理|读取|检查|扫描|使用|进行)))'
+        )
+        extension_pattern = (
+            r'\.(?:csv|tsv|txt|md|json|xlsx|xlxs|xls|gmt)'
+            r'(?=$|\s|[,;，；。)\]}])'
+        )
 
-        def add_candidate(value):
-            value = str(value or '').strip().strip('"').strip("'").strip()
+        def add_candidate(value, position, quoted=False):
+            value = value.strip()
+            if value.lower().startswith('file://'):
+                value = unquote(re.sub(r'^file:/+(?=[A-Za-z]:[\\/])', '', value, flags=re.IGNORECASE))
             if not value:
                 return
-            trim_chars = ' \t\r\n.,;:)]}>' + '\u3002\uff0c\uff1b\uff1a\uff09\u3001'
-            trimmed = value.rstrip(trim_chars)
-            if trimmed:
-                candidates.append(trimmed)
+            if quoted or os.path.exists(value):
+                candidates.append((position, value))
+                return
+            value = value.rstrip(trim_chars)
+            if os.path.exists(value):
+                candidates.append((position, value))
+                return
+            boundaries = {match.start() for match in re.finditer(prose_pattern, value, flags=re.IGNORECASE)}
+            boundaries.update(match.end() for match in re.finditer(extension_pattern, value, flags=re.IGNORECASE))
+            # Prefer an existing complete name at a valid boundary. This keeps
+            # names such as "task collection, run 1" intact before instructions.
+            for boundary in sorted(boundaries, reverse=True):
+                prefix = value[:boundary].rstrip(trim_chars)
+                if prefix and os.path.exists(prefix):
+                    candidates.append((position, prefix))
+                    return
+            if boundaries:
+                value = value[:min(boundaries)].rstrip(trim_chars)
+            if value:
+                candidates.append((position, value))
 
-        quoted_path_pattern = r'["\'\u201c\u201d\u2018\u2019]([A-Za-z]:[\\/][^"\'\u201c\u201d\u2018\u2019\r\n]+)["\'\u201c\u201d\u2018\u2019]'
-        quoted_matches = re.findall(quoted_path_pattern, text, flags=re.IGNORECASE)
-        for match in quoted_matches:
-            add_candidate(match)
+        quoted_path_pattern = (
+            r'["\'\u201c\u201d\u2018\u2019`]'
+            r'((?:' + root_pattern + r')[^"\'\u201c\u201d\u2018\u2019`\r\n]*)'
+            r'["\'\u201c\u201d\u2018\u2019`]'
+        )
+        masked = list(text)
+        for match in re.finditer(quoted_path_pattern, text, flags=re.IGNORECASE):
+            add_candidate(match.group(1), match.start(), quoted=True)
+            # A quoted path is authoritative, including when it is missing.
+            # Do not scan it again and invent shorter or prose-tainted paths.
+            masked[match.start():match.end()] = '\x00' * (match.end() - match.start())
+        unquoted_text = ''.join(masked)
 
-        # Also scan unquoted paths when any quoted path is present.  A common
-        # request quotes the task folder but mentions an auxiliary GMT/table
-        # path without quotes; the old conditional discarded that second path,
-        # so it never entered the attachment manifest or source resolver.
-        for line in text.splitlines():
-            cleaned = line.strip().strip('"').strip("'")
-            lowered = cleaned.lower()
-            if lowered.startswith('file:///'):
-                add_candidate(cleaned[8:])
-            elif lowered.startswith('file://'):
-                add_candidate(cleaned[7:])
-            elif lowered.startswith('file:'):
-                add_candidate(cleaned.split(':', 1)[1])
-        file_path_pattern = r'[A-Za-z]:[\\/][^\r\n"<>|?*]+?\.(?:csv|tsv|txt|md|json|xlsx|xlxs|xls|gmt)'
-        for match in re.findall(file_path_pattern, text, flags=re.IGNORECASE):
-            add_candidate(match)
-        unquoted_path_pattern = r'[A-Za-z]:[\\/][^\r\n"<>|?*]+'
-        for match in re.findall(unquoted_path_pattern, text, flags=re.IGNORECASE):
-            add_candidate(match)
+        # Bound each span by the next absolute path as well as by quotes/newlines.
+        # File: is a label, not a promise that the rest of its line is a path.
+        starts = list(re.finditer(root_pattern, unquoted_text, flags=re.IGNORECASE))
+        for index, match in enumerate(starts):
+            end = starts[index + 1].start() if index + 1 < len(starts) else len(text)
+            value = re.split(r'[\r\n"<>|?*\x00\u201c\u201d\u2018\u2019`]', unquoted_text[match.start():end], maxsplit=1)[0]
+            add_candidate(value, match.start())
+        # Preserve explicitly labelled relative/POSIX paths used by callers.
+        for match in re.finditer(r'^\s*file:\s*([^\r\n\x00]+)', unquoted_text, flags=re.IGNORECASE | re.MULTILINE):
+            value = match.group(1).strip().strip('"').strip("'")
+            if not re.search(root_pattern, value, flags=re.IGNORECASE):
+                add_candidate(value, match.start())
 
         paths = []
         seen = set()
-        for candidate in candidates:
-            candidate = candidate.strip().strip('"').strip("'")
+        for _, candidate in sorted(candidates):
             if not candidate:
                 continue
             path = os.path.normpath(candidate)
@@ -21793,7 +22030,7 @@ class GeneDiseaseApp(QMainWindow):
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
             'Select Agent Input File(s)',
-            '',
+            self._storage_import_start_dir(),
             'Agent Input Files (*.csv *.tsv *.txt *.md *.json *.xlsx *.xls *.xlxs *.gmt);;Data Files (*.csv *.tsv *.xlsx *.xls *.xlxs *.gmt);;Task Text (*.txt *.md *.json);;All Files (*)'
         )
         if file_paths:
@@ -22822,8 +23059,10 @@ class GeneDiseaseApp(QMainWindow):
             'Return ONLY a valid JSON object. Do not use markdown fences. '
             'The application will execute the JSON plan immediately, so make the plan complete and executable. '
             'Use only the white-listed tools from the AI Agent Tools context. '
-            'Decompose the request into atomic operations and requested deliverables. Use partial_execution_policy="best_effort", give each executable step a stable id and goal, and add depends_on links for real prerequisites. If one meaningful operation is supported but another requested operation is unsupported or needs input, keep the supported operation in steps and put the unfinished operation in unfulfilled_requirements with status, reason, expected_outputs, and next_action. Never drop an unsupported requested operation, never reject a useful supported predecessor, and never describe partial completion as full completion. For example, if significance calculation is supported but requested ranking is not, run the significance calculation, label its table as unranked, and report ranking plus the ranked output as unfinished. '
+            'Decompose the request into atomic operations and requested deliverables. Use partial_execution_policy="best_effort", give each executable step a stable id and goal, and add depends_on links for real prerequisites. If one meaningful operation is supported but another requested operation is unsupported or needs input, keep the supported operation in steps and put the unfinished operation in unfulfilled_requirements with status, reason, expected_outputs, and next_action. Never drop an unsupported requested operation, never reject a useful supported predecessor, and never describe partial completion as full completion. Ordinary result viewing, sorting, Top-N extraction, column selection, conditional filtering and summary counts are supported by query_result_table; always plan that tool rather than marking those operations unsupported. '
             'For every request that may lead to data inspection, analysis, plotting, annotation, integration, or report generation, start with understand_user_request. This requirement-understanding step should summarize the user goal, expected outputs, constraints, missing information, and the allowed Gene2DiseaseTools tool space before processing data. '
+            'For every visualization request written in natural language, classify the requested chart semantically and add a top-level visualization_intent object to the JSON plan. It must contain requested=true, selected_plot_type, confidence from 0 to 1, candidates (up to five objects with plot_type and confidence), evidence as short phrases grounded in the user request and available column names, requires_analysis_first, needs_clarification, ambiguities, clarification_question, and arguments. selected_plot_type and every candidate must be chosen only from the supported_plot_types supplied in Plot intent model context; never invent a plot type. Distinguish the scientific purpose from superficial words: sample separation means PCA, differential effect versus significance means volcano, expression patterns and clustering mean heatmap, set intersections mean UpSet or Venn, and gene-to-pathway membership links mean gene_pathway_interaction_network. Negative instructions such as "do not use a heatmap" exclude that candidate. If confidence is below 0.80 or alternative candidates for ONE chart differ by less than 0.12, record the uncertainty in ambiguities and warnings, choose the best supported chart, and still create executable plotting steps. needs_clarification is advisory: finish available work and disclose assumptions in the final report, never interrupt execution for recoverable ambiguity. Multiple explicitly requested chart types are separate deliverables, not competing candidates; preserve every requested supported plot and all prerequisite analysis steps. If the source table is already plot-ready, set requires_analysis_first=false and create generate_visualization_plot directly; otherwise preserve the required analysis steps before plotting. Explicit user-supplied plot_type remains authoritative. '
+            'For every analysis request written in natural language, also add a top-level analysis_intent object. It must contain requested=true, primary_tool, confidence from 0 to 1, candidates (up to five objects with tool and confidence), evidence grounded in the request and source profiles, needs_clarification, ambiguities, and clarification_question. primary_tool and candidates must come only from supported_analysis_tools in the semantic intent context. The executable steps must contain the selected primary_tool and all real prerequisites. Map scientific goals rather than isolated words: calculate group P values or differential effects with run_pvalue_analysis; compare several input matrices in one PCA coordinate system with run_joint_pca_analysis; combine raw P values with Fisher using combine_differential_pvalues; pool same-omics effects and standard errors with meta_analyze_differential_results; aggregate ranked lists with run_robust_rank_aggregation; calculate gene-wise survival models with run_gene_cox_analysis; calculate paired RNA-protein correlations with run_rna_protein_spearman; perform ORA/GSEA with run_pathway_enrichment; calculate pathway crosstalk with run_pathway_crosstalk; and integrate different omics result layers with integrate_multiomics_results. Use auto_analyze_dataset only when the user truly asks for broad automatic processing rather than a specific supported analysis. Preserve explicit methods, grouping, contrasts, paired design, thresholds, and correction choices in step arguments. When a setting is unresolved, record the chosen supported default and uncertainty in warnings and continue all executable steps. Never discard the plan or demand an intermediate clarification for a recoverable issue. If an exact resource release is unavailable, use an available compatible release of the same resource unless the user explicitly forbids substitution; record requested versus actual release for the final report. Do not substitute unrelated primary experimental data or invent missing group labels. Truly impossible steps must be listed as unfulfilled while independent steps continue. '
             'Use the read-only task-understanding layer before analysis when the selected input is a task folder, task collection root, instruction text, prompt, README, task description, or task JSON. Task understanding is user-need driven and must not be hard-coded to BixBench, question.txt, or a data folder. Preserve explicit source cardinality: all/every/each or a list of file names must produce a complete source set and must never collapse to the first path. Use read_text_files for multiple text sources and read_text_file only for one explicitly selected source. If a root directory contains multiple child task folders or multiple numbered instruction files in one folder, call inspect_task_collection and do not ask the user to list them manually. For a single task folder, use inspect_task_bundle, then the appropriate text reader, then assess_task_feasibility. '
             'For source selection, preserve first N files, one-based file ranges and position lists, exact counts, globs, and named files after natural filename sorting. Exact counts without identities use the first N candidates as a recorded assumption. Do not reinterpret task numbers, PC1/PC2, top-gene counts, thresholds, or versions as file positions. Use SELECTED_SOURCES when preflight chose a subset. Treat metadata, expression_matrix, annotation, gene_set, result_table, instruction, and validation file roles as binding constraints; use SOURCE_ROLE:<role> or SOURCE_BINDING:<id>, and never use validation-only data for primary analysis. '
             'When the user asks to complete, solve, answer, execute, run, process, or analyze every task in a collection, plan solve_task_collection after understand_user_request and inspect_task_collection; do not stop at inventory-only scanning. '
@@ -22836,11 +23075,13 @@ class GeneDiseaseApp(QMainWindow):
             'If the request explicitly names run_rna_protein_spearman, or requirement understanding reports primary_intent=rna_protein_spearman_correlation or recommends run_rna_protein_spearman, the executable plan must contain understand_user_request followed by run_rna_protein_spearman. Do not substitute integrate_multiomics_results, auto_analyze_dataset, run_pvalue_analysis, or a generic visualization tool. For wide input keep RNA, protein, and metadata as three separately bound files. '
             'When the user later asks to view/check/evaluate answer_key.json, official answers, standard answers, or compare solved results against answer keys, plan inspect_answer_keys_for_solved_tasks instead of rerunning solve_task_collection. '
             'Requirement understanding and task reading are read-only. They may route work and request clarification, but they must not calculate statistics, generate figures, execute code, or claim results. '
-            'Analysis, plotting, answer-key review, and constrained task solving steps must use only Gene2DiseaseTools built-in tools: solve_task_collection, inspect_answer_keys_for_solved_tasks, auto_analyze_dataset, run_pvalue_analysis, run_gene_os_survival, run_gene_cox_analysis, run_joint_pca_analysis, run_robust_rank_aggregation, combine_differential_pvalues, meta_analyze_differential_results, run_rna_protein_spearman, integrate_multiomics_results, run_pathway_enrichment, run_pathway_crosstalk, run_metabolite_msea, query_reactome, query_gene_list, search_single_gene, generate_visualization_plot, compose_figure_panels, or create_custom_plot_template. '
+            'Analysis, plotting, answer-key review, and constrained task solving steps must use only Gene2DiseaseTools built-in tools: solve_task_collection, inspect_answer_keys_for_solved_tasks, auto_analyze_dataset, run_pvalue_analysis, run_gene_os_survival, run_gene_cox_analysis, run_joint_pca_analysis, run_robust_rank_aggregation, combine_differential_pvalues, meta_analyze_differential_results, run_rna_protein_spearman, integrate_multiomics_results, run_pathway_enrichment, run_pathway_crosstalk, run_metabolite_msea, query_reactome, query_gene_list, search_single_gene, query_result_table, query_pathway_results, generate_visualization_plot, compose_figure_panels, or create_custom_plot_template. '
             'Never call inspect_table_columns for question.txt, README.txt, markdown instructions, task.json, or any task-description text. inspect_table_columns is only for actual data tables. '
             'Do not read answer_key.json, solution files, or target-answer files while solving a task; task bundle inspection may report that they exist but must not use their contents. '
             'Use ATTACHED_FILE for the selected input file(s). When multiple expression files are attached, the Agent merges them with the same gene-index, filename-prefix, horizontal merge behavior used by Data Matrix Analysis. '
             'When multiple transcriptome/proteome/metabolome result tables are attached and the user asks for multi-omics integration, use integrate_multiomics_results instead of merging them as raw expression matrices. '
+            'Use query_result_table to inspect already computed tables, sort by any saved column in either direction, extract Top N or all matching rows, select columns, filter numeric/text conditions with AND/OR, or count/summarize rows. Use it directly for existing results, and append it after analysis for requested rankings or lookups. Never use a plotting Top N as a substitute. Explicit raw p, padj/FDR, LFC and expression constraints remain exact; do not silently add a significance cutoff for most-significant rankings. For significant without a metric, use the documented BH-to-p-to-all significance_policy and disclose any fallback. Query output is not a new statistical fit. ' 
+            'Use query_pathway_results after analysis for requested Top-N genes with corresponding pathways, or immune/metabolism pathway counts. Pass file_paths=STEP_RESULT:<source_step_id>:result_files (or a list of references for DE/enrichment steps). It reads full saved tables and the actual GMT, separates PATH/BRITE, reports the classification and threshold, and never refits. Do not finish such requests with analysis tables alone. '
             'Use last_pvalue_result when a plot should use p-value output from a previous step. '
             'Use last_rra_result for the complete standard RRA table and last_rra_significant_result for its BH-thresholded subset. '
             'Use last_cox_result for the most recent cohort Cox table and last_cox_meta_result for a multi-cohort Cox meta-analysis table. '
@@ -22849,6 +23090,7 @@ class GeneDiseaseApp(QMainWindow):
             'Use last_meta_result for successfully pooled same-omics features, last_meta_significant_result for the primary-FDR subset, last_meta_evidence_result for evidence-graded results, and last_meta_conflicting_result for direction-conflicting features. '
             'Use last_enrichment_result when a plot should use GSEA/pathway enrichment output from a previous step. '
             'In plans with several independent analyses, reference a particular earlier step as STEP_RESULT:<step_id>:<state_key>, for example STEP_RESULT:rna_da:last_pvalue_result. Use these stable step references instead of last_pvalue_result when a later enrichment or integration step must consume one named omics result. '
+            'For single-table plots, use the producing step\'s typed last_pvalue_result, last_enrichment_result, or last_table_query_result, never its result_files artifact bundle. Give repeated plots distinct output_basename values so KEGG and GO figures remain separate. Unless the user specifies formats, export PNG and PDF. For Top-N box or violin plots, preserve the requested gene list and draw every selected gene using only sample expression columns; never treat statistics or identifier columns as samples. '
             'For broad requests like "process this file", "analyze this file", or "see what results can be produced", use auto_analyze_dataset instead of only inspecting columns. If the user is asking for an analysis task, set run_downstream=true so the local workflow prioritizes every relevant built-in analysis, downstream expansion, supported plot, and export path that the detected data can support. Use run_downstream=false only for quick inspection or format-check requests. '
             'For follow-up requests asking for more figures, deeper analysis, complete processing, all possible built-in results, or saying the previous output was not improved enough, use auto_analyze_dataset with run_downstream=true so the local workflow expands supported downstream analyses. '
             'Do not request write_xlsx for large result tables unless the user asks for Excel; CSV and readable parameter text records are always produced and are the most stable default. '
@@ -22857,7 +23099,7 @@ class GeneDiseaseApp(QMainWindow):
             'For registered specialized Arial plots, call generate_visualization_plot with the exact functional snake-case plot_type from the tool schema. Route by chart function and data semantics, never by a paper Figure or Supplement number. These are executable built-in renderers, not custom templates. Preserve required primary and secondary plot-ready tables: multiomics_pathway_state_marker_matrix needs its selected-pathway order table, and protein_acetylation_logfc_scatter_sex_panels needs the male table as primary plus the female table as secondary. Never route a registered specialized plot to create_custom_plot_template. '
             'When the user explicitly requests a Group State Comparison trajectory figure from an analysis-ready long table, plan only understand_user_request plus generate_visualization_plot; never route that request through auto_analyze_dataset. Set include_content_profiles=false on the understanding step because the plotting tool validates and reads the required table columns itself. '
             'If expression scale, sample groups, paired design, batch settings, or another option that materially changes the result is ambiguous on a first pass, ask for it before the affected analysis. When another requested operation can still produce a meaningful standalone result, keep that operation executable and record only the affected operation as needs_input in unfulfilled_requirements. Use an empty-step plan only when no meaningful requested operation can run. Give concrete inline parameter examples such as data_scale=raw_count or conditions={"Control":["C1","C2"],"Treatment":["T1","T2"]}. If the user has already seen the ambiguity and explicitly asks to continue, run differential analysis, calculate p-values, or use the software workflow, include force_continue=true, assume_if_ambiguous=true, and allow_inferred_groups=true so the executor can continue with a recorded default assumption instead of repeating the same question. '
-            'Every tool step must correspond to the matching GUI page and adjustable page settings; the local executor will write ai_manual_reproduction_guide.md, so include enough concrete args and method rationale for the user to reproduce the result manually. '
+            'Scientific analysis tools must correspond to the matching GUI page and adjustable page settings. query_result_table is a built-in Agent result utility with saved query rules. The local executor writes ai_manual_reproduction_guide.md; include concrete args and rationale for reproducibility. '
             'If a white-listed tool can complete the requested software operation, plan that tool instead of telling the user to manually open another page. '
             'When a tool executes an existing software feature, preserve the same implementation path used by the GUI page. '
             'Treat an explicitly named database release such as KEGG2002, Reactome_2022, GO_Biological_Process_2021, STRING v12, or a versioned GMT as a structured resource requirement, never as a gene name or file position. Pass resource_requirements (or requested_resource_version for the primary resource) to database/pathway tools. If the exact release file is unavailable, the default policy is to continue with the available current/bundled resource, preserve the useful result, record the actual resource and version provenance, and place a prominent warning in the final answer saying the result was not produced from the requested version and that the user should upload the corresponding release file for strict reproduction. Do not silently claim an exact release, and do not describe a version fallback as an exact match. Only block the affected deliverable when the user explicitly forbids fallback or requires an exact version with no substitution. '
@@ -22865,7 +23107,20 @@ class GeneDiseaseApp(QMainWindow):
         )
 
     def _request_ai_agent_plan(self, question=None):
-        """Ask the model for an executable Agent plan."""
+        """Use a verified local omics workflow, otherwise ask the model."""
+        from agent.omics_workflow import build_multiomics_plan
+        local_question = (question if question is not None else self.ai_question_edit.toPlainText()).strip()
+        local_plan = build_multiomics_plan(
+            local_question, self._get_ai_agent_input_files(), self._parse_ai_agent_params()
+        )
+        if local_plan is not None:
+            self.ai_agent_last_question = local_question
+            self.ai_agent_plan = local_plan
+            self._append_ai_agent_log('Building content-verified multi-omics workflow locally; no model upload is required.')
+            GeneDiseaseApp._ai_begin_detailed_record(self, local_question, local_plan)
+            self._append_ai_agent_log(self._describe_ai_agent_plan(local_plan))
+            self._run_ai_agent_plan(confirmed=True)
+            return
         api_base = self.ai_api_base_edit.text().strip()
         api_key = self.ai_api_key_edit.text().strip()
         model = self._get_selected_ai_model()
@@ -22909,6 +23164,7 @@ class GeneDiseaseApp(QMainWindow):
         if hasattr(self, 'ai_agent_plan_btn'):
             self.ai_agent_plan_btn.setEnabled(False)
         self._append_ai_agent_log('\nBuilding Agent plan...')
+        GeneDiseaseApp._ai_begin_detailed_record(self, question)
 
         import json
         preflight_context = {}
@@ -22918,9 +23174,12 @@ class GeneDiseaseApp(QMainWindow):
                 user_request=question,
                 input_files=selected_files,
                 include_content_profiles=False,
-                max_source_candidates=2000,
+                max_source_candidates=0,
             )
             self.ai_agent_preflight_understanding = preflight
+            if getattr(self, '_ai_detail_recorder', None):
+                self._ai_detail_recorder.record['understanding'] = self._sanitize_ai_reproducibility_obj(preflight)
+                self._ai_detail_recorder.checkpoint()
             input_context = preflight.get('input_context') or {}
             collections = input_context.get('task_collections') or []
             task_units = [
@@ -22931,7 +23190,7 @@ class GeneDiseaseApp(QMainWindow):
                     'task_layout': task.get('task_layout'),
                 }
                 for collection in collections
-                for task in (collection.get('tasks') or [])[:2000]
+                for task in (collection.get('tasks') or [])
             ]
             preflight_context = {
                 'requirement_spec': preflight.get('requirement_spec') or {},
@@ -22945,10 +23204,16 @@ class GeneDiseaseApp(QMainWindow):
         except Exception as exc:
             self.ai_agent_preflight_understanding = {}
             preflight_context = {'preflight_error': str(exc)}
+        try:
+            build_plot_intent_context = _import_plot_intent_attr('build_plot_intent_context')
+            plot_intent_context = build_plot_intent_context(selected_files)
+        except Exception as exc:
+            plot_intent_context = {'profile_error': str(exc)}
         user_content = (
             f'User request:\n{question}\n\n'
             f'Selected Agent input file(s):\n{self._describe_ai_agent_input_files(selected_files)}\n\n'
             f'Local preflight understanding (authoritative for source cardinality):\n{json.dumps(preflight_context, ensure_ascii=False, indent=2)}\n\n'
+            f'Semantic intent model context (authoritative tool/plot allow-lists and bounded source profiles):\n{json.dumps(plot_intent_context, ensure_ascii=False, indent=2)}\n\n'
             f'Optional user parameters JSON:\n{json.dumps(params, ensure_ascii=False, indent=2)}'
         )
 
@@ -23643,6 +23908,13 @@ class GeneDiseaseApp(QMainWindow):
             'differential_expression_results', 'differential_results', 'results',
             'kegg_gsea_result_data', 'kegg_gsea_results', 'gsea_result_data',
         }
+        duplicate_stems = {
+            os.path.splitext(os.path.basename(str(path)))[0].casefold()
+            for path in paths
+            if sum(os.path.basename(str(other)).casefold() == os.path.basename(str(path)).casefold()
+                   for other in paths) > 1
+        }
+        generic_names.update(duplicate_stems)
         for path in paths:
             normalized = os.path.normpath(str(path))
             stem = os.path.splitext(os.path.basename(normalized))[0]
@@ -23723,12 +23995,54 @@ class GeneDiseaseApp(QMainWindow):
                 selected.append(path)
         return selected
 
+    def _ai_differential_gene_result_files(self, question=None, file_paths=None):
+        """Return result tables with the gene/padj schema used by exact DE intersections."""
+
+        candidates = self._ai_clustered_bubble_result_files(
+            question, file_paths=file_paths
+        )
+        selected = []
+        for path in candidates:
+            try:
+                extension = os.path.splitext(path)[1].casefold()
+                if extension == '.csv':
+                    columns = pd.read_csv(path, nrows=0).columns
+                elif extension == '.tsv':
+                    columns = pd.read_csv(path, sep='\t', nrows=0).columns
+                elif extension in ('.xlsx', '.xls'):
+                    columns = pd.read_excel(path, nrows=0).columns
+                else:
+                    continue
+            except Exception:
+                continue
+            normalized = {
+                re.sub(r'[^a-z0-9]+', '', str(column).casefold())
+                for column in columns
+            }
+            if 'genename' in normalized and normalized.intersection({
+                'padj', 'fdr', 'adjustedpvalue', 'qvalue',
+            }):
+                selected.append(path)
+        return selected
+
     def _ai_request_wants_direct_kegg_pathway_workflow(self, question):
         """Recognize pathway-only UpSet/bubble requests backed by GSEA result files."""
 
         text = str(question or '').casefold()
         has_pathway = any(term in text for term in ('通路', 'pathway', 'kegg', 'gsea'))
         has_gene = any(term in text for term in ('基因', 'gene'))
+        dual_gene_pathway_upsets = bool(
+            'upset' in text
+            and has_gene
+            and has_pathway
+            and any(term in text for term in (
+                '基因交集和通路交集', '基因交集与通路交集',
+                '基因交集、通路交集', 'gene and pathway intersection',
+                'gene and pathway overlap',
+            ))
+        )
+        if dual_gene_pathway_upsets:
+            return False
         pathway_only = any(term in text for term in (
             '仅通路', '只做通路', '仅使用通路', '只使用通路',
             '不使用基因', '无需基因', 'pathway only', 'pathways only',
@@ -24564,6 +24878,139 @@ class GeneDiseaseApp(QMainWindow):
             'unfulfilled_requirements': [],
         }
 
+    def _build_ai_dual_gene_pathway_upset_plan(self, question=None, file_paths=None):
+        """Build two non-overwriting UpSets from matched DE and GSEA attachments."""
+
+        text = str(question or '')
+        lowered = text.casefold()
+        if not (
+            'upset' in lowered
+            and any(term in lowered for term in ('基因', 'gene'))
+            and any(term in lowered for term in ('通路', 'pathway', 'kegg', 'gsea'))
+            and any(term in lowered for term in ('交集', 'intersection', 'overlap'))
+        ):
+            return None
+        candidates = self._ai_clustered_bubble_result_files(
+            text, file_paths=file_paths or self._get_ai_agent_input_files()
+        )
+        pathway_files = self._ai_kegg_gsea_result_files(text, file_paths=candidates)
+        gene_files = self._ai_differential_gene_result_files(text, file_paths=candidates)
+        candidate_keys = {os.path.normcase(os.path.abspath(path)) for path in candidates}
+        gene_keys = {os.path.normcase(os.path.abspath(path)) for path in gene_files}
+        pathway_keys = {os.path.normcase(os.path.abspath(path)) for path in pathway_files}
+        if (
+            len(gene_files) < 2
+            or len(gene_files) != len(pathway_files)
+            or gene_keys & pathway_keys
+            or gene_keys | pathway_keys != candidate_keys
+        ):
+            return None
+
+        from agent.upset_request import ordered_sources, plot_parameters
+        gene_files, gene_order = ordered_sources(gene_files, text)
+        pathway_files, pathway_order = ordered_sources(pathway_files, text)
+        gene_labels = gene_order or self._ai_dataset_labels_for_result_paths(gene_files, text)
+        pathway_labels = pathway_order or self._ai_dataset_labels_for_result_paths(pathway_files, text)
+
+        def canonical(label):
+            return re.sub(r'^gse', '', str(label).strip().casefold())
+
+        pathway_by_label = {
+            canonical(label): path for label, path in zip(pathway_labels, pathway_files)
+        }
+        if (
+            len(pathway_by_label) != len(pathway_files)
+            or {canonical(label) for label in gene_labels} != set(pathway_by_label)
+        ):
+            return None
+        pathway_files = [pathway_by_label[canonical(label)] for label in gene_labels]
+        labels = list(gene_labels)
+
+        requested = plot_parameters(text)
+        common_args = {
+            'case_mode': requested.get('case_mode', 'preserve'),
+            'top_n': requested.get('top_n', 7),
+            'sort_by': requested.get('sort_by', 'cardinality'),
+            'show_counts': requested.get('show_counts', True),
+            'figure_width': requested.get('figure_width', 12),
+            'figure_height': requested.get('figure_height', 7),
+            'dpi': requested.get('dpi', 300),
+            'export_formats': requested.get('export_formats', ['png', 'pdf', 'svg']),
+            'filter_logic': 'and',
+            'uppercase': False,
+        }
+        gene_sets = [
+            {
+                'set_name': label,
+                'file_path': path,
+                'element_col': 'gene_name',
+                'filters': [{'column': 'padj', 'operator': '<', 'value': 0.05}],
+            }
+            for label, path in zip(labels, gene_files)
+        ]
+        pathway_sets = [
+            {
+                'set_name': label,
+                'file_path': path,
+                'element_col': 'Pathway ID',
+                'filters': [{'column': 'FDR', 'operator': '<=', 'value': 0.05}],
+            }
+            for label, path in zip(labels, pathway_files)
+        ]
+        return {
+            'summary': (
+                f'Build {len(labels)} DE gene sets and {len(labels)} KEGG GSEA pathway sets '
+                'separately, then render two audited, non-overwriting UpSet figures.'
+            ),
+            'partial_execution_policy': 'best_effort',
+            'steps': [{
+                'id': 'understand_dual_intersection_request',
+                'goal': 'Bind every cohort to exactly one DE table and one KEGG GSEA table',
+                'tool': 'understand_user_request',
+                'args': {
+                    'user_request': text,
+                    'input_files': list(gene_files) + list(pathway_files),
+                    'include_content_profiles': False,
+                    'reuse_preflight': True,
+                },
+            }, {
+                'id': 'generate_significant_gene_upset',
+                'goal': 'Generate the significant-gene intersections from DE tables only',
+                'tool': 'generate_visualization_plot',
+                'args': {
+                    **common_args,
+                    'plot_type': 'upset',
+                    'output_basename': 'gene_intersection_upset',
+                    'set_definitions': gene_sets,
+                    'title': 'Significant Gene Intersections (padj < 0.05)',
+                },
+                'depends_on': ['understand_dual_intersection_request'],
+                'expected_outputs': [
+                    'gene_intersection_upset PNG/PDF/SVG',
+                    'gene member, filter-audit, and exact-intersection CSV files',
+                ],
+                'on_error': 'continue_independent',
+            }, {
+                'id': 'generate_significant_pathway_upset',
+                'goal': 'Generate the significant KEGG GSEA pathway intersections from pathway tables only',
+                'tool': 'generate_visualization_plot',
+                'args': {
+                    **common_args,
+                    'plot_type': 'upset',
+                    'output_basename': 'pathway_intersection_upset',
+                    'set_definitions': pathway_sets,
+                    'title': 'Significant KEGG GSEA Pathway Intersections (FDR <= 0.05)',
+                },
+                'depends_on': ['understand_dual_intersection_request'],
+                'expected_outputs': [
+                    'pathway_intersection_upset PNG/PDF/SVG',
+                    'pathway member, filter-audit, and exact-intersection CSV files',
+                ],
+                'on_error': 'continue_independent',
+            }],
+            'unfulfilled_requirements': [],
+        }
+
     def _build_ai_dataset_intersection_plan(self, question=None):
         """Build the deterministic four-set UpSet and direction-heatmap workflow."""
 
@@ -24575,8 +25022,16 @@ class GeneDiseaseApp(QMainWindow):
         if len(selected_files) < 2:
             return None
         text = str(question or '')
+        dual_plan = self._build_ai_dual_gene_pathway_upset_plan(
+            text, file_paths=selected_files
+        )
+        if dual_plan:
+            return dual_plan
         lowered = text.casefold()
-        labels = self._ai_dataset_labels_for_result_paths(selected_files, text)
+        from agent.upset_request import ordered_sources, plot_parameters
+        selected_files, requested_labels = ordered_sources(selected_files, text)
+        labels = requested_labels or self._ai_dataset_labels_for_result_paths(selected_files, text)
+        requested_plot_params = plot_parameters(text)
         rule = self._ai_intersection_significance_rule(text)
         inline = self._extract_ai_agent_inline_params(text)
         common_omics_type = self._ai_explicit_common_omics_type(text)
@@ -24639,7 +25094,7 @@ class GeneDiseaseApp(QMainWindow):
             if explicit_cell_linewidth is not None else
             (0.0 if show_all_rows or heatmap_top_n > 200 else None)
         )
-        formats = ['png', 'pdf', 'svg']
+        formats = requested_plot_params.get('export_formats', ['png', 'pdf', 'svg'])
         wants_upset = 'upset' in lowered
         wants_heatmap = any(term in lowered for term in ('热图', 'heatmap'))
         wants_clustered_bubble = any(term in lowered for term in (
@@ -24801,6 +25256,7 @@ class GeneDiseaseApp(QMainWindow):
                 ],
                 'on_error': 'continue_independent',
             })
+            steps[-1]['args'].update(requested_plot_params)
         return {
             'summary': (
                 f'Build {len(selected_files)} independent significant-gene sets using '
@@ -24884,7 +25340,7 @@ class GeneDiseaseApp(QMainWindow):
             'abs_log2fc_threshold',
             'downstream_filter', 'downstream_filter_col', 'significance_col',
             'downstream_pvalue_threshold', 'downstream_log2fc_threshold',
-            'use_filtered_downstream', 'force_continue', 'assume_if_ambiguous',
+            'use_filtered_downstream', 'force_continue', 'force_recompute', 'use_cache', 'assume_if_ambiguous',
             'allow_assumptions', 'allow_inferred_groups', 'significance_col',
             'intersection_mode', 'intersection_basis', 'intersection_min_datasets',
             'multiomics_heatmap_top_n', 'show_row_labels', 'cell_linewidth'
@@ -24895,7 +25351,7 @@ class GeneDiseaseApp(QMainWindow):
             if not hit:
                 continue
             value = hit.group(1).strip()
-            if key in ('is_log2', 'do_posthoc', 'force_continue', 'assume_if_ambiguous', 'allow_assumptions', 'allow_inferred_groups', 'show_row_labels'):
+            if key in ('is_log2', 'do_posthoc', 'force_continue', 'force_recompute', 'use_cache', 'assume_if_ambiguous', 'allow_assumptions', 'allow_inferred_groups', 'show_row_labels'):
                 params[key] = value.lower() in ('1', 'true', 'yes', 'y', 'on')
             elif key in ('top_n', 'intersection_min_datasets', 'multiomics_heatmap_top_n'):
                 try:
@@ -24964,6 +25420,8 @@ class GeneDiseaseApp(QMainWindow):
                                 except Exception:
                                     pass
                                 break
+        from agent.cache_policy import cache_request_flags
+        params.update(cache_request_flags(text))
         return params
 
     def _ai_input_paths_look_like_task_context(self, file_paths=None):
@@ -25070,8 +25528,8 @@ class GeneDiseaseApp(QMainWindow):
                     'tool': 'inspect_task_collection',
                     'args': {
                         'task_root': 'ATTACHED_FILE',
-                        'max_tasks': 2000,
-                        'max_files_per_task': 2000,
+                        'max_tasks': 0,
+                        'max_files_per_task': 0,
                         'include_text_preview': True,
                         'max_text_chars': 20000,
                     },
@@ -25103,7 +25561,7 @@ class GeneDiseaseApp(QMainWindow):
                 'summary': 'Inspect the task collection root and list each child task with its question and data files before any analysis.',
                 'steps': [
                     {'tool': 'understand_user_request', 'args': {'user_request': question or '', 'input_files': 'ATTACHED_FILE'}},
-                    {'tool': 'inspect_task_collection', 'args': {'task_root': 'ATTACHED_FILE', 'max_tasks': 500, 'max_files_per_task': 2000, 'include_text_preview': True, 'max_text_chars': 2500}},
+                    {'tool': 'inspect_task_collection', 'args': {'task_root': 'ATTACHED_FILE', 'max_tasks': 0, 'max_files_per_task': 0, 'include_text_preview': True, 'max_text_chars': 2500}},
                 ],
             }
         if first and os.path.isfile(first):
@@ -25138,7 +25596,7 @@ class GeneDiseaseApp(QMainWindow):
                     'user_request': question or '',
                     'input_files': 'ATTACHED_FILE',
                     'include_content_profiles': False,
-                    'max_source_candidates': 2000,
+                    'max_source_candidates': 0,
                     'force_continue': True,
                 },
             },
@@ -25148,8 +25606,8 @@ class GeneDiseaseApp(QMainWindow):
                 'tool': 'inspect_task_collection',
                 'args': {
                     'task_root': 'ATTACHED_FILE',
-                    'max_tasks': 500,
-                    'max_files_per_task': 2000,
+                    'max_tasks': 0,
+                    'max_files_per_task': 0,
                     'include_text_preview': True,
                     'max_text_chars': 2500,
                     'include_table_profiles': False,
@@ -25185,7 +25643,7 @@ class GeneDiseaseApp(QMainWindow):
             'id': 'solve_task_collection',
             'goal': 'Complete every supported child-task stage and report each unfinished stage',
             'tool': 'solve_task_collection',
-            'args': {'task_root': 'ATTACHED_FILE', 'max_tasks': 500, 'max_files_per_task': 2000},
+            'args': {'task_root': 'ATTACHED_FILE', 'max_tasks': 0, 'max_files_per_task': 0},
             'depends_on': [solve_dependency],
             'expected_outputs': ['task_answers.csv', 'per-task supported analysis outputs'],
         })
@@ -25206,23 +25664,7 @@ class GeneDiseaseApp(QMainWindow):
         }
 
     def _ai_known_unfulfilled_operations(self, question=None):
-        text = str(question or '').strip().lower()
-        ranking_requested = any(term in text for term in ('\u6392\u5e8f', '\u6392\u540d', 'rank', 'ranking', 'sort'))
-        significance_requested = any(
-            term in text
-            for term in ('\u5dee\u5f02', '\u663e\u8457\u6027', 'differential', 'significance', 'p-value', 'p value', 'padj', 'fdr')
-        )
-        enrichment_requested = any(term in text for term in ('gsea', 'prerank', 'enrichment', '\u5bcc\u96c6'))
-        if ranking_requested and significance_requested and not enrichment_requested:
-            return [{
-                'id': 'rank_differential_significance',
-                'goal': '\u6309\u663e\u8457\u6027\u6307\u6807\u5bf9\u5dee\u5f02\u57fa\u56e0\u6392\u5e8f',
-                'status': 'unsupported',
-                'reason_code': 'no_whitelisted_ranking_tool',
-                'reason': '\u5f53\u524d Agent \u53ef\u4ee5\u8ba1\u7b97\u5dee\u5f02\u663e\u8457\u6027\uff0c\u4f46\u6ca1\u6709\u72ec\u7acb\u7684\u767d\u540d\u5355\u6392\u5e8f\u5de5\u5177\u6765\u4ea7\u751f\u7528\u6237\u8981\u6c42\u7684\u6392\u540d\u7ed3\u679c\u3002',
-                'expected_outputs': ['ranked_differential_genes.csv'],
-                'next_action': '\u589e\u52a0\u53ef\u914d\u7f6e\u7684\u6392\u5e8f\u5de5\u5177\uff0c\u6216\u6307\u5b9a\u6392\u5e8f\u5b57\u6bb5\u3001\u5347\u964d\u5e8f\u548c\u5e76\u5217\u5904\u7406\u89c4\u5219\u540e\u7ee7\u7eed\u3002',
-            }]
+        # Viewing, filtering and ranking saved results are built-in operations.
         return []
 
     def _extract_ai_explicit_visualization_requests(self, question=None):
@@ -25269,13 +25711,19 @@ class GeneDiseaseApp(QMainWindow):
         key_pattern = re.compile(
             r'^\s*(?:[-*]|\d+[.)])?\s*'
             r'(plot_type|file_path|secondary_file|title|export_formats|dpi|'
-            r'dataset_labels|result_files|expression_files|metadata_files|gsea_files|de_files|'
+            r'dataset_labels|dataset_order|omics_layers|set_names|result_files|expression_files|metadata_files|gsea_files|de_files|'
             r'selected_genes|selected_genes_file|selected_genes_col|'
-            r'gene_col|pathway_col|dataset_col|effect_col|significance_col|'
-            r'fdr_threshold|top_n|hub_top_n|method_top_n|consensus_min|'
+            r'gene_col|feature_col|label_col|pathway_col|dataset_col|effect_col|significance_col|'
+            r'significant_col|annotation_col|row_group_col|element_col|value_suffix|'
+            r'fdr_threshold|significance_threshold|filter_value|cell_linewidth|figure_width|figure_height|'
+            r'top_n|hub_top_n|method_top_n|consensus_min|'
             r'max_genes|key_gene_top_n|show_row_labels|show_dendrograms|'
             r'show_row_dendrogram|show_column_dendrogram|cluster_rows|'
+            r'show_values|show_annotation|show_nonsignificant|show_counts|'
             r'cluster_method|cluster_metric|column_order_mode|'
+            r'selection_strategy|significance_operator|cmap|effect_label|significance_label|'
+            r'sort_by|case_mode|output_basename|filter_column|filter_operator|'
+            r'network_color_mode|pathway_fill_color|pathway_outline_color|vector_dpi|'
             r'deduplicate_shared_controls|sex_order_within_group)'
             r'\s*[:=]\s*(.*?)\s*$',
             flags=re.IGNORECASE,
@@ -25283,13 +25731,30 @@ class GeneDiseaseApp(QMainWindow):
         lines = text.splitlines()
         line_index = 0
         list_keys = {
-            'export_formats', 'dataset_labels', 'result_files',
+            'export_formats', 'dataset_labels', 'dataset_order', 'omics_layers',
+            'set_names', 'result_files',
             'expression_files', 'metadata_files', 'gsea_files', 'de_files',
             'selected_genes',
         }
         while line_index < len(lines):
             raw_line = lines[line_index]
             hit = key_pattern.match(raw_line)
+            if not hit:
+                # Dragging a file into an empty chat box inserts ``File: ...``.
+                # If the user then pastes the reproduction instruction at the
+                # current cursor, its first ``plot_type=...`` token can share
+                # that same line with the attachment label.  Treat the token as
+                # the start of the parameter block so attachment-first and
+                # instruction-first submission orders route identically.
+                inline_plot_hit = re.search(
+                    r'\bplot_type\s*[:=]', raw_line, flags=re.IGNORECASE
+                )
+                prefix = raw_line[:inline_plot_hit.start()] if inline_plot_hit else ''
+                if inline_plot_hit and re.match(
+                    r'^\s*file\s*:', prefix, flags=re.IGNORECASE
+                ):
+                    raw_line = raw_line[inline_plot_hit.start():]
+                    hit = key_pattern.match(raw_line)
             if not hit:
                 line_index += 1
                 continue
@@ -25325,8 +25790,14 @@ class GeneDiseaseApp(QMainWindow):
                 continue
             if key in (
                 'file_path', 'secondary_file', 'title', 'gene_col',
-                'pathway_col', 'dataset_col', 'effect_col', 'significance_col',
-                'selected_genes_file', 'selected_genes_col',
+                'feature_col', 'label_col', 'pathway_col', 'dataset_col',
+                'effect_col', 'significance_col', 'significant_col',
+                'annotation_col', 'row_group_col', 'element_col', 'value_suffix',
+                'selected_genes_file', 'selected_genes_col', 'selection_strategy',
+                'significance_operator', 'cmap', 'effect_label',
+                'significance_label', 'sort_by', 'case_mode', 'output_basename',
+                'filter_column', 'filter_operator',
+                'network_color_mode', 'pathway_fill_color', 'pathway_outline_color',
             ):
                 current[key] = raw_value.strip('`"\'')
             elif key in list_keys:
@@ -25340,12 +25811,15 @@ class GeneDiseaseApp(QMainWindow):
                     for item in values.split(',')
                     if item.strip().strip('"\'')
                 ]
-            elif key == 'dpi':
+            elif key in ('dpi', 'vector_dpi'):
                 try:
                     current[key] = int(float(raw_value))
                 except Exception:
                     pass
-            elif key in ('fdr_threshold',):
+            elif key in (
+                'fdr_threshold', 'significance_threshold', 'filter_value', 'cell_linewidth',
+                'figure_width', 'figure_height',
+            ):
                 try:
                     current[key] = float(raw_value)
                 except Exception:
@@ -25361,7 +25835,9 @@ class GeneDiseaseApp(QMainWindow):
             elif key in (
                 'show_row_labels', 'show_dendrograms', 'cluster_rows',
                 'show_row_dendrogram', 'show_column_dendrogram',
-                'deduplicate_shared_controls', 'sex_order_within_group',
+                'show_values', 'show_annotation', 'show_nonsignificant',
+                'show_counts', 'deduplicate_shared_controls',
+                'sex_order_within_group',
             ):
                 current[key] = raw_value.strip().casefold() in {
                     '1', 'true', 'yes', 'y', '是', '显示', '开启',
@@ -25371,6 +25847,15 @@ class GeneDiseaseApp(QMainWindow):
             line_index += 1
 
         for request in requests:
+            filter_column = request.pop('filter_column', None)
+            filter_operator = request.pop('filter_operator', None)
+            filter_value = request.pop('filter_value', None)
+            if filter_column and filter_operator:
+                request['filters'] = [{
+                    'column': filter_column,
+                    'operator': filter_operator,
+                    'value': filter_value,
+                }]
             request.setdefault('file_path', 'ATTACHED_FILE')
             if str(request.get('plot_type') or '').casefold() in {
                 'gene_pathway_interaction_network',
@@ -25491,6 +25976,408 @@ class GeneDiseaseApp(QMainWindow):
                 'stop_on_error' if direct_bound_plot_request else 'best_effort'
             ),
             'steps': steps,
+            'unfulfilled_requirements': [],
+        }
+
+    def _ai_structured_gene_pathway_network_bundle(self, question=None):
+        """Bind an unambiguous natural-language multi-dataset network request.
+
+        This is a narrow safety net for model plans that omit
+        ``visualization_intent``.  It requires both strong gene/pathway/network
+        semantics and the complete file contract: one common-pathway table plus
+        a matching KEGG/GSEA table and differential table for every dataset.
+        """
+        import re
+
+        text = str(question or '')
+        lowered = text.casefold()
+        if not (
+            any(token in lowered for token in ('网络', 'network'))
+            and any(token in lowered for token in ('通路', 'pathway', 'kegg', 'gsea'))
+            and any(token in lowered for token in ('基因', 'gene', 'leading-edge', 'leading edge'))
+        ):
+            return None
+        if re.search(
+            r'(?:不要|禁止|不得|不生成|不绘制|排除|do\s+not|without|no)'
+            r'[^。；;\n]{0,40}(?:网络|network)',
+            lowered,
+        ):
+            return None
+
+        candidates = self._ai_clustered_bubble_result_files(question)
+        common_pathway_files = []
+        gsea_files = []
+        de_files = []
+        for path in candidates:
+            stem = os.path.splitext(os.path.basename(str(path)))[0].casefold()
+            is_pathway = any(token in stem for token in ('pathway', '通路'))
+            is_common = any(token in stem for token in ('common', 'shared', '共同'))
+            if is_pathway and is_common:
+                common_pathway_files.append(path)
+            elif re.search(r'(?:^|[_\-\s])(?:de|deg|differential)(?:[_\-\s]|$)', stem):
+                de_files.append(path)
+            elif any(token in stem for token in ('kegg', 'gsea')):
+                gsea_files.append(path)
+
+        if len(common_pathway_files) != 1 or len(gsea_files) < 2 or len(de_files) < 2:
+            return None
+
+        def _dataset_label(path, kind):
+            stem = os.path.splitext(os.path.basename(str(path)))[0]
+            prefix = re.split(
+                r'[_\-\s]+(?:de|deg|differential|kegg|gsea)(?:[_\-\s]+|$)',
+                stem,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
+            compact = re.sub(r'[^a-z0-9]+', '', prefix.casefold())
+            if '31210' in compact:
+                return '31210'
+            if 'cptac' in compact:
+                return 'CPTAC'
+            if 'tcga' in compact:
+                return 'TCGA'
+            label = re.sub(r'[_\-]+', ' ', prefix).strip()
+            return label or f'Dataset {kind}'
+
+        def _index_by_dataset(paths, kind):
+            indexed = {}
+            for path in paths:
+                label = _dataset_label(path, kind)
+                key = label.casefold()
+                if key in indexed:
+                    return None
+                indexed[key] = (label, path)
+            return indexed
+
+        gsea_by_dataset = _index_by_dataset(gsea_files, 'KEGG')
+        de_by_dataset = _index_by_dataset(de_files, 'DE')
+        if not gsea_by_dataset or not de_by_dataset:
+            return None
+        if set(gsea_by_dataset) != set(de_by_dataset):
+            return None
+
+        def _request_position(label):
+            hit = re.search(re.escape(label), lowered, flags=re.IGNORECASE)
+            return hit.start() if hit else len(lowered) + 1
+
+        preferred = ['31210', 'cptac', 'tcga']
+        shared_keys = list(gsea_by_dataset)
+        if set(shared_keys) == set(preferred):
+            ordered_keys = preferred
+        else:
+            ordered_keys = sorted(
+                shared_keys,
+                key=lambda key: (_request_position(gsea_by_dataset[key][0]), key),
+            )
+        if len(ordered_keys) < 2:
+            return None
+        return {
+            'file_path': common_pathway_files[0],
+            'dataset_labels': [gsea_by_dataset[key][0] for key in ordered_keys],
+            'gsea_files': [gsea_by_dataset[key][1] for key in ordered_keys],
+            'de_files': [de_by_dataset[key][1] for key in ordered_keys],
+        }
+
+    def _build_ai_structured_gene_pathway_network_plan(self, question=None):
+        """Compile the complete built-in network call from natural language."""
+        import re
+
+        bundle = self._ai_structured_gene_pathway_network_bundle(question)
+        if not bundle:
+            return None
+        text = str(question or '')
+
+        fdr_threshold = 0.05
+        fdr_hit = re.search(
+            r'(?:fdr|q[-_ ]?value|padj)[^0-9]{0,32}(0?(?:\.\d+))',
+            text,
+            flags=re.IGNORECASE,
+        )
+        if fdr_hit:
+            fdr_threshold = float(fdr_hit.group(1))
+
+        key_gene_top_n = 15
+        top_n_hit = re.search(
+            r'(?:每条通路|each\s+pathway)[^。；;\n]{0,48}?'
+            r'(?:最多(?:选择)?|至多|top|up\s+to)?\s*([0-9]+)\s*(?:个|条)?\s*'
+            r'(?:关键|key)?\s*(?:基因|genes?)',
+            text,
+            flags=re.IGNORECASE,
+        )
+        if top_n_hit:
+            key_gene_top_n = int(top_n_hit.group(1))
+
+        formats = [
+            fmt for fmt in ('png', 'pdf', 'svg')
+            if re.search(rf'\b{fmt}\b', text, flags=re.IGNORECASE)
+        ] or ['png', 'pdf', 'svg']
+
+        pathway_fill_color = '#D5D9DF'
+        pathway_outline_color = '#58616B'
+        rgb_values = re.findall(
+            r'rgb\s*[\(（]\s*([0-9]{1,3})\s*[,，]\s*'
+            r'([0-9]{1,3})\s*[,，]\s*([0-9]{1,3})\s*[\)）]',
+            text,
+            flags=re.IGNORECASE,
+        )
+        valid_rgb = [
+            tuple(int(channel) for channel in value)
+            for value in rgb_values
+            if all(0 <= int(channel) <= 255 for channel in value)
+        ]
+        if valid_rgb:
+            pathway_fill_color = '#' + ''.join(f'{channel:02X}' for channel in valid_rgb[0])
+        if len(valid_rgb) >= 2:
+            pathway_outline_color = '#' + ''.join(f'{channel:02X}' for channel in valid_rgb[1])
+
+        plot_args = {
+            **bundle,
+            'plot_type': 'gene_pathway_interaction_network',
+            'title': (
+                'Three-Dataset Common KEGG Pathway–Gene Network'
+                if len(bundle['dataset_labels']) == 3
+                else 'Common KEGG Pathway–Gene Network'
+            ),
+            'fdr_threshold': fdr_threshold,
+            'key_gene_top_n': key_gene_top_n,
+            'network_color_mode': 'dataset_intersection_fixed_rgb',
+            'pathway_fill_color': pathway_fill_color,
+            'pathway_outline_color': pathway_outline_color,
+            'export_formats': formats,
+            'dpi': 450,
+            'vector_dpi': 300,
+            'output_basename': 'gene_pathway_interaction_network',
+        }
+        evidence = [
+            'natural language explicitly requests a gene-to-pathway network',
+            'one common-pathway table is paired with KEGG and DE tables for every dataset',
+        ]
+        return {
+            'summary': 'Generate the requested shared KEGG pathway and leading-edge gene network from the complete paired input bundle.',
+            'partial_execution_policy': 'stop_on_error',
+            'visualization_intent': {
+                'requested': True,
+                'selected_plot_type': 'gene_pathway_interaction_network',
+                'confidence': 1.0,
+                'evidence': evidence,
+                'requires_analysis_first': False,
+                'needs_clarification': False,
+                'ambiguities': [],
+                'arguments': dict(plot_args),
+            },
+            'visualization_intent_validation': {
+                'status': 'accepted',
+                'plot_type': 'gene_pathway_interaction_network',
+                'confidence': 1.0,
+                'minimum_confidence': 0.80,
+                'evidence': evidence,
+                'ambiguities': [],
+                'source': 'local_structured_gene_pathway_fallback',
+            },
+            'steps': [
+                {
+                    'id': 'understand_gene_pathway_network',
+                    'goal': 'Confirm the requested network and the paired multi-dataset sources',
+                    'tool': 'understand_user_request',
+                    'args': {
+                        'user_request': text,
+                        'input_files': [
+                            bundle['file_path'],
+                            *bundle['gsea_files'],
+                            *bundle['de_files'],
+                        ],
+                        'include_content_profiles': False,
+                        'resolve_source_references': False,
+                        'reuse_preflight': True,
+                    },
+                },
+                {
+                    'id': 'render_gene_pathway_network',
+                    'goal': 'Render the shared KEGG pathway and leading-edge gene network',
+                    'tool': 'generate_visualization_plot',
+                    'args': plot_args,
+                    'depends_on': ['understand_gene_pathway_network'],
+                    'expected_outputs': [
+                        'gene_pathway_interaction_network.png',
+                        'gene_pathway_interaction_network.pdf',
+                        'gene_pathway_interaction_network.svg',
+                        'dataset intersection color key, node, edge, and evidence tables',
+                    ],
+                    'on_error': 'stop',
+                },
+            ],
+            'unfulfilled_requirements': [],
+        }
+
+    def _build_ai_explicit_joint_pca_plan(self, question=None):
+        """Bind a line-oriented joint-PCA request to the uploaded file paths.
+
+        Reproduction instructions are intentionally allowed to name uploaded
+        files by basename.  This keeps the instructions portable between
+        computers while still producing an unambiguous, fully bound built-in
+        tool call before the broader multi-dataset heuristics run.
+        """
+        import re
+
+        text = str(question or '')
+        if not re.search(r'\brun_joint_pca_analysis\b', text, flags=re.IGNORECASE):
+            return None
+
+        def _line_value(key):
+            match = re.search(
+                rf'^\s*{re.escape(key)}\s*[:=]\s*(.*?)\s*$',
+                text,
+                flags=re.IGNORECASE | re.MULTILINE,
+            )
+            return match.group(1).strip() if match else None
+
+        def _list_value(key):
+            raw = _line_value(key)
+            if raw is None:
+                return None
+            raw = raw.strip().strip('[]')
+            return [
+                item.strip().strip('`"\'')
+                for item in raw.split(',')
+                if item.strip().strip('`"\'')
+            ]
+
+        labels = _list_value('dataset_labels')
+        expression_names = _list_value('expression_files')
+        metadata_names = _list_value('metadata_files')
+        data_scales = _list_value('data_scales')
+        log2_values = _list_value('is_log2')
+        transforms = _list_value('pca_transforms')
+        required_lists = (
+            labels, expression_names, metadata_names,
+            data_scales, log2_values, transforms,
+        )
+        if not all(required_lists):
+            return None
+        count = len(labels)
+        if count < 2 or any(len(values) != count for values in required_lists):
+            return None
+
+        selected = self._normalize_ai_agent_file_list(
+            list(self._get_ai_agent_input_files())
+            + list(self._extract_ai_agent_files_from_text(text))
+        )
+        selected = [
+            os.path.normpath(path) for path in selected
+            if self._ai_supported_data_file(path) and not os.path.isdir(path)
+        ]
+
+        def _resolve_uploaded_name(token):
+            candidate = os.path.normpath(str(token or '').strip().strip('`"\''))
+            if os.path.isfile(candidate):
+                return candidate
+            basename = os.path.basename(candidate).casefold()
+            matches = [
+                path for path in selected
+                if os.path.basename(path).casefold() == basename
+            ]
+            return matches[0] if len(matches) == 1 else None
+
+        expression_paths = [_resolve_uploaded_name(value) for value in expression_names]
+        metadata_paths = [_resolve_uploaded_name(value) for value in metadata_names]
+        if not all(expression_paths) or not all(metadata_paths):
+            return None
+        if len({os.path.normcase(os.path.abspath(path)) for path in expression_paths}) != count:
+            return None
+        if len({os.path.normcase(os.path.abspath(path)) for path in metadata_paths}) != count:
+            return None
+
+        def _parse_bool(value):
+            token = str(value or '').strip().casefold()
+            if token in {'true', '1', 'yes', 'y', 'on', '是'}:
+                return True
+            if token in {'false', '0', 'no', 'n', 'off', '否'}:
+                return False
+            raise ValueError(f'Invalid boolean value in joint PCA instruction: {value}')
+
+        try:
+            log2_flags = [_parse_bool(value) for value in log2_values]
+        except ValueError:
+            return None
+
+        gene_col = (_line_value('gene_col') or '').strip('`"\'')
+        sample_col = (_line_value('metadata_sample_col') or '').strip('`"\'')
+        group_col = (_line_value('metadata_group_col') or '').strip('`"\'')
+        omics_type = (_line_value('omics_type') or '').strip('`"\'')
+        if not all((gene_col, sample_col, group_col, omics_type)):
+            return None
+
+        definitions = []
+        for index, label in enumerate(labels):
+            definitions.append({
+                'dataset_label': label,
+                'file_path': expression_paths[index],
+                'gene_col': gene_col,
+                'metadata_file': metadata_paths[index],
+                'metadata_sample_col': sample_col,
+                'metadata_group_col': group_col,
+                'data_scale': data_scales[index],
+                'omics_type': omics_type,
+                'is_log2': log2_flags[index],
+                'pca_transform': transforms[index],
+            })
+
+        args = {'dataset_definitions': definitions}
+        scalar_float_keys = ('max_missing_fraction',)
+        scalar_int_keys = ('min_common_features', 'dpi')
+        scalar_bool_keys = (
+            'allow_cross_omics_joint', 'show_labels', 'show_ellipse',
+        )
+        for key in scalar_float_keys:
+            raw = _line_value(key)
+            if raw is not None:
+                try:
+                    args[key] = float(raw)
+                except ValueError:
+                    return None
+        for key in scalar_int_keys:
+            raw = _line_value(key)
+            if raw is not None:
+                try:
+                    args[key] = int(float(raw))
+                except ValueError:
+                    return None
+        for key in scalar_bool_keys:
+            raw = _line_value(key)
+            if raw is not None:
+                try:
+                    args[key] = _parse_bool(raw)
+                except ValueError:
+                    return None
+        title = _line_value('title')
+        if title is not None:
+            args['title'] = title.strip('`"\'')
+        export_formats = _list_value('export_formats')
+        if export_formats:
+            args['export_formats'] = [item.casefold() for item in export_formats]
+
+        return {
+            'summary': (
+                'Run one joint PCA coordinate system from the explicitly paired '
+                'uploaded expression matrices and metadata tables.'
+            ),
+            'partial_execution_policy': 'stop_on_error',
+            'steps': [{
+                'id': 'run_explicit_joint_pca',
+                'goal': 'Calculate and render the explicitly configured joint PCA',
+                'tool': 'run_joint_pca_analysis',
+                'args': args,
+                'expected_outputs': [
+                    'joint_pca_plot_data.csv',
+                    'joint_pca_common_features.csv',
+                    'joint_pca_sample_metadata.csv',
+                    'joint_pca_sample_qc.csv',
+                    'joint_pca_analysis_audit.json',
+                    'pca.png', 'pca.pdf', 'pca.svg',
+                ],
+                'on_error': 'stop',
+            }],
             'unfulfilled_requirements': [],
         }
 
@@ -25785,6 +26672,13 @@ class GeneDiseaseApp(QMainWindow):
         }
 
     def _build_ai_auto_analysis_plan(self, question=None):
+        # A user-supplied generate_visualization_plot/plot_type block is a
+        # complete rendering contract.  Check it before analytical keyword
+        # recognizers so words such as transcriptome/proteome/correlation in a
+        # chart title cannot replace the requested plot with another workflow.
+        explicit_visualization_plan = self._build_ai_explicit_visualization_plan(question)
+        if explicit_visualization_plan:
+            return explicit_visualization_plan
         if self._ai_request_wants_same_omics_meta_analysis(question):
             return self._build_ai_same_omics_meta_plan(question)
         if (
@@ -25829,13 +26723,12 @@ class GeneDiseaseApp(QMainWindow):
             return self._build_ai_answer_key_review_plan(question)
         if self._ai_request_wants_rna_protein_spearman(question):
             return self._build_ai_rna_protein_spearman_plan(question)
-        # A user-supplied generate_visualization_plot block is an authoritative,
-        # fully bound request.  It must be routed before broad content heuristics
-        # such as "multiple KEGG GSEA files", which would otherwise replace the
-        # requested chart with the direct-KEGG integration workflow.
-        explicit_visualization_plan = self._build_ai_explicit_visualization_plan(question)
-        if explicit_visualization_plan:
-            return explicit_visualization_plan
+        # A portable reproduction instruction can identify each uploaded PCA
+        # source by basename. Bind those names before generic multi-file routing
+        # can replace the requested joint PCA with an integration workflow.
+        explicit_joint_pca_plan = self._build_ai_explicit_joint_pca_plan(question)
+        if explicit_joint_pca_plan:
+            return explicit_joint_pca_plan
         if (
             self._ai_request_wants_direct_kegg_pathway_workflow(question)
             or self._ai_request_has_authoritative_kegg_gsea_inputs(question)
@@ -25944,33 +26837,34 @@ class GeneDiseaseApp(QMainWindow):
         )
 
     def _ai_parse_de_filter_args(self, question, method):
-        """Parse user-specified DE/ORA thresholds without dataset assumptions."""
-        text = str(question or '').casefold()
+        """Honor explicit thresholds; otherwise use the recorded foreground fallback."""
         if str(method).casefold() != 'ora':
             return {}
-        # Explicit raw p-value wording takes precedence over adjusted p/FDR;
-        # otherwise use the adjusted column when the request names it.
-        if re.search(r'(?:\bp\s*[-_ ]?value\b|\bp\b)\s*[<≤=]', text) or any(
-            token in text for token in ('raw p', '原始p', '原始 p', '原始显著性')
-        ):
-            significance_col = 'pvalue'
-        elif re.search(r'(?:padj|adjusted\s+p|fdr|校正|调整后)', text):
-            significance_col = 'padj'
-        else:
-            significance_col = 'padj'
-        p_match = re.search(r'(?:p(?:value)?|p\s*[-_ ]?value|padj|fdr)\s*[<≤=]\s*([0-9]*\.?[0-9]+(?:e[-+]?\d+)?)', text)
-        lfc_match = re.search(r'(?:absolute\s+|abs\.?\s*)?(?:log\s*2\s*fc|log2fc|logfc|lfc|fold\s*change|差异倍数|log2倍数)\s*(?:[>|≥]|>=)\s*([0-9]*\.?[0-9]+)', text)
-        base_match = re.search(r'(?:base\s*mean|basemean)\s*(?:[>|≥]|>=)\s*([0-9]*\.?[0-9]+)', text)
+        try:
+            from function.significance_policy import policy_from_question
+        except ImportError:
+            from Connect.function.significance_policy import policy_from_question
+        policy = policy_from_question(question, scope='gene', default_significant=True)
+        p_filters = [c for c in policy['constraints'] if c['kind'] in ('raw', 'adjusted')]
+        first = p_filters[0] if p_filters else None
         result = {
             'apply_gene_filter': True,
-            'significance_col': significance_col,
-            'significance_threshold': float(p_match.group(1)) if p_match else 0.05,
+            'significance_col': 'pvalue' if first and first['kind'] == 'raw' else 'padj',
+            'significance_threshold': first['threshold'] if first else 0.05,
+            'significance_policy': policy,
+            'abs_log2fc_threshold': None,
             'direction': 'all',
         }
-        if lfc_match:
-            result['abs_log2fc_threshold'] = float(lfc_match.group(1))
-        if base_match:
-            result.update({'base_mean_col': 'baseMean', 'base_mean_threshold': float(base_match.group(1))})
+        text = str(question or '').casefold()
+        up = bool(re.search(r'\bup[-\s]?regulated\b|上调', text))
+        down = bool(re.search(r'\bdown[-\s]?regulated\b|下调', text))
+        if up != down:
+            result['direction'] = 'up' if up else 'down'
+        for rule in policy['constraints']:
+            if rule['kind'] == 'lfc' and rule.get('absolute'):
+                result['abs_log2fc_threshold'] = rule['threshold']
+            elif rule['kind'] == 'base_mean':
+                result.update({'base_mean_col': 'baseMean', 'base_mean_threshold': rule['threshold']})
         return result
 
     def _ai_requested_enrichment_method(self, question):
@@ -25982,6 +26876,27 @@ class GeneDiseaseApp(QMainWindow):
             return 'ora'
         if re.search(r'method\s*=\s*["\']?gsea\b|\bgsea\b|gene\s*set\s*enrichment\s*analysis', text):
             return 'gsea'
+        # GSEApy is a library supporting ORA as well as ranked GSEA. A query
+        # about enrichment among a directional DEG subset describes ORA.
+        if re.search(r'\b(?:up|down)[-\s]?regulated\s+(?:degs?\b|(?:differentially\s+expressed\s+)?genes?\b)', text):
+            return 'ora'
+        # Infer ORA from the data shape and requested statistic, independent of
+        # the implementation library. A thresholded DE gene set coupled with a
+        # membership/overlap statistic is an over-representation question.
+        thresholded_gene_set = (
+            any(token in text for token in (
+                'differentially expressed gene', 'significant gene', 'deg',
+            ))
+            and bool(re.search(
+                r'(?:p(?:adj|value)?|fdr|log\s*2\s*fc|log2fc|logfc|lfc)\s*\|?\s*[<>=≤≥]',
+                text,
+            ))
+        )
+        membership_statistic = any(token in text for token in (
+            'overlap', 'proportion', 'fraction', 'x/y', 'odds ratio', 'contribute',
+        ))
+        if thresholded_gene_set and membership_statistic:
+            return 'ora'
         return 'gsea'
 
     def _build_ai_explicit_de_gsea_plan(self, question=None):
@@ -26009,6 +26924,8 @@ class GeneDiseaseApp(QMainWindow):
                          if str(p).casefold().endswith('.gmt') and os.path.isfile(p)), '')
         if not task_dir:
             return None
+        if not gmt_file:
+            gmt_file = self._ai_task_collection_resolve_gmt(question, task_dir, files)
         # Keep only directories that actually expose the required matrix and
         # metadata.  A parent folder may be selected alongside its children;
         # it is not itself an analysis task in that case.
@@ -26153,6 +27070,40 @@ class GeneDiseaseApp(QMainWindow):
         )
         return any(term in text for term in action_terms)
 
+    def _ai_request_wants_model_plot_resolution(self, question):
+        """Recognize a plotting request without deciding which plot it means."""
+        text = str(question or '').strip().casefold()
+        if not text:
+            return False
+        plot_cues = (
+            '画图', '绘图', '作图', '出图', '图像', '可视化', '生成图',
+            '画一个', '画个', '展示这些', '坐标轴', '聚类图', '分布图',
+            'plot', 'chart', 'diagram', 'figure', 'visualize', 'visualise',
+            'heatmap', 'volcano', 'pca', 'upset', 'venn', 'network',
+        )
+        return any(cue in text for cue in plot_cues)
+
+    def _ai_request_wants_model_analysis_resolution(self, question):
+        """Recognize a specific analysis need without choosing its tool."""
+        text = str(question or '').strip().casefold()
+        if not text:
+            return False
+        analysis_cues = (
+            '差异分析', '差异表达', '计算p值', '计算 p 值', '算p值', '算 p 值',
+            '算显著性', '显著性检验', '统计检验', '方差分析', '非参数检验',
+            't检验', 't 检验', '秩和检验', '组间比较', '两组比较',
+            '多组比较', '主成分分析', '联合pca', '生存分析', 'cox',
+            '富集分析', '通路富集', '通路串扰', '稳健排序', '秩聚合',
+            '相关性分析', '相关分析', '多组学整合', '合并p值', '合并 p 值',
+            'differential', 'calculate p', 'p-value', 'p value', 'significance test',
+            't-test', 't test', 'welch', 'limma', 'voom', 'deseq2', 'anova', 'kruskal',
+            'mann-whitney', 'wilcoxon', 'principal component',
+            'joint pca', 'survival analysis', 'meta-analysis', 'meta analysis',
+            'robust rank aggregation', 'rra', 'fisher', 'spearman', 'correlation',
+            'enrichment', 'gsea', 'ora', 'pathway crosstalk', 'multi-omics integration',
+        )
+        return any(cue in text for cue in analysis_cues)
+
     def _ai_request_wants_task_solution(self, question):
         text = (question or '').strip().lower()
         if not text:
@@ -26288,6 +27239,15 @@ class GeneDiseaseApp(QMainWindow):
             return False
         if self._ai_request_wants_group_state_trajectory_plot(question):
             return True
+        # Natural-language visualization requests need the model's semantic
+        # plot classifier.  Sending them straight to auto_analyze_dataset would
+        # bypass visualization_intent and recreate the old keyword/default
+        # behavior.  Explicit deterministic plot workflows are normalized after
+        # the model response and remain authoritative there.
+        if self._ai_request_wants_model_plot_resolution(question):
+            return False
+        if self._ai_request_wants_model_analysis_resolution(question):
+            return False
         if self._ai_request_wants_answer_key_review(question) and self._ai_input_paths_look_like_task_context(input_files):
             return True
         if self._ai_request_wants_task_solution(question) and self._ai_input_paths_look_like_task_context(input_files):
@@ -26401,7 +27361,7 @@ class GeneDiseaseApp(QMainWindow):
             'input_files': 'ATTACHED_FILE',
             'include_content_profiles': False,
             'resolve_source_references': False,
-            'max_source_candidates': 50,
+            'max_source_candidates': 0,
             'reuse_preflight': True,
         }
         return {
@@ -26452,7 +27412,249 @@ class GeneDiseaseApp(QMainWindow):
             'Local input detected. Starting the local Agent tools now...'
         )
 
+    def _prepare_ai_model_visualization_plan(self, plan, question):
+        """Validate the model's semantic plot choice before local routing."""
+        try:
+            validate_intent = _import_plot_intent_attr('validate_model_visualization_intent')
+            decision = validate_intent(
+                plan,
+                question or '',
+                input_files=self._get_ai_agent_input_files(),
+                minimum_confidence=0.80,
+            )
+        except Exception as exc:
+            self._append_ai_agent_log(f'Plot intent validation unavailable: {exc}')
+            return None
+
+        status = decision.get('status')
+        if status == 'ignored':
+            return None
+        if status == 'accepted':
+            accepted_plan = decision.get('plan')
+            if isinstance(accepted_plan, dict):
+                validation = accepted_plan.get('visualization_intent_validation') or {}
+                plot_type = validation.get('plot_type') or decision.get('plot_type')
+                confidence = validation.get('confidence', decision.get('confidence', 0.0))
+                self._append_ai_agent_log(
+                    f'Model plot intent accepted: {plot_type} (confidence {float(confidence):.2f}).'
+                )
+                return accepted_plan
+            return None
+
+        return self._recover_ai_model_intent_plan(plan, question, decision, 'visualization')
+
+    def _prepare_ai_model_analysis_plan(self, plan, question):
+        """Validate the model's supported analysis choice before generic fallback."""
+        try:
+            validate_intent = _import_plot_intent_attr('validate_model_analysis_intent')
+            decision = validate_intent(plan, question or '', minimum_confidence=0.80)
+        except Exception as exc:
+            self._append_ai_agent_log(f'Analysis intent validation unavailable: {exc}')
+            return None
+
+        status = decision.get('status')
+        if status == 'ignored':
+            return None
+        if status == 'accepted':
+            accepted_plan = decision.get('plan')
+            if isinstance(accepted_plan, dict):
+                validation = accepted_plan.get('analysis_intent_validation') or {}
+                tool = validation.get('primary_tool') or decision.get('primary_tool')
+                confidence = validation.get('confidence', decision.get('confidence', 0.0))
+                self._append_ai_agent_log(
+                    f'Model analysis intent accepted: {tool} (confidence {float(confidence):.2f}).'
+                )
+                return accepted_plan
+            return None
+
+        return self._recover_ai_model_intent_plan(plan, question, decision, 'analysis')
+
+    def _recover_ai_model_intent_plan(self, plan, question, decision, kind):
+        """Retain runnable work and report unresolved items after execution."""
+        if decision.get('reason') == 'model_plan_has_no_primary_analysis_step' and decision.get('primary_tool') == 'run_pvalue_analysis':
+            verified = self._ai_recover_expression_analysis_from_full_input(plan, question)
+            if verified:
+                return verified
+        preserve_steps = _import_plot_intent_attr('preserve_executable_intent_steps')
+        recovered = preserve_steps(plan, decision, kind)
+        runnable = [
+            step for step in recovered['steps']
+            if step.get('tool') not in {'understand_user_request', 'inspect_input_file'}
+        ]
+        # Older planner prompts could suppress ALL executable steps while
+        # asking about an optional setting. Rebuild only known analysis goals
+        # from the current request and inputs, without inventing a tool.
+        if (
+            not runnable
+            and decision.get('reason') in {
+                'analysis_chain_has_no_matching_plot_step',
+                'model_plan_has_no_primary_analysis_step',
+            }
+            and self._get_ai_agent_input_files()
+            and self._ai_request_wants_model_analysis_resolution(question)
+        ):
+            fallback = self._build_ai_auto_analysis_plan(question)
+            if fallback and fallback.get('steps'):
+                recovered['original_model_intents'] = {
+                    key: recovered.pop(key) for key in ('analysis_intent', 'visualization_intent')
+                    if key in recovered
+                }
+                for key in ('steps', 'summary'):
+                    recovered[key] = fallback.get(key, recovered.get(key))
+                recovered['unfulfilled_requirements'].extend(fallback.get('unfulfilled_requirements') or [])
+                recovered['warnings'][-1]['message'] += ' 已按当前请求和输入文件重建本地分析流程。'
+                return recovered
+        recovered['unfulfilled_requirements'].append({
+            'id': f'{kind}_intent_unresolved',
+            'goal': decision.get('plot_type') or decision.get('primary_tool') or kind,
+            'status': 'unsupported',
+            'reason_code': decision.get('reason') or 'invalid_model_intent',
+            'reason': '模型的此项计划未通过校验；其余可执行步骤继续，结果中单独列出本项。',
+            'affects_completion': True,
+        })
+        return recovered
+
+    def _ai_recover_expression_analysis_from_full_input(self, plan, question):
+        """Check the actual matrix before accepting a planner's missing-group claim."""
+        files = self._get_ai_agent_input_files()
+        if len(files) != 1 or not os.path.isfile(files[0]):
+            return None
+        params = self._merge_ai_agent_args_with_user_params(self._extract_ai_agent_inline_params(question))
+        # Metadata-defined, paired and multivariable designs need their own
+        # explicit workflow; this recovery covers a single two-group matrix.
+        if params.get('metadata_file') or params.get('paired') or params.get('design_formula'):
+            return None
+        try:
+            df = self._read_ai_agent_table(files[0])
+            profile = self._ai_profile_dataset(df, file_path=files[0], source_files=files)
+            if 'expression_matrix' not in (profile.get('detected_types') or []):
+                return None
+            groups = self._ai_parse_conditions_arg(params.get('conditions')) or self._ai_infer_sample_groups(profile['columns']['sample_like_cols'])
+            if len(groups) != 2 or any(len(samples) < 2 for samples in groups.values()):
+                return None
+            control, test = self._ai_choose_condition_contrast(groups)
+            if not params.get('conditions'):
+                control_labels = {'control', 'ctrl', 'normal', 'healthy', 'wildtype', 'wt', 'baseline'}
+                test_labels = {'tumor', 'tumour', 'treatment', 'treat', 'treated', 'case', 'disease', 'cancer', 'patient', 'test'}
+                if control.casefold() not in control_labels or test.casefold() not in test_labels:
+                    return None
+            scale = self._ai_apply_user_expression_profile(
+                self._ai_expression_matrix_profile(df, [col for samples in groups.values() for col in samples]), params)
+            if scale.get('requires_user_confirmation'):
+                return None
+        except (ValueError, KeyError, OSError):
+            return None
+        recovered = self._build_ai_auto_analysis_plan(question)
+        analysis_steps = [step for step in recovered.get('steps') or [] if step.get('tool') == 'auto_analyze_dataset']
+        if not analysis_steps:
+            return None
+        for step in analysis_steps:
+            step['args'].update(params)
+            step['args'].update({'file_path': files[0], 'conditions': groups, 'control_group': control,
+                                 'test_group': test, 'is_log2': scale['is_log2']})
+            import re
+            top_match = re.search(r'top\s*(\d+)', str(question), re.I)
+            if top_match and any(word in question for word in ('箱', '小提琴', 'box', 'violin')):
+                step['args']['top_gene_count'] = max(1, min(int(top_match.group(1)), 100))
+        for step in recovered['steps']:
+            if step.get('tool') == 'understand_user_request':
+                step['args'].update({'force_continue': True, 'reuse_preflight': False})
+        recovered['recovered_from_model_plan'] = plan
+        recovered['verified_input_profile'] = {'file': files[0], 'shape': list(df.shape),
+            'group_sizes': {name: len(cols) for name, cols in groups.items()}, 'control': control, 'test': test,
+            'expression_profile': scale}
+        recovered['warnings'] = [{
+            'category': 'planning_assumption', 'affects_completion': False,
+            'message': f'已核验完整输入表（{df.shape[1]} 列）：{test}={len(groups[test])}，{control}={len(groups[control])}。按样本列名进行 {test} vs {control} 比较，并记录数据尺度判断；已纠正模型基于截断预览提出的缺少分组判断。',
+        }]
+        return recovered
+
     def _normalize_ai_agent_plan_for_request(self, plan, question):
+        from agent.omics_workflow import build_multiomics_plan
+        from agent.voom_policy import normalize_voom_plan
+        native_plan = build_multiomics_plan(
+            question, self._get_ai_agent_input_files(), self._parse_ai_agent_params()
+        )
+        if native_plan is not None:
+            return normalize_voom_plan(native_plan, question)
+        normalized = self._normalize_ai_agent_plan_for_request_core(plan, question)
+        normalized = self._ai_complete_result_query_plan(normalized, question)
+        from agent.deseq2_policy import explicit_deseq2_engine, resolve_deseq2_method, current_deseq2_engine
+        explicit_engine = explicit_deseq2_engine(question)
+        engine = explicit_engine or current_deseq2_engine()
+        from agent.cache_policy import cache_request_flags
+        cache_flags = cache_request_flags(question)
+        if isinstance(normalized, dict):
+            normalized.update(cache_flags)
+            for step in normalized.get('steps') or []:
+                step.setdefault('args', {}).update(cache_flags)
+                if step.get('tool') in ('run_pvalue_analysis', 'auto_analyze_dataset'):
+                    args = step.setdefault('args', {})
+                    method = resolve_deseq2_method(args.get('test_method'))
+                    if method in ('pydeseq2', 'deseq2_r') or (not method and explicit_engine):
+                        args['test_method'] = 'pydeseq2' if engine == 'pydeseq2' else 'deseq2_r'
+                    if explicit_engine or args.get('deseq2_engine') in ('r', 'pydeseq2'):
+                        args['deseq2_engine'] = engine
+        return normalize_voom_plan(normalized, question)
+
+    def _ai_complete_result_query_plan(self, plan, question):
+        """Recover an omitted ordinary significance ranking after analysis."""
+        from function.result_table_query import infer_significance_ranking
+        from function.pathway_result_query import complete_pathway_query_plan
+        plan = complete_pathway_query_plan(plan, question)
+        if not isinstance(plan, dict):
+            return plan
+        steps = plan.get('steps') or []
+        if any(step.get('tool') in ('query_result_table', 'query_pathway_results') for step in steps):
+            return plan
+        context = str(question or '') + '\n' + '\n'.join(
+            str((step.get('args') or {}).get('user_request') or '')
+            for step in steps if step.get('tool') == 'understand_user_request'
+        )
+        query_args = infer_significance_ranking(context)
+        if query_args is None:
+            return plan
+        source_step = next((step for step in reversed(steps) if step.get('tool') in (
+            'run_pvalue_analysis', 'run_pathway_enrichment', 'run_robust_rank_aggregation',
+            'combine_differential_pvalues', 'meta_analyze_differential_results', 'auto_analyze_dataset',
+        )), None)
+        if source_step is None:
+            return plan  # An existing table is handled by the model's query plan.
+        key = {'run_pathway_enrichment': 'last_enrichment_result',
+               'run_pvalue_analysis': 'last_pvalue_result',
+               'auto_analyze_dataset': 'last_table_file',
+               'run_robust_rank_aggregation': 'last_rra_result',
+               'combine_differential_pvalues': 'last_fisher_result',
+               'meta_analyze_differential_results': 'last_meta_result'}[source_step['tool']]
+        used_ids = {s.get('id') for s in steps}
+        if not source_step.get('id'):
+            source_id = 'query_source'
+            while source_id in used_ids:
+                source_id += '_next'
+            source_step['id'] = source_id
+        query_id = 'query_requested_results'
+        while query_id in used_ids:
+            query_id += '_next'
+        query_args['file_path'] = f'STEP_RESULT:{source_step["id"]}:{key}'
+        if (source_step['tool'] == 'auto_analyze_dataset'
+                and not re.search(r'富集|通路|pathway|enrichment|\bGO\b|\bKEGG\b|GSEA|图|可视化|plot|figure|visual|\bPCA\b', context, re.I)):
+            # A DE ranking request needs statistics and extraction, not automatic downstream work.
+            source_step.setdefault('args', {}).update(_return_after_differential=True, run_downstream=False)
+            source_step['args'].setdefault('run_pca', False)
+        steps.append({'id': query_id, 'tool': 'query_result_table',
+                      'goal': 'Return the requested significance ranking from the computed result',
+                      'args': query_args, 'depends_on': [source_step['id']],
+                      'expected_outputs': ['queried result CSV and query rules'],
+                      'on_error': 'continue_independent'})
+        # Retire only the old, purely missing-ranking-tool claims now replaced
+        # by an executable step; unrelated unfulfilled work must remain visible.
+        retired_ids = {'rank_differential_significance', 'rank_and_return_top10'}
+        plan['unfulfilled_requirements'] = [item for item in plan.get('unfulfilled_requirements') or []
+            if item.get('id') not in retired_ids and item.get('reason_code') != 'no_whitelisted_ranking_tool']
+        plan['steps'] = steps
+        return plan
+
+    def _normalize_ai_agent_plan_for_request_core(self, plan, question):
         # Paths written in the current message are authoritative, even when a
         # previous upload selection contains only a GMT.  Merge them before
         # rebuilding deterministic plans so task directories cannot be lost
@@ -26479,6 +27681,26 @@ class GeneDiseaseApp(QMainWindow):
             if str(item.get('id') or '') not in existing_ids:
                 existing_unfulfilled.append(item)
         plan['unfulfilled_requirements'] = existing_unfulfilled
+        # Explicit plot_type remains the strongest contract.  Otherwise accept
+        # a high-confidence, allow-listed semantic choice from the model before
+        # older keyword routers get a chance to replace it.
+        explicit_visualization_plan = self._build_ai_explicit_visualization_plan(question)
+        if explicit_visualization_plan:
+            return explicit_visualization_plan
+        # A complete common-pathway + paired KEGG/DE bundle is strong enough
+        # to recover an explicit gene-pathway network request even when an
+        # external planner omits visualization_intent or chooses generic auto
+        # analysis.  The strict file contract prevents keyword-only guessing.
+        structured_network_plan = self._build_ai_structured_gene_pathway_network_plan(question)
+        if structured_network_plan:
+            self._append_ai_agent_log(
+                'Applied local structured fallback for the multi-dataset '
+                'gene-pathway interaction network.'
+            )
+            return structured_network_plan
+        model_visualization_plan = self._prepare_ai_model_visualization_plan(plan, question)
+        if model_visualization_plan:
+            return self._prepare_ai_model_analysis_plan(model_visualization_plan, question) or model_visualization_plan
         if self._ai_request_wants_same_omics_meta_analysis(question):
             return self._build_ai_same_omics_meta_plan(question)
         # An explicit DE -> pathway-enrichment request is authoritative even
@@ -26523,9 +27745,9 @@ class GeneDiseaseApp(QMainWindow):
             clustered_bubble_plan = self._build_ai_gene_pathway_clustered_bubble_plan(question)
             if clustered_bubble_plan:
                 return clustered_bubble_plan
-        explicit_visualization_plan = self._build_ai_explicit_visualization_plan(question)
-        if explicit_visualization_plan:
-            return explicit_visualization_plan
+        model_analysis_plan = self._prepare_ai_model_analysis_plan(plan, question)
+        if model_analysis_plan:
+            return model_analysis_plan
         if not self._get_ai_agent_input_files():
             return plan
         if (
@@ -26564,6 +27786,8 @@ class GeneDiseaseApp(QMainWindow):
                     return self._build_ai_task_collection_solver_plan(question)
                 return self._build_ai_task_understanding_plan(question)
         execution_tools = {
+            'query_result_table',
+            'query_pathway_results',
             'inspect_table_columns', 'auto_analyze_dataset', 'run_pvalue_analysis', 'run_gene_os_survival', 'run_gene_cox_analysis',
             'run_robust_rank_aggregation',
             'combine_differential_pvalues',
@@ -26803,13 +28027,14 @@ class GeneDiseaseApp(QMainWindow):
 
     def _start_direct_ai_auto_analysis(self, question):
         self.ai_agent_last_question = question
+        GeneDiseaseApp._ai_begin_detailed_record(self, question)
         try:
             understand_user_request = _import_task_understanding_attr('understand_user_request')
             self.ai_agent_preflight_understanding = understand_user_request(
                 user_request=question or '',
                 input_files=self._get_ai_agent_input_files(),
                 include_content_profiles=False,
-                max_source_candidates=2000,
+                max_source_candidates=0,
             )
         except Exception:
             self.ai_agent_preflight_understanding = {}
@@ -26817,6 +28042,16 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_agent_plan = self._apply_ai_source_bindings_to_plan(plan)
         self._append_ai_agent_log(self._describe_ai_agent_plan(self.ai_agent_plan))
         self._run_ai_agent_plan(confirmed=True)
+
+    def _ai_finish_pending_detailed_record(self, status, message):
+        recorder = getattr(self, '_ai_detail_recorder', None)
+        if recorder and recorder.record.get('status') == 'planning':
+            recorder.record['planning_outcome'] = str(message)
+            result = recorder.finalize({'status': status, 'answer': str(message)})
+            self.ai_agent_last_detail_result = result
+            self.ai_agent_output_dir = str(recorder.root)
+            self._append_ai_agent_log('详细记录：' + result['detailed_report_path'])
+            self._ai_detail_recorder = None
 
     def _on_ai_agent_plan_ready(self, answer):
         if not self._is_current_ai_sender():
@@ -26843,20 +28078,26 @@ class GeneDiseaseApp(QMainWindow):
             self._append_ai_agent_log(description)
             if hasattr(self, 'ai_agent_run_btn'):
                 self.ai_agent_run_btn.setEnabled(bool(plan.get('steps')))
-            if plan.get('steps'):
+            if plan.get('steps') or plan.get('warnings') or plan.get('unfulfilled_requirements'):
                 self._update_ai_pending_status(
                     title='正在运行 Agent 任务' if self._ai_prefers_chinese() else 'Running Agent task',
                     detail='Agent plan ready. Starting local tools...' if not self._ai_prefers_chinese() else 'Agent 计划已生成，正在启动本地工具...'
                 )
                 self._run_ai_agent_plan(confirmed=True)
             else:
+                GeneDiseaseApp._ai_finish_pending_detailed_record(self, 'no_executable_steps', plan.get('summary') or '没有可执行步骤')
                 self._stop_ai_pending_status()
                 self.ai_ask_btn.setEnabled(True)
-                QMessageBox.information(self, 'AI Agent', plan.get('summary', 'The plan has no executable steps.'))
+                self.ai_messages.append({
+                    'role': 'assistant',
+                    'content': plan.get('summary') or '未生成可执行步骤，本次未运行分析。',
+                })
+                self._render_ai_chat()
         except Exception as e:
             self.ai_agent_plan = None
             if hasattr(self, 'ai_agent_run_btn'):
                 self.ai_agent_run_btn.setEnabled(False)
+            GeneDiseaseApp._ai_finish_pending_detailed_record(self, 'planning_failed', str(e))
             self._append_ai_agent_log(f'Could not parse Agent plan: {e}\nRaw response:\n{answer}')
             fallback = (answer or '').strip()
             if fallback:
@@ -26879,6 +28120,7 @@ class GeneDiseaseApp(QMainWindow):
             return
         self.ai_pause_requested = False
         self.ai_paused_plan_answer = None
+        GeneDiseaseApp._ai_finish_pending_detailed_record(self, 'cancelled' if 'cancel' in str(error).lower() else 'planning_failed', error)
         if str(error).strip().lower() == 'request cancelled.':
             self._stop_ai_pending_status()
             self._refresh_ai_action_buttons()
@@ -26895,7 +28137,7 @@ class GeneDiseaseApp(QMainWindow):
             QMessageBox.warning(self, 'AI Agent', 'Please build an Agent plan first.')
             return
         steps = self.ai_agent_plan.get('steps') or []
-        if not steps:
+        if not steps and not (self.ai_agent_plan.get('warnings') or self.ai_agent_plan.get('unfulfilled_requirements')):
             QMessageBox.warning(self, 'AI Agent', 'The current Agent plan has no executable steps.')
             return
         try:
@@ -27058,10 +28300,7 @@ class GeneDiseaseApp(QMainWindow):
         self._refresh_ai_action_buttons()
 
     def _default_ai_agent_output_root(self):
-        if _IS_FROZEN:
-            return os.path.join(os.path.expanduser('~'), 'Documents', 'Gene2DiseaseTools', 'outputs', 'ai_tasks')
-        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-        return os.path.join(project_root, 'outputs', 'ai_tasks')
+        return os.path.join(self._storage_export_start_dir(), 'ai_tasks')
 
     def _ai_agent_output_root(self):
         configured_root = getattr(self, 'ai_agent_runtime_output_root', '') or ''
@@ -27071,9 +28310,15 @@ class GeneDiseaseApp(QMainWindow):
 
     def _create_ai_agent_task_dir(self):
         from datetime import datetime
-        task_dir = os.path.join(self._ai_agent_output_root(), datetime.now().strftime('%Y%m%d_%H%M%S'))
-        os.makedirs(task_dir, exist_ok=True)
-        return task_dir
+        from uuid import uuid4
+        base = os.path.join(self._ai_agent_output_root(), datetime.now().strftime('%Y%m%d_%H%M%S'))
+        task_dir = base
+        while True:
+            try:
+                os.makedirs(task_dir, exist_ok=False)
+                return task_dir
+            except FileExistsError:
+                task_dir = base + '_' + uuid4().hex[:10]
 
     def _safe_ai_filename(self, name):
         import re
@@ -27248,6 +28493,10 @@ class GeneDiseaseApp(QMainWindow):
             return state.get('last_metabolite_msea_gmt') or state.get('last_pathway_gmt') or selected_file
         if value == 'last_table_file':
             return state.get('last_table_file') or selected_file
+        if value in ('last_table_query_result', 'last_table_query_results'):
+            if not state.get(value):
+                raise ValueError(f'Query result reference is unavailable: {value}')
+            return state[value]
         if value in ('last_multiomics_candidates', 'last_multiomics_result'):
             return state.get('last_multiomics_candidates') or state.get('last_table_file') or selected_file
         if value in ('last_multiomics_evidence_matrix', 'last_multiomics_matrix'):
@@ -27304,6 +28553,29 @@ class GeneDiseaseApp(QMainWindow):
             return state.get('last_pathway_mapping') or state.get('last_pathway_gmt') or selected_file
         if value == 'last_pathway_gmt':
             return state.get('last_pathway_gmt') or state.get('last_pathway_mapping') or selected_file
+        if isinstance(value, str):
+            requested = value.strip().strip('"\'')
+            if requested and not os.path.exists(requested):
+                requested_key = os.path.normpath(requested).replace('\\', '/').casefold()
+                requested_key = requested_key.removeprefix('./')
+                requested_name = os.path.basename(requested).casefold()
+                suffix_matches = []
+                basename_matches = []
+                for path in self._normalize_ai_agent_file_list(selected_files):
+                    normalized_path = os.path.normpath(path).replace('\\', '/').casefold()
+                    if normalized_path == requested_key or normalized_path.endswith('/' + requested_key):
+                        suffix_matches.append(path)
+                    if os.path.basename(path).casefold() == requested_name:
+                        basename_matches.append(path)
+                matches = suffix_matches or basename_matches
+                matches = list(dict.fromkeys(matches))
+                if len(matches) == 1:
+                    return matches[0]
+                if len(matches) > 1:
+                    raise ValueError(
+                        f'Attached file reference is ambiguous: {value}. '
+                        'Use a unique attachment filename or include enough parent folders to identify it.'
+                    )
         return value
 
     def _read_ai_agent_delimited_text(self, file_path, *, index_col=None, nrows=None, usecols=None):
@@ -27348,14 +28620,15 @@ class GeneDiseaseApp(QMainWindow):
             raise ValueError('GMT files cannot be merged as raw expression matrices.')
 
         all_dataframes = []
+        file_prefixes = matrix_file_prefixes(paths)
         for idx, file_path in enumerate(paths, 1):
             if not os.path.exists(file_path):
                 raise ValueError(f'Input file does not exist: {file_path}')
             if log:
                 log(f'Reading raw data file {idx}/{len(paths)}: {os.path.basename(file_path)}')
-            file_name = os.path.splitext(os.path.basename(file_path))[0]
+            file_name = file_prefixes[idx - 1]
             df = self._read_ai_agent_merge_source_table(file_path)
-            # Match Data Matrix Analysis: prefix every sample column with the source file name.
+            # Match Data Matrix Analysis, including same-named source files.
             df = df.rename(columns={col: f'{file_name}_{col}' for col in df.columns})
             all_dataframes.append(df)
 
@@ -27445,6 +28718,9 @@ class GeneDiseaseApp(QMainWindow):
             args.get('pvalue_col'),
             args.get('pval_col'),
             args.get('significance_col'),
+            args.get('base_mean_col'),
+            args.get('basemean_col'),
+            self._ai_find_column(header, ['baseMean', 'base_mean', 'basemean']),
         ]
         selected_columns = []
         for column in candidates:
@@ -27485,6 +28761,11 @@ class GeneDiseaseApp(QMainWindow):
             file_path = file_paths[0]
         if not os.path.exists(file_path):
             raise ValueError(f'Input file does not exist: {file_path}')
+        if not sheet_name and not table_name and table_index in (None, 0):
+            from agent.omics_workflow import read_native_evidence_table
+            native_table = read_native_evidence_table(file_path)
+            if native_table is not None:
+                return native_table
         ext = os.path.splitext(file_path)[1].lower()
         if ext == '.gmt':
             df = self.load_gmt_to_dataframe(file_path)
@@ -27923,7 +29204,7 @@ class GeneDiseaseApp(QMainWindow):
         touched_categories = set()
         managed_categories = {
             '01_inputs', '02_results', '03_figures', '04_parameters',
-            '05_reports', '06_logs', '99_other',
+            '05_reports', '06_logs', '07_tasks', '08_detailed_record', '99_other',
         }
         for file_path in output_files or []:
             new_path = path_map.get(file_path, file_path)
@@ -28020,6 +29301,7 @@ class GeneDiseaseApp(QMainWindow):
             '04_parameters': 'parameters, reproducibility records, and method settings',
             '05_reports': 'readable reports, output index, and manual reproduction guide',
             '06_logs': 'run logs',
+            '07_tasks': 'independent question folders with intermediate tables, parameters, evidence and logs',
             '99_other': 'other files that did not match a standard category',
             '(root)': 'top-level folder files',
         }
@@ -28071,7 +29353,7 @@ class GeneDiseaseApp(QMainWindow):
             'Folder map',
             '----------',
         ]
-        for folder in ('01_inputs', '02_results', '03_figures', '04_parameters', '05_reports', '06_logs', '99_other'):
+        for folder in ('01_inputs', '02_results', '03_figures', '04_parameters', '05_reports', '06_logs', '07_tasks', '99_other'):
             lines.append(f'- {folder}: {folder_titles[folder]}')
         if step_lines:
             lines.extend(['', 'Completed Agent steps', '---------------------'])
@@ -28080,7 +29362,7 @@ class GeneDiseaseApp(QMainWindow):
                 lines.append(f'- ...and {len(step_lines) - 30} more step(s).')
 
         lines.extend(['', 'Files in this task folder', '-------------------------'])
-        folder_order = ('(root)', '01_inputs', '02_results', '03_figures', '04_parameters', '05_reports', '06_logs', '99_other', '(external)')
+        folder_order = ('(root)', '01_inputs', '02_results', '03_figures', '04_parameters', '05_reports', '06_logs', '07_tasks', '99_other', '(external)')
         for folder in folder_order:
             files = sorted(grouped.get(folder, []))
             if not files:
@@ -28119,6 +29401,7 @@ class GeneDiseaseApp(QMainWindow):
             '04_parameters': 'Parameters and reproducibility records',
             '05_reports': 'Reports and explanations',
             '06_logs': 'Run logs',
+            '07_tasks': 'Per-question analysis archives',
             '99_other': 'Other files',
         }
         grouped = {}
@@ -28136,7 +29419,7 @@ class GeneDiseaseApp(QMainWindow):
             'The task folder is organized so that users can inspect inputs, tables, figures, parameters, reports, and logs separately.',
             '',
         ]
-        for folder in ('01_inputs', '02_results', '03_figures', '04_parameters', '05_reports', '06_logs', '99_other', '(root or external)'):
+        for folder in ('01_inputs', '02_results', '03_figures', '04_parameters', '05_reports', '06_logs', '07_tasks', '99_other', '(root or external)'):
             files = grouped.get(folder, [])
             if not files:
                 continue
@@ -28235,6 +29518,21 @@ class GeneDiseaseApp(QMainWindow):
                     'Cache Files preview area',
                 ],
                 'purpose': 'Inspect table shape, columns, data types, and preview rows before choosing an analysis.',
+            },
+            'query_pathway_results': {
+                'page': 'AI Assistant pathway result query',
+                'sections': ['Full saved DE/enrichment tables and actual GMT',
+                             'Top-N genes with exact pathway memberships',
+                             'Hierarchy categories, significance rule and deduplicated counts',
+                             'PATH versus BRITE, unmapped entries and audit'],
+                'purpose': 'Answer pathway membership and category count questions from saved results without refitting.',
+            },
+            'query_result_table': {
+                'page': 'AI Assistant result-table query',
+                'sections': ['Input result table / worksheet', 'Exact filters and AND/OR groups',
+                             'Sort columns and directions', 'Top N / offset and output columns',
+                             'Full query CSV and readable query rules'],
+                'purpose': 'Query saved results with deterministic table operations, without rerunning scientific analysis.',
             },
             'auto_analyze_dataset': {
                 'page': 'AI Assistant plus matching analysis pages',
@@ -28820,7 +30118,7 @@ class GeneDiseaseApp(QMainWindow):
             display_args.setdefault('max_genes', 24)
             display_args.setdefault('export_formats', ['png', 'pdf', 'svg'])
         elif tool == 'generate_visualization_plot':
-            display_args.setdefault('export_formats', ['pdf'])
+            display_args.setdefault('export_formats', ['png', 'pdf'])
             display_args.setdefault('top_n', 20)
             display_args.setdefault('pvalue_threshold', 0.05)
             display_args.setdefault('log2fc_threshold', 1.0)
@@ -28881,7 +30179,7 @@ class GeneDiseaseApp(QMainWindow):
                 'file_path', 'metadata_file', 'metadata_sample_col', 'metadata_group_col',
                 'continuous_covariates', 'categorical_covariates', 'standardize_covariates',
                 'conditions', 'test_group', 'control_group',
-                'deseq2_fit_groups', 'deseq2_joint_model_id',
+                'deseq2_fit_groups', 'deseq2_joint_model_id', 'rscript_path', 'deseq2_alpha', 'deseq2_engine',
                 'lfc_shrinkage', 'lfc_shrinkage_adapt',
                 'lfc_shrinkage_coefficient',
                 'test_method', 'omnibus_method', 'posthoc_method', 'do_posthoc',
@@ -29024,6 +30322,9 @@ class GeneDiseaseApp(QMainWindow):
 
     def _ai_step_reasoning_summary(self, tool, args, index, total, prefer_cn=False):
         args = args or {}
+        if tool == 'query_result_table':
+            return (f'第 {index}/{total} 步：读取结果表，按明确条件筛选、排序和提取；保存完整查询结果及规则，不重新拟合统计模型。'
+                    if prefer_cn else f'Step {index}/{total}: query the saved result table, preserve exact filters and sort rules, and export requested rows without refitting.')
         if prefer_cn:
             if tool == 'understand_user_request':
                 return f'Step {index}/{total}: I am understanding the user goal, requested outputs, constraints, and missing information before any data processing. Later analysis and plotting must stay inside Gene2DiseaseTools functions.'
@@ -29178,6 +30479,21 @@ class GeneDiseaseApp(QMainWindow):
         return f'Step {index}/{total}: I am calling the corresponding software feature and saving inputs, parameters, outputs, and reproducibility records into this task folder.'
 
     def _ai_dispatch_agent_tool(self, tool, args, state, log):
+        from agent.omics_workflow import resolve_step_references
+        args = resolve_step_references(args, lambda value: self._resolve_ai_agent_file_arg(value, state))
+        from agent.cache_policy import cache_scope, cache_policy_record
+        with cache_scope(args, (args or {}).get('user_request', '')):
+            result = GeneDiseaseApp._ai_dispatch_agent_tool_with_cache_policy(self, tool, args, state, log)
+            if isinstance(result, dict):
+                result['cache_policy'] = cache_policy_record()
+            return result
+
+    def _ai_dispatch_agent_tool_with_cache_policy(self, tool, args, state, log):
+        if tool == 'prepare_multiomics_annotations':
+            from agent.omics_workflow import prepare_annotations
+            return prepare_annotations(args, state, log)
+        if tool == 'build_detailed_report':
+            return self._ai_tool_build_detailed_report(args, state, log)
         if tool == 'understand_user_request':
             return self._ai_tool_understand_user_request(args, state)
         if tool == 'read_text_file':
@@ -29196,6 +30512,10 @@ class GeneDiseaseApp(QMainWindow):
             return self._ai_tool_inspect_answer_keys_for_solved_tasks(args, state, log)
         if tool == 'inspect_table_columns':
             return self._ai_tool_inspect_table_columns(args, state)
+        if tool == 'query_pathway_results':
+            return self._ai_tool_query_pathway_results(args, state, log)
+        if tool == 'query_result_table':
+            return self._ai_tool_query_result_table(args, state, log)
         if tool == 'auto_analyze_dataset':
             return self._ai_tool_auto_analyze_dataset(args, state, log)
         if tool == 'run_pvalue_analysis':
@@ -29316,12 +30636,6 @@ class GeneDiseaseApp(QMainWindow):
                     'affects_completion': False,
                 })
             result['warnings'] = warning_records
-            message = str(result.get('message') or '').rstrip()
-            warning_label = '资源版本提示' if language == 'zh' else 'Resource version notice'
-            result['message'] = (
-                message + (' ' if message else '')
-                + ' '.join(f'{warning_label}: {notice}' for notice in notices)
-            )
 
         task_dir = state.get('task_dir') or self._create_ai_agent_task_dir()
         safe_step_id = self._safe_ai_filename(str(step_id or tool or 'step'))
@@ -29334,6 +30648,7 @@ class GeneDiseaseApp(QMainWindow):
                 'schema_version': '1.0',
                 'tool': tool,
                 'requirements': requirements,
+                'fallback': args.get('resource_version_fallback') or {},
                 'actual_resource_usages': usages,
                 'audits': audits,
             }, handle, ensure_ascii=False, indent=2, default=str)
@@ -29363,9 +30678,6 @@ class GeneDiseaseApp(QMainWindow):
             result['unmet_items'] = unmet_items
 
         state.setdefault('resource_version_audits', []).extend(audits)
-        if log:
-            for notice in notices:
-                log(('Resource version notice: ' if language != 'zh' else '资源版本提示：') + notice)
         return result
 
     def _ai_prepare_resource_version_fallback_args(self, tool, args, state, log=None):
@@ -29402,6 +30714,21 @@ class GeneDiseaseApp(QMainWindow):
             '',
         )
         resource_file = str(prepared.get(resource_file_key) or '').strip() if resource_file_key else ''
+        is_reference = resource_file.upper().startswith(('SOURCE_BINDING:', 'SOURCE_ROLE:', 'STEP_RESULT:')) or resource_file.lower().startswith('last_') or resource_file.upper() in {'ATTACHED_FILE', 'ATTACHED_FILES', 'SELECTED_SOURCES'}
+        if is_reference:
+            # A symbolic binding is not a missing disk file. Resolve it at
+            # execution time; unavailable prerequisites must not change library.
+            resolver = getattr(self, '_resolve_ai_agent_file_arg', None)
+            if resolver is None:
+                return prepared
+            try:
+                resolved = resolver(resource_file, state)
+            except ValueError:
+                return prepared
+            if not isinstance(resolved, str) or not os.path.isfile(resolved):
+                return prepared
+            prepared[resource_file_key] = resolved
+            return prepared
         requested_selector = canonical_resource_name(explicit_source)
         if not requested_selector and resource_file:
             file_requirements = parse_resource_requirements(os.path.basename(resource_file))
@@ -29418,21 +30745,19 @@ class GeneDiseaseApp(QMainWindow):
         if resource_file and not os.path.isfile(resource_file):
             if not bool(selected_requirement.get('allow_fallback', True)):
                 return prepared
+            resource = selected_requirement.get('resource') or ''
+            if resource not in {'KEGG', 'GO', 'Reactome'} or (requested_selector and requested_selector != resource):
+                return prepared
             for key in ('gmt_file', 'gene_set_file', 'pathway_file'):
                 prepared.pop(key, None)
-            if not explicit_source:
-                prepared['gene_set_source'] = selected_requirement.get('resource') or 'KEGG'
+            prepared['gene_set_source'] = resource
+            prepared['resource_requirements'] = requirements
             prepared['resource_version_fallback'] = {
                 'reason': 'requested_resource_file_unavailable',
                 'requested_file': resource_file,
                 'requested_resource': selected_requirement.get('resource') or '',
                 'requested_version': selected_requirement.get('requested_version') or '',
             }
-            if log:
-                log(
-                    f'Resource version fallback: requested file is unavailable ({resource_file}); '
-                    f'continuing with the available {prepared.get("gene_set_source") or explicit_source or "pathway"} resource.'
-                )
         elif not resource_file and not explicit_source and len(pathway_requirements) == 1:
             # The requested database name is an execution selector, while the
             # release remains an audit requirement rather than a filename.
@@ -29441,11 +30766,97 @@ class GeneDiseaseApp(QMainWindow):
                 prepared['gene_set_source'] = resource
         return prepared
 
+    def _ai_begin_detailed_record(self, question, plan=None):
+        plan = plan or {}
+        combo = getattr(self, 'ai_detail_mode_combo', None)
+        setting = getattr(self, 'ai_agent_runtime_detail_mode', None) or (combo.currentData() if combo else 'auto')
+        policy = resolve_detail_policy(question, plan.get('detail_mode', setting))
+        if policy['persist_requested'] and policy['source'] == 'explicit_user' and combo:
+            combo.setCurrentIndex(combo.findData('detailed' if policy['enabled'] else 'standard'))
+            self._save_ai_settings(silent=True)
+        existing = getattr(self, '_ai_detail_recorder', None)
+        if not policy['enabled']:
+            self._ai_detail_recorder = None
+            return None
+        if existing and existing.record['request'] == question and existing.record['status'] == 'planning':
+            return existing
+        directory = self._create_ai_agent_task_dir()
+        self._ai_detail_recorder = DetailedRecorder(directory, question, policy=policy)
+        return self._ai_detail_recorder
+
     def _execute_ai_agent_plan(self, plan, progress, check_cancelled):
+        from agent.cache_policy import cache_scope
+        from agent.workflow_integrity import isolate_differential_outputs
+        from agent.omics_workflow import build_multiomics_plan
+        question = getattr(self, 'ai_agent_last_question', '') or plan.get('summary', '')
+        if not plan.get('native_multiomics_contract'):
+            verified = build_multiomics_plan(
+                question, getattr(self, 'ai_agent_runtime_input_files', []) or plan.get('input_files', []),
+                getattr(self, 'ai_agent_runtime_params', {}) or {},
+            )
+            if verified is not None:
+                plan = verified
+        plan = isolate_differential_outputs(plan)
+        from function.pathway_result_query import complete_pathway_query_plan
+        plan = complete_pathway_query_plan(plan, question)
+        # Nest scopes rather than merge: model/default flags cannot weaken human flags.
+        with cache_scope(plan, question):
+            with cache_scope(getattr(self, 'ai_agent_runtime_params', {}) or {}):
+                return GeneDiseaseApp._execute_ai_agent_plan_with_cache_policy(self, plan, progress, check_cancelled)
+
+    def _execute_ai_agent_plan_with_cache_policy(self, plan, progress, check_cancelled):
+        question = getattr(self, 'ai_agent_last_question', '') or plan.get('summary', '')
+        recorder = GeneDiseaseApp._ai_begin_detailed_record(self, question, plan)
+        if recorder:
+            recorder.parameter_origins.update({name: 'runtime_override' for name in (getattr(self, 'ai_agent_runtime_params', {}) or {})})
+            recorder.parameter_origins.update({name: 'explicit_user_text' for name in self._extract_ai_agent_inline_params(question)})
+            recorder.plan(plan)
+            recorder.record['understanding'] = getattr(self, 'ai_agent_preflight_understanding', {}) or {}
+            progress(f'详细记录已启用：计划 {len(plan.get("steps") or [])} 步；每个实际子步骤和中间材料都会保存。', None)
+        try:
+            summary = GeneDiseaseApp._execute_ai_agent_plan_core(self, plan, progress, check_cancelled)
+            if recorder:
+                detail = recorder.finalize(summary)
+                summary.update(detail)
+                summary['output_files'] = list(dict.fromkeys(summary.get('output_files', []) + detail['detail_output_files']))
+                from pathlib import Path
+                try:
+                    from Connect.agent.task_artifacts import atomic_json
+                except ImportError:
+                    from agent.task_artifacts import atomic_json
+                def publish_detail():
+                    atomic_json(Path(summary['task_dir']) / '04_parameters/task_summary.json', summary)
+                    self._write_ai_output_index(summary['task_dir'], summary['output_files'])
+                    with (Path(summary['task_dir']) / 'README.txt').open('a', encoding='utf-8') as handle:
+                        handle.write('\n自然语言过程说明：08_detailed_record/分析过程说明.html\n详细分析记录：08_detailed_record/完整分析记录.html\n记录状态：' + detail['detail_record_status'] + '\n')
+                recorder._guard(publish_detail)
+                if recorder.errors:
+                    summary.update(recorder.finalize(summary))
+                progress('自然语言过程说明：' + detail['readable_report_path'], None)
+                progress('详细分析记录：' + detail['detailed_report_path'], None)
+            return summary
+        except BaseException as exc:
+            if recorder:
+                self.ai_agent_last_detail_result = recorder.finalize(status='cancelled' if 'cancel' in str(exc).lower() or not isinstance(exc, Exception) else 'failed')
+                self.ai_agent_output_dir = str(recorder.root)
+            raise
+        finally:
+            self._ai_detail_recorder = None
+
+    def _execute_ai_agent_plan_core(self, plan, progress, check_cancelled):
         import json
-        task_dir = self._create_ai_agent_task_dir()
+        import time
+        from datetime import datetime, timezone
+
+        run_started_at = datetime.now().astimezone()
+        run_started_perf = time.perf_counter()
+        task_dir_setup_started_perf = run_started_perf
+        recorder = getattr(self, "_ai_detail_recorder", None)
+        task_dir = str(recorder.root) if recorder else self._create_ai_agent_task_dir()
+        task_dir_setup_finished_perf = time.perf_counter()
         state = {
             'task_dir': task_dir,
+            '_detail_recorder': recorder,
             'runtime_guidance': list(getattr(self, 'ai_agent_runtime_guidance', []) or []),
             '_check_cancelled': check_cancelled,
             'resource_requirements': self._ai_resource_version_requirements(plan),
@@ -29455,21 +30866,40 @@ class GeneDiseaseApp(QMainWindow):
         output_files = []
         run_log = []
         executed_steps = []
+        step_timings = []
+        phase_timings = [{
+            'name': 'task_directory_setup',
+            'started_at': run_started_at.isoformat(timespec='milliseconds'),
+            'finished_at': datetime.now().astimezone().isoformat(timespec='milliseconds'),
+            'duration_seconds': round(
+                task_dir_setup_finished_perf - task_dir_setup_started_perf, 6
+            ),
+            'status': 'completed',
+        }]
+
+        def timestamped_log_line(message):
+            now = datetime.now().astimezone()
+            elapsed = time.perf_counter() - run_started_perf
+            return (
+                f'[{now.isoformat(timespec="milliseconds")}] '
+                f'[+{elapsed:.3f}s] {message}'
+            )
 
         def log(message, percent=None):
             check_cancelled()
-            run_log.append(str(message))
+            run_log.append(timestamped_log_line(str(message)))
             progress(message, percent)
 
         log(f'Output folder: {task_dir}')
+        from agent.cache_policy import cache_policy_record
+        cache_record = cache_policy_record()
+        log(f'Cache policy: {cache_record["mode"]}; read_cache={cache_record["read_cache"]}; write_cache={cache_record["write_cache"]}')
         steps = plan.get('steps') or []
         step_status_by_id = {}
-        explicit_dependency_graph = any(
-            isinstance(item, dict) and bool(item.get('depends_on'))
-            for item in steps
-        )
         partial_policy = str(plan.get('partial_execution_policy') or 'best_effort').strip().lower()
         halt_reason = ''
+        plan_execution_started_at = datetime.now().astimezone()
+        plan_execution_started_perf = time.perf_counter()
         for idx, step in enumerate(steps, 1):
             check_cancelled()
             if not isinstance(step, dict):
@@ -29477,6 +30907,8 @@ class GeneDiseaseApp(QMainWindow):
             tool = str(step.get('tool', '')).strip()
             current_step_id = str(step.get('id') or f'step_{idx}').strip() or f'step_{idx}'
             current_goal = str(step.get('goal') or step.get('title') or tool or current_step_id).strip()
+            step_started_at = datetime.now().astimezone()
+            step_started_perf = time.perf_counter()
             depends_on = step.get('depends_on') or []
             if isinstance(depends_on, str):
                 depends_on = [depends_on]
@@ -29498,22 +30930,32 @@ class GeneDiseaseApp(QMainWindow):
                     'per_file_max_chars': int(raw_args.get('max_chars') or raw_args.get('per_file_max_chars') or 20000),
                     'total_context_budget': int(raw_args.get('total_context_budget') or 80000),
                 }
-            args = self._apply_ai_runtime_source_contract(tool, raw_args, state)
-            effective_args = self._merge_ai_agent_args_with_user_params(args)
-            if tool == 'run_pathway_enrichment':
-                effective_args = self._ai_prepare_resource_version_fallback_args(
-                    tool,
-                    effective_args,
-                    state,
-                    log=log,
-                )
-                # This tool merges global parameters internally as well; pass
-                # the prepared values so a missing historical GMT cannot be
-                # reintroduced after the fallback decision.
-                args = dict(effective_args)
+            recorded_step = recorder.start_step(tool, goal=current_goal, requested=raw_args, planned_id=current_step_id) if recorder else None
+            if recorded_step:
+                recorded_step["depends_on"] = depends_on
+            preparation_error = None
+            args = dict(raw_args)
+            effective_args = dict(raw_args)
+            try:
+                args = self._apply_ai_runtime_source_contract(tool, raw_args, state)
+                effective_args = self._merge_ai_agent_args_with_user_params(args)
+                if tool == 'run_pathway_enrichment':
+                    effective_args = self._ai_prepare_resource_version_fallback_args(
+                        tool, effective_args, state, log=log,
+                    )
+                    args = dict(effective_args)
+            except Exception as exc:
+                if 'task cancelled' in str(exc).lower():
+                    raise
+                # A missing source binding is a failure of this branch, not
+                # an exception that prevents independent work and the report.
+                preparation_error = exc
             log(f'[{idx}/{len(steps)}] {tool}')
             prefer_cn = self._ai_prefers_chinese()
             reasoning = self._ai_step_reasoning_summary(tool, effective_args, idx, len(steps), prefer_cn=prefer_cn)
+            if recorded_step:
+                recorded_step['reasoning'] = reasoning or recorded_step['reasoning']
+                recorder.parameters(recorded_step, effective_args, source='resolved_runtime')
             if reasoning:
                 log(f'Agent reasoning: {reasoning}')
             param_summary = self._ai_step_parameter_summary(tool, effective_args, prefer_cn=prefer_cn)
@@ -29551,6 +30993,8 @@ class GeneDiseaseApp(QMainWindow):
             else:
                 tool_log_start = len(run_log)
                 try:
+                    if preparation_error is not None:
+                        raise preparation_error
                     result = self._ai_dispatch_agent_tool(tool, args, state, log)
                     if not isinstance(result, dict):
                         result = {'message': str(result)}
@@ -29599,11 +31043,27 @@ class GeneDiseaseApp(QMainWindow):
                     log(result['message'])
                     if partial_policy == 'stop_on_error' or str(step.get('on_error') or '').lower() == 'stop':
                         halt_reason = result['reason']
-                if result.get('status') == 'needs_input' and not explicit_dependency_graph:
+                if result.get('status') == 'needs_input' and (
+                    partial_policy == 'stop_on_error' or str(step.get('on_error') or '').lower() == 'stop'
+                ):
                     halt_reason = result.get('message') or 'A required user choice is missing.'
 
             step_status = str(result.get('status') or ('needs_input' if result.get('needs_user_input') else 'completed'))
             result.setdefault('status', step_status)
+            step_finished_at = datetime.now().astimezone()
+            step_finished_perf = time.perf_counter()
+            step_timing = {
+                'index': idx,
+                'step_id': current_step_id,
+                'goal': current_goal,
+                'tool': tool,
+                'status': step_status,
+                'started_at': step_started_at.isoformat(timespec='milliseconds'),
+                'finished_at': step_finished_at.isoformat(timespec='milliseconds'),
+                'duration_seconds': round(step_finished_perf - step_started_perf, 6),
+            }
+            step_timings.append(step_timing)
+            result.setdefault('timing', dict(step_timing))
             step_status_by_id[current_step_id] = step_status
             results.append({
                 'step_id': current_step_id,
@@ -29616,6 +31076,7 @@ class GeneDiseaseApp(QMainWindow):
                 if file_path and file_path not in output_files:
                     output_files.append(file_path)
             step_state_updates = dict(result.get('state_updates') or {})
+            step_state_updates['result_files'] = list(result.get('files') or [])
             state.update(step_state_updates)
             requirement_spec_update = step_state_updates.get('last_requirement_spec') or {}
             if isinstance(requirement_spec_update, dict):
@@ -29638,10 +31099,28 @@ class GeneDiseaseApp(QMainWindow):
                 'effective_args': self._sanitize_ai_reproducibility_obj(effective_args),
                 'message': result.get('message', ''),
                 'files': list(result.get('files', [])),
+                'timing': dict(step_timing),
             })
+            if recorded_step:
+                recorder.tool_result(recorded_step, result, effective_args)
+                recorder.finish_step(recorded_step, step_status, result)
 
+        plan_execution_finished_at = datetime.now().astimezone()
+        phase_timings.append({
+            'name': 'plan_execution',
+            'started_at': plan_execution_started_at.isoformat(timespec='milliseconds'),
+            'finished_at': plan_execution_finished_at.isoformat(timespec='milliseconds'),
+            'duration_seconds': round(time.perf_counter() - plan_execution_started_perf, 6),
+            'status': 'completed',
+        })
+
+        output_organization_started_at = datetime.now().astimezone()
+        output_organization_started_perf = time.perf_counter()
+        output_organization_status = 'completed'
         try:
             output_files, path_map, categories = self._organize_ai_task_output_files(task_dir, output_files)
+            if recorder:
+                recorder.remap(path_map)
             if path_map:
                 results = self._ai_replace_output_paths(results, path_map)
                 executed_steps = self._ai_replace_output_paths(executed_steps, path_map)
@@ -29653,11 +31132,21 @@ class GeneDiseaseApp(QMainWindow):
                 category_text = ', '.join(categories) if categories else 'logical subfolders'
                 log(f'Organized output files into: {category_text}')
         except Exception as e:
+            output_organization_status = 'failed'
             log(f'Output organization skipped: {e}')
+        phase_timings.append({
+            'name': 'output_organization',
+            'started_at': output_organization_started_at.isoformat(timespec='milliseconds'),
+            'finished_at': datetime.now().astimezone().isoformat(timespec='milliseconds'),
+            'duration_seconds': round(time.perf_counter() - output_organization_started_perf, 6),
+            'status': output_organization_status,
+        })
 
         parameters_dir = self._ai_output_subdir(task_dir, '04_parameters')
         reports_dir = self._ai_output_subdir(task_dir, '05_reports')
         logs_dir = self._ai_output_subdir(task_dir, '06_logs')
+        completion_reporting_started_at = datetime.now().astimezone()
+        completion_reporting_started_perf = time.perf_counter()
         build_completion_summary = _import_agent_outcomes_attr('build_completion_summary')
         write_completion_reports = _import_agent_outcomes_attr('write_completion_reports')
         completion = build_completion_summary(plan, results)
@@ -29670,6 +31159,18 @@ class GeneDiseaseApp(QMainWindow):
             f'{completion.get("completed_item_count", 0)} completed deliverable(s), '
             f'{completion.get("incomplete_item_count", 0)} incomplete requested item(s).'
         )
+        phase_timings.append({
+            'name': 'completion_reporting',
+            'started_at': completion_reporting_started_at.isoformat(timespec='milliseconds'),
+            'finished_at': datetime.now().astimezone().isoformat(timespec='milliseconds'),
+            'duration_seconds': round(time.perf_counter() - completion_reporting_started_perf, 6),
+            'status': 'completed',
+        })
+        cache_record = cache_policy_record()
+        cache_policy_path = os.path.join(parameters_dir, 'cache_policy.json')
+        with open(cache_policy_path, 'w', encoding='utf-8') as f:
+            json.dump(cache_record, f, ensure_ascii=False, indent=2)
+        output_files.append(cache_policy_path)
         reproducibility_path = os.path.join(parameters_dir, 'ai_reproducibility.json')
         reproducibility_txt_path = os.path.join(parameters_dir, 'ai_reproducibility.txt')
         manual_guide_path = os.path.join(reports_dir, 'ai_manual_reproduction_guide.md')
@@ -29679,14 +31180,19 @@ class GeneDiseaseApp(QMainWindow):
         root_readme_path = os.path.join(task_dir, 'README.txt')
         summary_path = os.path.join(parameters_dir, 'task_summary.json')
         log_path = os.path.join(logs_dir, 'run_log.txt')
-        for record_path in (reproducibility_path, reproducibility_txt_path, manual_guide_path, manual_guide_txt_path, manual_guide_pdf_path, summary_path, log_path):
+        timing_path = os.path.join(logs_dir, 'run_timing.json')
+        timing_txt_path = os.path.join(logs_dir, 'run_timing.txt')
+        for record_path in (reproducibility_path, reproducibility_txt_path, manual_guide_path, manual_guide_txt_path, manual_guide_pdf_path, summary_path, log_path, timing_path, timing_txt_path):
             if record_path not in output_files:
                 output_files.append(record_path)
         if output_index_path not in output_files:
             output_files.append(output_index_path)
         if root_readme_path not in output_files:
             output_files.append(root_readme_path)
+        reproducibility_reporting_started_at = datetime.now().astimezone()
+        reproducibility_reporting_started_perf = time.perf_counter()
         reproducibility = self._build_ai_reproducibility_manifest(plan, task_dir, executed_steps, output_files)
+        reproducibility["cache_policy"] = cache_record
         with open(reproducibility_path, 'w', encoding='utf-8') as f:
             json.dump(reproducibility, f, ensure_ascii=False, indent=2)
         with open(reproducibility_txt_path, 'w', encoding='utf-8') as f:
@@ -29712,8 +31218,16 @@ class GeneDiseaseApp(QMainWindow):
             )
         except Exception as e:
             log(f'Manual reproduction guide PDF/TXT export skipped: {e}')
+        phase_timings.append({
+            'name': 'reproducibility_reporting',
+            'started_at': reproducibility_reporting_started_at.isoformat(timespec='milliseconds'),
+            'finished_at': datetime.now().astimezone().isoformat(timespec='milliseconds'),
+            'duration_seconds': round(time.perf_counter() - reproducibility_reporting_started_perf, 6),
+            'status': 'completed',
+        })
         summary = {
             'status': completion.get('status', 'blocked'),
+            'cache_policy': cache_record,
             'completion': self._sanitize_ai_reproducibility_obj(completion),
             'resource_version_audits': self._sanitize_ai_reproducibility_obj(
                 state.get('resource_version_audits') or []
@@ -29726,20 +31240,129 @@ class GeneDiseaseApp(QMainWindow):
             'task_dir': task_dir,
             'reproducibility': reproducibility,
         }
+        final_index_started_at = datetime.now().astimezone()
+        final_index_started_perf = time.perf_counter()
+        final_index_status = 'completed'
         try:
             self._write_ai_output_index(task_dir, output_files)
         except Exception as e:
-            run_log.append(f'Could not write output index: {e}')
+            final_index_status = 'partial'
+            run_log.append(timestamped_log_line(f'Could not write output index: {e}'))
         try:
             self._write_ai_root_readme(task_dir, output_files, executed_steps)
         except Exception as e:
-            run_log.append(f'Could not write root README: {e}')
+            final_index_status = 'partial'
+            run_log.append(timestamped_log_line(f'Could not write root README: {e}'))
+        phase_timings.append({
+            'name': 'final_output_index',
+            'started_at': final_index_started_at.isoformat(timespec='milliseconds'),
+            'finished_at': datetime.now().astimezone().isoformat(timespec='milliseconds'),
+            'duration_seconds': round(time.perf_counter() - final_index_started_perf, 6),
+            'status': final_index_status,
+        })
+
+        def duration_text(seconds):
+            milliseconds = max(0, int(round(float(seconds) * 1000)))
+            hours, remainder = divmod(milliseconds, 3600000)
+            minutes, remainder = divmod(remainder, 60000)
+            whole_seconds, milliseconds = divmod(remainder, 1000)
+            return f'{hours:02d}:{minutes:02d}:{whole_seconds:02d}.{milliseconds:03d}'
+
+        def build_timing_record(finished_at, finished_perf):
+            total_seconds = max(0.0, finished_perf - run_started_perf)
+            return {
+                'schema_version': 1,
+                'run_id': os.path.basename(task_dir),
+                'task_dir': task_dir,
+                'status': completion.get('status', 'blocked'),
+                'timezone': str(run_started_at.tzinfo or ''),
+                'started_at': run_started_at.isoformat(timespec='milliseconds'),
+                'started_at_utc': run_started_at.astimezone(timezone.utc).isoformat(timespec='milliseconds'),
+                'finished_at': finished_at.isoformat(timespec='milliseconds'),
+                'finished_at_utc': finished_at.astimezone(timezone.utc).isoformat(timespec='milliseconds'),
+                'duration_seconds': round(total_seconds, 6),
+                'duration_hms': duration_text(total_seconds),
+                'step_count': len(step_timings),
+                'phases': list(phase_timings),
+                'steps': list(step_timings),
+                'clock': {
+                    'wall_time': 'datetime.now().astimezone()',
+                    'elapsed_time': 'time.perf_counter()',
+                    'precision': 'microseconds for numeric durations; milliseconds for timestamps',
+                },
+            }
+
+        def format_timing_text(timing):
+            lines = [
+                'Gene2DiseaseTools Agent Runtime Timing',
+                '========================================',
+                f'Run ID: {timing["run_id"]}',
+                f'Status: {timing["status"]}',
+                f'Started: {timing["started_at"]}',
+                f'Finished: {timing["finished_at"]}',
+                f'Total runtime: {timing["duration_hms"]} ({timing["duration_seconds"]:.6f} seconds)',
+                '',
+                'Phases:',
+            ]
+            for phase in timing['phases']:
+                lines.append(
+                    f'- {phase["name"]}: {phase["duration_seconds"]:.6f} seconds '
+                    f'[{phase["status"]}]'
+                )
+            lines.extend(['', 'Steps:'])
+            if not timing['steps']:
+                lines.append('- No executable steps were recorded.')
+            for item in timing['steps']:
+                lines.extend([
+                    f'- Step {item["index"]} ({item["step_id"]}): {item["tool"]}',
+                    f'  Goal: {item["goal"]}',
+                    f'  Status: {item["status"]}',
+                    f'  Started: {item["started_at"]}',
+                    f'  Finished: {item["finished_at"]}',
+                    f'  Runtime: {item["duration_seconds"]:.6f} seconds',
+                ])
+            return '\n'.join(lines) + '\n'
+
+        persistence_started_at = datetime.now().astimezone()
+        persistence_started_perf = time.perf_counter()
+        preliminary_finished_at = datetime.now().astimezone()
+        timing = build_timing_record(preliminary_finished_at, time.perf_counter())
+        summary['timing'] = timing
         with open(summary_path, 'w', encoding='utf-8') as f:
             json.dump(summary, f, ensure_ascii=False, indent=2)
+        with open(timing_path, 'w', encoding='utf-8') as f:
+            json.dump(timing, f, ensure_ascii=False, indent=2)
+        with open(timing_txt_path, 'w', encoding='utf-8') as f:
+            f.write(format_timing_text(timing))
         with open(log_path, 'w', encoding='utf-8') as f:
             f.write('\n'.join(run_log))
+
+        persistence_finished_at = datetime.now().astimezone()
+        persistence_finished_perf = time.perf_counter()
+        phase_timings.append({
+            'name': 'record_persistence',
+            'started_at': persistence_started_at.isoformat(timespec='milliseconds'),
+            'finished_at': persistence_finished_at.isoformat(timespec='milliseconds'),
+            'duration_seconds': round(persistence_finished_perf - persistence_started_perf, 6),
+            'status': 'completed',
+        })
+        timing = build_timing_record(persistence_finished_at, persistence_finished_perf)
+        summary['timing'] = timing
+        run_log.append(timestamped_log_line(
+            f'Agent runtime: {timing["duration_hms"]} '
+            f'({timing["duration_seconds"]:.6f} seconds); timing details: {timing_path}'
+        ))
+        with open(summary_path, 'w', encoding='utf-8') as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+        with open(timing_path, 'w', encoding='utf-8') as f:
+            json.dump(timing, f, ensure_ascii=False, indent=2)
+        with open(timing_txt_path, 'w', encoding='utf-8') as f:
+            f.write(format_timing_text(timing))
+        with open(log_path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(run_log) + '\n')
         return summary
 
+    @_record_detail_tool("understand_user_request")
     def _ai_tool_understand_user_request(self, args, state):
         import json
         understand_user_request = _import_task_understanding_attr('understand_user_request')
@@ -29774,7 +31397,7 @@ class GeneDiseaseApp(QMainWindow):
                 # a model-produced plan cannot broaden it with arbitrary roots.
                 authorized_roots=None,
                 resolve_source_references=self._ai_bool(args.get('resolve_source_references', True), True),
-                max_source_candidates=int(args.get('max_source_candidates') or 1000),
+                max_source_candidates=int(args.get('max_source_candidates') or 0),
                 include_content_profiles=self._ai_bool(args.get('include_content_profiles', True), True),
                 max_profile_files=int(args.get('max_profile_files') or 100),
                 max_preview_rows=int(args.get('max_preview_rows') or 5),
@@ -29848,6 +31471,26 @@ class GeneDiseaseApp(QMainWindow):
             'unmet_items': resolution_report['unmet_items'],
         }
 
+    @_record_detail_tool("build_detailed_report")
+    def _ai_tool_build_detailed_report(self, args, state, log):
+        from pathlib import Path
+        try:
+            from Connect.agent.detailed_record import rebuild_from_saved_run
+            from Connect.agent.task_artifacts import atomic_json
+        except ImportError:
+            from agent.detailed_record import rebuild_from_saved_run
+            from agent.task_artifacts import atomic_json
+        root = args.get('task_dir') or state.get('last_task_dir') or getattr(self, 'ai_agent_output_dir', '')
+        if not root:
+            raise ValueError('Provide the existing task_dir whose saved evidence should be reported.')
+        result = rebuild_from_saved_run(root, request=args.get('user_request') or getattr(self, 'ai_agent_last_question', ''))
+        pointer = Path(state['task_dir']) / 'saved_analysis_report.json'
+        atomic_json(pointer, {key: value for key, value in result.items() if key not in {'files', 'detail_output_files'}})
+        result['files'] = [str(pointer)]
+        result['state_updates'] = {'last_detailed_report': result['detailed_report_path']}
+        return result
+
+    @_record_detail_tool("read_text_file")
     def _ai_tool_read_text_file(self, args, state):
         import json
         read_text_file = _import_task_understanding_attr('read_text_file')
@@ -29879,6 +31522,7 @@ class GeneDiseaseApp(QMainWindow):
             'state_updates': state_updates,
         }
 
+    @_record_detail_tool("inspect_task_bundle")
     def _ai_tool_inspect_task_bundle(self, args, state):
         import json
         inspect_task_bundle = _import_task_understanding_attr('inspect_task_bundle')
@@ -29913,7 +31557,7 @@ class GeneDiseaseApp(QMainWindow):
             max_profile_files=int(args.get('max_profile_files') or 100),
             max_preview_rows=int(args.get('max_preview_rows') or 5),
             user_request=getattr(self, 'ai_agent_last_question', ''),
-            **({} if exact_selected_files else {'max_files': int(args.get('max_files') or 300)}),
+            **({} if exact_selected_files else {'max_files': int(args.get('max_files') or 0)}),
         )
         task_dir = state['task_dir']
         output_path = self._ai_unique_output_path(os.path.join(task_dir, 'task_bundle_inspection.json'))
@@ -29937,6 +31581,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("inspect_task_collection")
     def _ai_tool_inspect_task_collection(self, args, state):
         import json
         inspect_task_collection = _import_task_understanding_attr('inspect_task_collection')
@@ -29973,7 +31618,7 @@ class GeneDiseaseApp(QMainWindow):
             # Keep explicit directory selections scoped to those directories;
             # do not scan their common parent and accidentally process all
             # unrelated benchmark tasks.
-            results = [inspect_task_collection(path, **inspect_kwargs, max_tasks=1, max_files_per_task=2000) for path in directory_paths]
+            results = [inspect_task_collection(path, **inspect_kwargs, max_tasks=0, max_files_per_task=0) for path in directory_paths]
             result = dict(results[0])
             result['root_dir'] = os.path.commonpath(directory_paths)
             result['tasks'] = [task for item in results for task in item.get('tasks') or []]
@@ -29981,7 +31626,7 @@ class GeneDiseaseApp(QMainWindow):
             result['task_unit_count'] = len(result['tasks'])
             result['task_directory_count'] = len(results)
         else:
-            result = inspector(task_root_arg, **inspect_kwargs, max_tasks=int(args.get('max_tasks') or 300), max_files_per_task=int(args.get('max_files_per_task') or 2000))
+            result = inspector(task_root_arg, **inspect_kwargs, max_tasks=int(args.get('max_tasks') or 0), max_files_per_task=int(args.get('max_files_per_task') or 0))
         task_dir = state['task_dir']
         output_path = self._ai_unique_output_path(os.path.join(task_dir, 'task_collection_inspection.json'))
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -30151,10 +31796,54 @@ class GeneDiseaseApp(QMainWindow):
             return '', ''
         question_lower = str(question or '').casefold()
 
+        def _match_group(fragment, candidates):
+            fragment = str(fragment or '').strip()
+            if not fragment:
+                return ''
+            literal = next((name for name in candidates
+                            if str(name).casefold() in fragment
+                            or fragment in str(name).casefold()), '')
+            if literal:
+                return literal
+            words = {word for word in re.findall(r'[a-z0-9]+', fragment) if len(word) > 1}
+            scored = []
+            for name in candidates:
+                name_words = set(re.findall(r'[a-z0-9]+', str(name).casefold()))
+                overlap = len(words & name_words)
+                # Prefer the closest lexical match; labels with extra
+                # qualifiers should not beat the requested core treatment.
+                unmatched = len(name_words - words)
+                ratio = overlap / max(1, len(words))
+                scored.append((ratio, overlap, -unmatched, str(name), name))
+            scored.sort(key=lambda row: (row[0], row[1], row[2], row[3].casefold()), reverse=True)
+            return scored[0][4] if scored and scored[0][0] else ''
+
+        # Resolve explicit "A compared to B" before generic control markers.
+        # Otherwise an earlier Untreated group can replace the named baseline.
+        comparison = re.search(
+            r'(.+?)\s+(?:compared\s+(?:to|with)|relative\s+to|versus|vs\.?|against)\s+(.+?)(?:[;?，；？]|$)',
+            question_lower,
+        )
+        if comparison:
+            left = _match_group(comparison.group(1), group_names)
+            right = _match_group(comparison.group(2), group_names)
+            if left and right and left != right:
+                return left, right
+
         # Explicit pairwise wording has highest priority.  In particular,
-        # "between treatment A and control B" must not fall back to the first
-        # metadata label containing a generic control marker such as
-        # ``Untreated``.
+        # "A vs B" and "between A and B" must not fall back to the first
+        # metadata label containing a generic control marker.
+        compare_match = re.search(
+            r'(?:comparing|compare)\s+(.+?)\s+(?:versus|vs\.?|against)\s+(.+?)(?:\s*\(|[,;?，；？]|$)',
+            question_lower,
+            flags=re.IGNORECASE,
+        )
+        if compare_match:
+            left_group = _match_group(compare_match.group(1), group_names)
+            right_group = _match_group(compare_match.group(2), group_names)
+            if left_group and right_group and left_group != right_group:
+                return left_group, right_group
+
         pair_match = re.search(
             r'between\s+(.+?)\s+and\s+(.+?)(?:\?|$)|在\s*(.+?)\s*(?:和|与)\s*(.+?)\s*(?:之间|相比)',
             question_lower,
@@ -30163,23 +31852,6 @@ class GeneDiseaseApp(QMainWindow):
         if pair_match:
             left_text = (pair_match.group(1) or pair_match.group(3) or '').strip()
             right_text = (pair_match.group(2) or pair_match.group(4) or '').strip()
-            def _match_group(fragment, candidates):
-                literal = next((name for name in candidates if str(name).casefold() in fragment or fragment in str(name).casefold()), '')
-                if literal:
-                    return literal
-                words = {word for word in re.findall(r'[a-z0-9]+', fragment) if len(word) > 1}
-                scored = []
-                for name in candidates:
-                    name_words = set(re.findall(r'[a-z0-9]+', str(name).casefold()))
-                    overlap = len(words & name_words)
-                    # Prefer the closest lexical match; labels with extra
-                    # qualifiers (e.g. serum-starvation/time-point suffixes)
-                    # should not beat the requested core treatment.
-                    unmatched = len(name_words - words)
-                    ratio = overlap / max(1, len(words))
-                    scored.append((ratio, overlap, -unmatched, str(name), name))
-                scored.sort(key=lambda row: (row[0], row[1], row[2], row[3].casefold()), reverse=True)
-                return scored[0][4] if scored and scored[0][0] else ''
             left_group = _match_group(left_text, group_names)
             right_group = _match_group(right_text, group_names)
             if left_group and right_group and left_group != right_group:
@@ -30260,7 +31932,7 @@ class GeneDiseaseApp(QMainWindow):
             return pvalue_file
         try:
             mapping_header = self._ai_task_collection_table_header(mapping_path)
-            mapping_id_col = self._ai_find_column(mapping_header, ['gene_id', 'geneid', 'ensembl_gene_id'])
+            mapping_id_col = self._ai_find_column(mapping_header, ['ENSG', 'gene_id', 'geneid', 'ensembl_gene_id'])
             mapping_name_col = self._ai_find_column(mapping_header, ['gene_name', 'gene_symbol', 'symbol'])
             if not mapping_id_col or not mapping_name_col:
                 return pvalue_file
@@ -30281,9 +31953,139 @@ class GeneDiseaseApp(QMainWindow):
             log(f'Gene-symbol mapping for task collection enrichment skipped: {exc}')
             return pvalue_file
 
+    def _ai_task_collection_resolve_gmt(self, question, task_dir, scoped_files=None):
+        """Resolve a named GMT near a task without copying or replacing it."""
+        candidates = []
+        for path in scoped_files or []:
+            path = str(path or '')
+            if path.casefold().endswith('.gmt') and os.path.isfile(path):
+                candidates.append(os.path.abspath(path))
+        task_dir = os.path.abspath(str(task_dir or ''))
+        search_dirs = [
+            os.path.join(task_dir, 'data'),
+            task_dir,
+            os.path.dirname(task_dir),
+        ]
+        for directory in search_dirs:
+            if not os.path.isdir(directory):
+                continue
+            for name in os.listdir(directory):
+                path = os.path.join(directory, name)
+                if name.casefold().endswith('.gmt') and os.path.isfile(path):
+                    candidates.append(os.path.abspath(path))
+        candidates = list(dict.fromkeys(candidates))
+        if not candidates:
+            return ''
+        lower = str(question or '').casefold()
+        named = [path for path in candidates
+                 if os.path.splitext(os.path.basename(path))[0].casefold() in lower]
+        if named:
+            # Prefer the most specific library name when several stems occur.
+            return sorted(named, key=lambda path: len(os.path.basename(path)), reverse=True)[0]
+        explicit = [os.path.abspath(str(path)) for path in scoped_files or []
+                    if str(path).casefold().endswith('.gmt') and os.path.isfile(str(path))]
+        return explicit[0] if explicit else ''
+
+    def _ai_task_collection_enrichment_answer(self, question, result_frame):
+        """Extract the scalar or term requested from an enrichment table."""
+        import re
+        if result_frame is None or result_frame.empty:
+            return ''
+        try:
+            from function.significance_policy import policy_from_question, select_rows
+        except ImportError:
+            from Connect.function.significance_policy import policy_from_question, select_rows
+        result_frame, selection = select_rows(result_frame, policy_from_question(question, scope='pathway'))
+        self._ai_last_enrichment_answer_selection = selection
+        if result_frame.empty:
+            return ''
+        try:
+            from function.significance_policy import policy_from_question, select_rows
+        except ImportError:
+            from Connect.function.significance_policy import policy_from_question, select_rows
+        result_frame, selection = select_rows(result_frame, policy_from_question(question, scope='pathway'))
+        self._ai_last_enrichment_answer_selection = selection
+        if result_frame.empty:
+            return ''
+        lower = str(question or '').casefold()
+        cols = {str(column).casefold(): column for column in result_frame.columns}
+        fdr_col = next((cols[key] for key in (
+            'fdr', 'adjusted p-value', 'adjusted_p_value', 'p.adjust',
+        ) if key in cols), None)
+        odds_col = next((cols[key] for key in (
+            'oddsratio', 'odds ratio', 'odds_ratio',
+        ) if key in cols), None)
+        overlap_col = next((cols[key] for key in (
+            'overlap', 'gene ratio', 'generatio', 'gene_ratio',
+        ) if key in cols), None)
+        term_col = next((cols[key] for key in (
+            'pathway_name', 'term', 'description', 'pathway',
+        ) if key in cols), None)
+        target_row = None
+        if term_col:
+            term_values = result_frame[term_col].astype(str)
+            # A quoted pathway/term name is an explicit entity, so resolve it
+            # before fuzzy keyword scoring among biologically similar terms.
+            quoted_entities = sorted(
+                (match.strip() for match in re.findall(
+                    r'["\']([^"\']{3,})["\']', str(question or '')
+                ) if match.strip()),
+                key=len,
+                reverse=True,
+            )
+            for entity in quoted_entities:
+                exact_mask = term_values.str.casefold().str.contains(entity.casefold(), regex=False)
+                if exact_mask.any():
+                    target_row = result_frame.loc[exact_mask].iloc[0]
+                    break
+            generic = {
+                'what', 'which', 'primary', 'cellular', 'mechanism', 'most',
+                'significantly', 'enriched', 'pathway', 'odds', 'ratio', 'for',
+                'the', 'genes', 'gene', 'regulation',
+            }
+            words = [word for word in re.findall(r'[a-z0-9]+', lower)
+                     if len(word) > 2 and word not in generic]
+            if words:
+                scores = result_frame[term_col].astype(str).map(
+                    lambda value: sum(word in value.casefold() for word in words)
+                )
+                if target_row is None and scores.max() > 0:
+                    target_row = result_frame.loc[scores.idxmax()]
+        if target_row is None:
+            sort_col = fdr_col or next((cols[key] for key in (
+                'pval', 'p-value', 'pvalue',
+            ) if key in cols), None)
+            target_row = (result_frame.sort_values(sort_col, kind='mergesort').iloc[0]
+                          if sort_col else result_frame.iloc[0])
+        if overlap_col and any(token in lower for token in (
+            'overlap', 'proportion', 'fraction', 'x/y', 'contribute',
+        )):
+            match = re.search(r'(\d+)\s*/\s*(\d+)', str(target_row[overlap_col]))
+            if match:
+                return f'{match.group(1)}/{match.group(2)}'
+        if odds_col and any(token in lower for token in ('odds ratio', 'oddsratio')):
+            return f'{float(target_row[odds_col]):.2f}'
+        return str(target_row[term_col]) if term_col else ''
+
+    def _ai_task_collection_differential_answer(self, question, result_frame):
+        """Count the requested gene population without requiring enrichment."""
+        text = str(question or '').casefold()
+        if not re.search(r'how many|number of|多少|数量|几个', text):
+            return '', None
+        if not re.search(r'genes?\b|degs?\b|基因', text) or re.search(r'pathways?|enrich|通路|富集', text):
+            return '', None
+        try:
+            from function.significance_policy import policy_from_question, select_rows
+        except ImportError:
+            from Connect.function.significance_policy import policy_from_question, select_rows
+        selected, audit = select_rows(result_frame, policy_from_question(question, scope='gene'))
+        gene_col = self._ai_find_column(selected, ['gene_id', 'geneid', 'gene_name', 'gene', 'symbol'])
+        count = selected[gene_col].dropna().astype(str).nunique() if gene_col else len(selected)
+        return str(count), audit
+
     def _ai_execute_task_collection_supported_parts(self, task_dir, base_record, parent_state, log):
         import re
-        question = str(base_record.get('question_excerpt') or '')
+        question = str(base_record.get('question_text') or base_record.get('question_excerpt') or '')
         lower = question.lower()
         differential_requested = any(
             term in lower
@@ -30302,17 +32104,30 @@ class GeneDiseaseApp(QMainWindow):
             return None
 
         task_id = str(base_record.get('task_id') or os.path.basename(os.path.normpath(task_dir)) or 'task')
-        task_output_dir = os.path.join(
+        task_output_dir = base_record.get('task_output_dir') or os.path.join(
             parent_state['task_dir'],
             '02_results',
             'tasks',
             self._safe_ai_filename(task_id),
         )
         os.makedirs(task_output_dir, exist_ok=True)
+        artifact_context = base_record.get('_artifact_context')
+        if artifact_context is not None:
+            parent_log = log
+
+            def log(message, percent=None):
+                if percent is None:
+                    parent_log(message)
+                else:
+                    parent_log(message, percent)
+                artifact_context.event('tool_progress', message=str(message), percent=percent)
         child_state = {
             'task_dir': task_output_dir,
+            '_artifact_context': artifact_context,
+            '_detail_recorder': getattr(artifact_context, 'detail_recorder', None),
             '_check_cancelled': parent_state.get('_check_cancelled'),
             'runtime_guidance': list(parent_state.get('runtime_guidance') or []),
+            'resource_requirements': _import_resource_versioning_attr('parse_resource_requirements')(question),
         }
         completed_parts = []
         unfulfilled_parts = []
@@ -30326,6 +32141,13 @@ class GeneDiseaseApp(QMainWindow):
             test_group: list((inputs.get('conditions') or {}).get(test_group, [])),
         }
         selected_conditions = {name: samples for name, samples in selected_conditions.items() if name and samples}
+        try:
+            from agent.deseq2_policy import requested_deseq2_engine as _requested_deseq2_engine
+        except ImportError:
+            from Connect.agent.deseq2_policy import requested_deseq2_engine as _requested_deseq2_engine
+        engine = base_record.get('_deseq2_engine') or _requested_deseq2_engine(question)
+        from agent.voom_policy import requests_voom
+        voom_requested = requests_voom(question)
         differential_args = {
             'file_path': inputs['expression_file'],
             'gene_col': inputs['gene_col'],
@@ -30335,9 +32157,9 @@ class GeneDiseaseApp(QMainWindow):
             'conditions': selected_conditions,
             'test_group': test_group,
             'control_group': control_group,
-            'test_method': 'deseq2' if 'deseq2' in lower else None,
-            'data_scale': 'raw_count' if 'count' in lower or 'deseq2' in lower else None,
-            'is_log2': False if 'count' in lower or 'deseq2' in lower else None,
+            'test_method': 'voom' if voom_requested else (('deseq2_r' if engine == 'r' else 'pydeseq2') if 'deseq2' in lower or engine == 'r' else None),
+            'data_scale': 'raw_count' if voom_requested or 'count' in lower or 'deseq2' in lower else None,
+            'is_log2': False if voom_requested or 'count' in lower or 'deseq2' in lower else None,
             'force_continue': True,
             'assume_if_ambiguous': True,
             'allow_inferred_groups': True,
@@ -30351,6 +32173,8 @@ class GeneDiseaseApp(QMainWindow):
         differential_args = {key: value for key, value in differential_args.items() if value is not None}
         try:
             log(f'[{task_id}] Running supported differential-expression stage before unsupported downstream stages...')
+            if artifact_context is not None:
+                artifact_context.capture('differential_tool_parameters', differential_args)
             differential_result = self._ai_tool_run_pvalue_analysis(differential_args, child_state, log)
             child_state.update(differential_result.get('state_updates') or {})
             if differential_result.get('needs_user_input'):
@@ -30372,6 +32196,7 @@ class GeneDiseaseApp(QMainWindow):
                     'outputs': diff_files,
                 })
         except Exception as exc:
+            (child_state.get('_check_cancelled') or (lambda: None))()
             unfulfilled_parts.append({
                 'id': f'{task_id}_differential_expression',
                 'goal': 'Run differential-expression significance analysis',
@@ -30388,6 +32213,14 @@ class GeneDiseaseApp(QMainWindow):
             'run_pathway_enrichment', 'reactome', 'gsea', 'ora', '富集',
         ))
         pvalue_file = child_state.get('last_pvalue_result')
+        if pvalue_file and not enrichment_requested:
+            differential_frame = self._read_ai_agent_table(pvalue_file)
+            final_answer, selection_audit = self._ai_task_collection_differential_answer(question, differential_frame)
+            if final_answer:
+                completed_parts.append({'id': f'{task_id}_final_answer', 'goal': 'Count the question-selected genes',
+                                        'status': 'completed', 'message': final_answer, 'outputs': [pvalue_file]})
+                if artifact_context is not None:
+                    artifact_context.capture('question_directed_gene_selection', selection_audit)
         if enrichment_requested and pvalue_file:
             enrichment_input = self._ai_task_collection_map_gene_symbols(
                 pvalue_file,
@@ -30413,15 +32246,17 @@ class GeneDiseaseApp(QMainWindow):
             scoped_files = list(inputs.get('data_files') or [])
             scoped_files.extend(str(path) for path in (parent_state.get('ai_agent_runtime_input_files') or []) if str(path).strip())
             scoped_files.extend(str(path) for path in (base_record.get('selected_source_files') or []) if str(path).strip())
-            gmt_path = next((path for path in dict.fromkeys(scoped_files)
-                             if str(path).lower().endswith('.gmt') and os.path.isfile(path)), '')
+            gmt_path = self._ai_task_collection_resolve_gmt(question, task_dir, scoped_files)
             source_label = 'GO' if any(term in lower for term in ('go', 'gene ontology', '本体')) else (
                 'Reactome' if 'reactome' in lower else '')
+            if 'biological_process' in lower or 'biological process' in lower:
+                source_label = 'GO_BP'
             enrichment_args = {
                 'file_path': enrichment_input,
                 'method': requested_method,
                 'input_role': 'full_de_result',
                 'gene_set_source': source_label,
+                'resource_requirements': child_state['resource_requirements'],
                 'gene_col': 'gene_name',
                 'significance_col': significance_col,
                 'padj_col': significance_col,
@@ -30446,7 +32281,14 @@ class GeneDiseaseApp(QMainWindow):
                 enrichment_args.update(self._ai_parse_de_filter_args(question, requested_method))
             try:
                 log(f'[{task_id}] Running the requested {requested_method.upper()} pathway-enrichment stage...')
+                if artifact_context is not None:
+                    artifact_context.capture('enrichment_tool_parameters', enrichment_args)
                 enrichment_result = self._ai_tool_run_pathway_enrichment(enrichment_args, child_state, log)
+                enrichment_result = self._ai_apply_resource_version_audits(
+                    'run_pathway_enrichment', enrichment_args, enrichment_result,
+                    child_state, f'{task_id}_enrichment', log=log,
+                )
+                child_state.update(enrichment_result.get('state_updates') or {})
                 enrichment_files = list(enrichment_result.get('files') or [])
                 output_files.extend(enrichment_files)
                 enrichment_succeeded = True
@@ -30479,6 +32321,7 @@ class GeneDiseaseApp(QMainWindow):
                         'outputs': simplified_files,
                     })
             except Exception as exc:
+                (child_state.get('_check_cancelled') or (lambda: None))()
                 unfulfilled_parts.append({
                     'id': f'{task_id}_pathway_enrichment',
                     'goal': 'Run pathway enrichment before optional semantic-similarity simplification',
@@ -30495,28 +32338,8 @@ class GeneDiseaseApp(QMainWindow):
                 result_path = (child_state.get('last_ora_result') or child_state.get('last_gsea_result') or child_state.get('last_enrichment_result') or '')
                 try:
                     result_frame = self._read_ai_agent_table(result_path) if result_path and os.path.isfile(result_path) else None
-                    if result_frame is not None and not result_frame.empty:
-                        cols = {str(c).casefold(): c for c in result_frame.columns}
-                        fdr_col = next((cols[k] for k in ('fdr', 'adjusted p-value', 'adjusted_p_value', 'p.adjust') if k in cols), None)
-                        odds_col = next((cols[k] for k in ('oddsratio', 'odds ratio', 'odds_ratio') if k in cols), None)
-                        term_col = next((cols[k] for k in ('pathway_name', 'term', 'description', 'pathway') if k in cols), None)
-                        target_row = None
-                        if term_col:
-                            generic = {'what', 'which', 'primary', 'cellular', 'mechanism', 'most', 'significantly', 'enriched', 'pathway', 'odds', 'ratio', 'for', 'the', 'genes', 'gene', 'regulation'}
-                            q_words = [w for w in re.findall(r'[a-z0-9]+', lower) if len(w) > 2 and w not in generic]
-                            if q_words:
-                                scores = result_frame[term_col].astype(str).map(lambda value: sum(w in value.casefold() for w in q_words))
-                                if scores.max() > 0:
-                                    target_row = result_frame.loc[scores.idxmax()]
-                        if target_row is None:
-                            sort_col = fdr_col or next((cols[k] for k in ('pval', 'p-value', 'pvalue') if k in cols), None)
-                            target_row = result_frame.sort_values(sort_col, kind='mergesort').iloc[0] if sort_col else result_frame.iloc[0]
-                        if odds_col and any(token in lower for token in ('odds ratio', 'oddsratio')):
-                            answer = f'{float(target_row[odds_col]):.2f}'
-                        elif term_col:
-                            answer = str(target_row[term_col])
-                        else:
-                            answer = ''
+                    if result_frame is not None:
+                        answer = self._ai_task_collection_enrichment_answer(question, result_frame)
                         if answer:
                             final_answer = answer
                             completed_parts.append({
@@ -30545,8 +32368,13 @@ class GeneDiseaseApp(QMainWindow):
         if not completed_parts:
             return None
         fully_answered = bool(final_answer) and not unfulfilled_parts
+        version_audits = (enrichment_result.get('resource_version_audits') or []) if enrichment_succeeded else []
+        version_notices = [
+            str(item.get('notice') or item.get('notice_en') or '')
+            for item in version_audits if item.get('status') != 'matched'
+        ]
         return {
-            'status': 'answered' if fully_answered else 'partially_completed',
+            'status': ('answered_with_assumptions' if version_notices else 'answered') if fully_answered else 'partially_completed',
             'answer': final_answer,
             'method': 'gene2disease_partial_task_pipeline',
             'evidence': f'Completed {len(completed_parts)} supported stage(s); unfinished stages are listed separately.',
@@ -30560,10 +32388,15 @@ class GeneDiseaseApp(QMainWindow):
                 'conditions': inputs.get('conditions'),
                 'test_group': test_group,
                 'control_group': control_group,
+                'enrichment_method': self._ai_requested_enrichment_method(question),
+                'gene_set_file': gmt_path if enrichment_requested and pvalue_file else '',
+                'mapped_enrichment_input': enrichment_input if enrichment_requested and pvalue_file else '',
+                'resource_version_audits': version_audits,
             },
-            'limitations': [str(item.get('reason') or '') for item in unfulfilled_parts if item.get('reason')],
+            'limitations': [str(item.get('reason') or '') for item in unfulfilled_parts if item.get('reason')] + version_notices,
         }
 
+    @_record_detail_tool("solve_task_collection")
     def _ai_tool_solve_task_collection(self, args, state, log):
         import json
         solve_task_collection = _import_task_solver_attr('solve_task_collection')
@@ -30628,9 +32461,14 @@ class GeneDiseaseApp(QMainWindow):
         result = solve_task_collection(
             task_root_arg,
             user_request=user_request,
+            force_recompute=args.get("force_recompute", False),
+            use_cache=args.get("use_cache", True),
             output_dir=output_dir,
-            max_tasks=int(args.get('max_tasks') or 500),
-            max_files_per_task=int(args.get('max_files_per_task') or 2000),
+            task_output_root=os.path.join(task_dir, '07_tasks'),
+            detail_mode='detailed' if _detail_recorder_for(state, self) else args.get('detail_mode', 'auto'),
+            check_cancelled=state.get('_check_cancelled'),
+            max_tasks=int(args.get('max_tasks') or 0),
+            max_files_per_task=int(args.get('max_files_per_task') or 0),
             partial_executor=lambda child_task_dir, base_record: self._ai_execute_task_collection_supported_parts(
                 child_task_dir,
                 base_record,
@@ -30652,9 +32490,14 @@ class GeneDiseaseApp(QMainWindow):
         unsupported = int(result.get('unsupported_count') or 0)
         errors = int(result.get('error_count') or 0)
         total = int(result.get('task_count') or 0)
+        archive_incomplete = int(result.get('archive_incomplete_count') or 0)
         other_outcomes = max(0, total - final_answers - partial - unsupported - errors)
         collection_coverage = result.get('coverage') or {}
         coverage_note = ''
+        archive_note = (
+            f' {archive_incomplete} task archive(s) are incomplete; inspect archive_errors in task_answers.csv.'
+            if archive_incomplete else ' Per-question materials: 07_tasks; browsing index: 02_results/task_index.html.'
+        )
         if not collection_coverage.get('coverage_complete', True):
             coverage_note = (
                 f" Source coverage is incomplete: {collection_coverage.get('processed_task_units', 0)}/"
@@ -30673,7 +32516,7 @@ class GeneDiseaseApp(QMainWindow):
                     'goal': f'Answer task {task_id}',
                     'status': 'completed',
                     'message': str(task.get('answer') or ''),
-                    'outputs': files,
+                    'outputs': list(task.get('output_files') or []),
                 })
             elif task_status == 'no_significant_result':
                 completed_items.append({
@@ -30681,7 +32524,7 @@ class GeneDiseaseApp(QMainWindow):
                     'goal': f'Complete analysis for task {task_id}',
                     'status': 'completed',
                     'message': str(task.get('evidence') or '; '.join(map(str, task.get('limitations') or []))),
-                    'outputs': files,
+                    'outputs': list(task.get('output_files') or []),
                 })
             elif task_status == 'needs_clarification':
                 reason = '; '.join(map(str, task.get('limitations') or []))
@@ -30729,12 +32572,12 @@ class GeneDiseaseApp(QMainWindow):
                     'next_action': 'Provide the missing resource/rule or enable the required workflow, then rerun only this task.',
                 })
         return {
-            'status': 'completed' if (result.get('coverage') or {}).get('coverage_complete', True) else 'partially_completed',
+            'status': 'completed' if (result.get('coverage') or {}).get('coverage_complete', True) and not archive_incomplete else 'partially_completed',
             'message': (
                 f'Solved task collection: {total} total; {final_answers} final answers '
                 f'({answered} direct, {assumed} with recorded assumptions); {unsupported} unsupported; '
                 f'{other_outcomes} other non-answer outcome(s); {partial} partially completed; {errors} error(s). '
-                'See task_answers.csv/xlsx/txt for all remaining per-task statuses.' + coverage_note
+                'See task_answers.csv/xlsx/txt for all remaining per-task statuses.' + coverage_note + archive_note
             ),
             'data': result,
             'files': files,
@@ -30777,6 +32620,7 @@ class GeneDiseaseApp(QMainWindow):
         candidates.sort(key=lambda path: os.path.getmtime(path), reverse=True)
         return candidates[0]
 
+    @_record_detail_tool("inspect_answer_keys_for_solved_tasks")
     def _ai_tool_inspect_answer_keys_for_solved_tasks(self, args, state, log):
         import json
         inspect_answer_keys_for_solved_tasks = _import_task_solver_attr('inspect_answer_keys_for_solved_tasks')
@@ -30826,6 +32670,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("assess_task_feasibility")
     def _ai_tool_assess_task_feasibility(self, args, state):
         import json
         assess_task_feasibility = _import_task_understanding_attr('assess_task_feasibility')
@@ -30855,6 +32700,7 @@ class GeneDiseaseApp(QMainWindow):
             'state_updates': {'last_task_feasibility': result},
         }
 
+    @_record_detail_tool("inspect_table_columns")
     def _ai_tool_inspect_table_columns(self, args, state):
         import json
         is_task_text_path = _import_task_understanding_attr('is_task_text_path')
@@ -31000,6 +32846,96 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    def _ai_tool_query_pathway_results(self, args, state, log):
+        from pathlib import Path
+        from function.pathway_result_query import query_pathway_results
+        args = dict(args or {})
+        args.setdefault('user_request', getattr(self, 'ai_agent_last_question', '') or '')
+        references = args.get('file_paths') or args.get('file_path') or []
+        if isinstance(references, str):
+            references = [references]
+        paths = []
+        for reference in references:
+            resolved = self._resolve_ai_agent_file_arg(reference, state)
+            for value in self._normalize_ai_agent_file_list(resolved):
+                path = Path(value)
+                paths.extend(str(p) for p in path.rglob('*') if p.is_file()) if path.is_dir() else paths.append(str(path))
+        if not paths:
+            raise ValueError('Provide the saved analysis outputs or an explicit previous-step result_files reference.')
+        output_dir = self._ai_unique_output_path(os.path.join(state['task_dir'], 'pathway_query_' + str(args.get('operation', 'result'))))
+        result = query_pathway_results(paths, args, output_dir)
+        log(result['message'])
+        return result
+
+    def _ai_tool_query_result_table(self, args, state, log):
+        import hashlib
+        import json
+        from agent.table_inspection import read_tabular_tables, select_tabular_table
+        from function.result_table_query import query_result_frame
+
+        args = dict(args or {})
+        paths = self._normalize_ai_agent_file_list(self._resolve_ai_agent_file_arg(
+            args.get('file_paths') or args.get('file_path') or 'last_table_file', state))
+        if not paths:
+            raise ValueError('No result table was provided for querying.')
+        files, records, output_paths, failures = [], [], [], []
+        stem = self._safe_ai_filename(args.get('output_basename') or 'table_query_result')
+        for source_index, path in enumerate(paths, 1):
+            try:
+                if any(args.get(k) not in (None, '') for k in ('sheet_name', 'table_name', 'table_index')):
+                    frame, metadata = select_tabular_table(path, **{
+                        k: args.get(k) for k in ('sheet_name', 'table_name', 'table_index')})
+                    tables = [{**metadata, 'dataframe': frame}]
+                else:
+                    tables = read_tabular_tables(path)
+                with open(path, 'rb') as handle:
+                    source_sha256 = hashlib.file_digest(handle, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else hashlib.sha256(handle.read()).hexdigest()
+                for table_index, table in enumerate(tables, 1):
+                    try:
+                        frame = table['dataframe']
+                        queried, audit = query_result_frame(frame, args)
+                        audit.update({'source': path, 'source_sha256': source_sha256,
+                                      'selected_table': {k: v for k, v in table.items() if k != 'dataframe'},
+                                      'query': args, 'scientific_analysis_rerun': False})
+                        base = self._ai_unique_output_path(os.path.join(
+                            state['task_dir'], f'{stem}_{source_index}_{table_index}.csv'))
+                        queried.to_csv(base, index=False, encoding='utf-8-sig', float_format='%.17g')
+                        audit_path = os.path.splitext(base)[0] + '_parameters.json'
+                        with open(audit_path, 'w', encoding='utf-8') as handle:
+                            json.dump(audit, handle, ensure_ascii=False, indent=2, default=str)
+                        txt_path = self._ai_write_readable_record(audit_path, audit, title='Result Table Query Rules')
+                        answer_path = os.path.splitext(base)[0] + '_answer.txt'
+                        display_columns = list(queried.columns) if args.get('columns') else [
+                            c for c in queried if str(c).casefold() in (
+                                'gene_name', 'gene_id', 'gene', 'symbol', 'term', 'pathway',
+                                'log2fc', 'pvalue', 'padj', 'fdr', 'pval', 'nes', 'count')]
+                        display_columns = (display_columns or list(queried.columns))[:12]
+                        preview = queried[display_columns].head(20)
+                        with open(answer_path, 'w', encoding='utf-8') as handle:
+                            handle.write(f'Input rows: {len(frame)}\nMatching rows: {audit["filtered_rows"]}\nReturned rows: {len(queried)}\nFull result: {base}\n\n')
+                            handle.write(preview.to_string(index=False, float_format=lambda v: f'{v:.12g}'))
+                            if len(queried) > 20:
+                                handle.write('\nPreview shows 20 rows; the CSV contains every requested row.')
+                        files.extend([base, audit_path, txt_path, answer_path])
+                        output_paths.append(base)
+                        records.append({'source': path, 'result_file': base, 'audit': audit,
+                                        'preview': preview.fillna('').astype(str).to_dict('records')})
+                        log(f'Queried result table: {len(frame)} input rows -> {audit["filtered_rows"]} matching -> {len(queried)} returned; {base}')
+                    except Exception as exc:
+                        failures.append({'goal': f'Query table {table_index} in {path}', 'status': 'failed', 'reason': str(exc)})
+            except Exception as exc:
+                failures.append({'goal': f'Query result file {path}', 'status': 'failed', 'reason': str(exc)})
+        updates = {'last_table_query_results': output_paths, 'last_table_query_records': records}
+        if len(output_paths) == 1:
+            updates.update({'last_table_query_result': output_paths[0], 'last_table_file': output_paths[0]})
+        preview_text = '\n'.join(
+            f'{record["result_file"]}\n' + pd.DataFrame(record['preview']).to_string(index=False)
+            for record in records[:3])
+        return {'status': 'completed' if records else 'failed',
+                'message': f'Result query saved {len(records)} table(s); {len(failures)} failed table/file(s).\n{preview_text}',
+                'data': records, 'files': files, 'state_updates': updates,
+                'unmet_items': failures}
+
     def _ai_infer_sample_groups(self, columns):
         import re
         groups = {}
@@ -31013,6 +32949,17 @@ class GeneDiseaseApp(QMainWindow):
                 prefix = prefix or 'Sample'
             groups.setdefault(prefix, []).append(col)
         return {group: samples for group, samples in groups.items() if samples}
+
+    def _ai_requested_sample_group_binding(self, args, columns, log):
+        from agent.sample_group_request import bind_requested_sample_groups
+        question = (getattr(self, 'ai_agent_last_question', '') or getattr(self, 'ai_current_question', '')
+                    or args.get('user_request', ''))
+        binding = bind_requested_sample_groups(question, columns)
+        if binding:
+            log('Matched explicitly requested sample groups: ' + ', '.join(
+                f'{name}={count}' for name, count in binding['sample_counts'].items())
+                + f'; contrast={binding["test_group"]} vs {binding["control_group"]}.')
+        return binding
 
     def _ai_expression_matrix_profile(self, df, sample_cols):
         numeric = df[list(sample_cols)].apply(pd.to_numeric, errors='coerce') if sample_cols else pd.DataFrame()
@@ -31054,7 +33001,7 @@ class GeneDiseaseApp(QMainWindow):
                 'data_type': 'raw_count',
                 'is_raw_count': True,
                 'is_log2': False,
-                'test_method': 'deseq2',
+                'test_method': 'deseq2_r',
                 'requires_user_confirmation': False,
                 'confidence': 'high',
                 'stats': stats,
@@ -31122,7 +33069,7 @@ class GeneDiseaseApp(QMainWindow):
             args.get('scale') or args.get('expression_data_type')
         )
         test_method = str(args.get('test_method') or '').strip().lower()
-        if not data_scale and test_method == 'deseq2':
+        if not data_scale and test_method in ('deseq2', 'deseq2_r', 'pydeseq2', 'voom'):
             data_scale = 'raw_count'
 
         if data_scale:
@@ -31132,7 +33079,7 @@ class GeneDiseaseApp(QMainWindow):
                     'data_type': 'raw_count',
                     'is_raw_count': True,
                     'is_log2': False,
-                    'test_method': 'deseq2',
+                    'test_method': 'deseq2_r',
                     'requires_user_confirmation': False,
                     'confidence': 'user_confirmed',
                     'reason': 'User specified that the expression matrix contains raw counts.',
@@ -31186,7 +33133,7 @@ class GeneDiseaseApp(QMainWindow):
                     'data_type': 'raw_count',
                     'is_raw_count': True,
                     'is_log2': False,
-                    'test_method': 'deseq2',
+                    'test_method': 'deseq2_r',
                     'requires_user_confirmation': False,
                     'confidence': 'auto_assumed_after_user_continue',
                     'auto_assumption': True,
@@ -31374,11 +33321,16 @@ class GeneDiseaseApp(QMainWindow):
         return values
 
     def _ai_choose_two_group_test_method(self, df, conditions, control_group, test_group, data_profile, requested_method=None):
+        from agent.deseq2_policy import resolve_deseq2_method
+        from agent.voom_policy import normalize_voom_method
         if requested_method:
-            return str(requested_method).strip(), f'User explicitly requested {requested_method}.'
-
-        if data_profile.get('is_raw_count') or data_profile.get('test_method') == 'deseq2':
-            return 'deseq2', data_profile.get('reason') or 'Raw count expression data should use DESeq2.'
+            resolved = resolve_deseq2_method(normalize_voom_method(requested_method))
+            reason = (f'DESeq2 resolves to {resolved} under the current engine preference.'
+                      if str(requested_method).strip().lower() == 'deseq2'
+                      else f'User explicitly requested {resolved}.')
+            return resolved, reason
+        if data_profile.get('is_raw_count') or data_profile.get('test_method') in ('deseq2', 'deseq2_r', 'pydeseq2'):
+            return resolve_deseq2_method('deseq2'), 'Raw counts use PyDESeq2 by default; an explicit R DESeq2 request selects the R engine.'
         return (
             'limma',
             'Normalized/log-scale two-group expression data uses the feature-wise '
@@ -31387,10 +33339,12 @@ class GeneDiseaseApp(QMainWindow):
         )
 
     def _ai_choose_multi_group_methods(self, df, conditions, data_profile, requested_omnibus=None, requested_posthoc=None):
+        if str(requested_omnibus or '') == 'deseq2_r':
+            raise ValueError('R DESeq2 requires a test_group/control_group contrast. Use deseq2_fit_groups to fit additional groups.')
         if requested_omnibus or requested_posthoc:
             omnibus_method = str(requested_omnibus or 'anova').strip()
             posthoc_method = str(requested_posthoc or 'tukey').strip()
-            if omnibus_method in ('ttest_ind', 'ttest_paired', 'mannwhitneyu', 'wilcoxon', 'deseq2'):
+            if omnibus_method in ('ttest_ind', 'ttest_paired', 'mannwhitneyu', 'wilcoxon', 'deseq2', 'pydeseq2'):
                 omnibus_method = 'anova'
             return omnibus_method, posthoc_method, f'User provided multi-group settings: {omnibus_method} with {posthoc_method}.'
 
@@ -31560,6 +33514,7 @@ class GeneDiseaseApp(QMainWindow):
             filtered['_ai_abs_log2fc'] = pd.to_numeric(filtered[log2fc_col], errors='coerce').abs()
             filtered = filtered[filtered['_ai_abs_log2fc'] >= settings['log2fc_threshold']].copy()
         filtered = filtered.drop(columns=[col for col in ('_ai_downstream_score', '_ai_abs_log2fc') if col in filtered.columns])
+        _detail_materials.filter_genes(getattr(self, '_ai_detail_recorder', None), df, filtered, gene_col=gene_col, effect_col=log2fc_col, significance_col=significance_col, threshold=settings['threshold'], effect_threshold=settings['log2fc_threshold'], label=label)
 
         if gene_col and gene_col in filtered.columns:
             if 'gene_name' not in filtered.columns:
@@ -31737,8 +33692,12 @@ class GeneDiseaseApp(QMainWindow):
                 target_files.append(file_path)
         target_state.update(result.get('state_updates', {}))
 
+    @_record_detail_tool("auto_analyze_dataset")
     def _ai_tool_auto_analyze_dataset(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
+        from agent.voom_policy import normalize_voom_method
+        if args.get('test_method'):
+            args['test_method'] = normalize_voom_method(args['test_method'])
         file_path, df, source_files = self._prepare_ai_agent_table_input(
             args.get('file_path'), state, log,
             sheet_name=args.get('sheet_name'),
@@ -31807,21 +33766,9 @@ class GeneDiseaseApp(QMainWindow):
                     actions.append('generated volcano plot')
                 except Exception as e:
                     log(f'Volcano plot skipped: {e}')
-                try:
-                    pvalue_ridge = self._ai_tool_generate_visualization_plot({
-                        'file_path': file_path,
-                        'plot_type': 'pvalue_ridge',
-                        'export_formats': ['pdf'],
-                        'top_n': args.get('top_n', 20),
-                        'pvalue_threshold': args.get('pvalue_threshold', 0.05),
-                        'log2fc_threshold': args.get('log2fc_threshold', 1.0),
-                        'title': args.get('pvalue_ridge_title', 'Ridge Plot - Differential Expression'),
-                    }, state, log)
-                    self._ai_merge_tool_result(output_files, state_updates, pvalue_ridge)
-                    state.update(pvalue_ridge.get('state_updates', {}))
-                    actions.append('generated p-value ridge plot')
-                except Exception as e:
-                    log(f'P-value ridge plot skipped: {e}')
+                # The supported ridge renderer consumes GSEA Term/NES rows.
+                # Its real enrichment input is rendered below; a raw DE table
+                # must not create a spurious failed "required" deliverable.
 
             downstream_df, downstream_file_path, downstream_params_path, downstream_filter_info = self._ai_prepare_downstream_de_file(
                 df,
@@ -32130,6 +34077,12 @@ class GeneDiseaseApp(QMainWindow):
         if not has_primary_analysis:
             if len(numeric_cols) >= 2:
                 provided_conditions = self._ai_parse_conditions_arg(args.get('conditions'))
+                group_binding = None if provided_conditions else self._ai_requested_sample_group_binding(args, numeric_cols, log)
+                if group_binding:
+                    provided_conditions = group_binding['conditions']
+                    args = dict(args, sample_group_binding=group_binding)
+                    args.setdefault('test_group', group_binding['test_group'])
+                    args.setdefault('control_group', group_binding['control_group'])
                 sample_groups = provided_conditions or self._ai_infer_sample_groups(numeric_cols)
                 groups_with_samples = [samples for samples in sample_groups.values() if samples]
                 if len(groups_with_samples) < 2:
@@ -32173,6 +34126,8 @@ class GeneDiseaseApp(QMainWindow):
                         }
                         plot_conditions = inferred_conditions
                         control_group, test_group = self._ai_choose_condition_contrast(inferred_conditions)
+                        control_group = args.get('control_group') or control_group
+                        test_group = args.get('test_group') or test_group
                         expression_profile = self._ai_expression_matrix_profile(
                             df,
                             [sample for samples in inferred_conditions.values() for sample in samples]
@@ -32193,11 +34148,24 @@ class GeneDiseaseApp(QMainWindow):
                             'conditions': inferred_conditions,
                             'is_log2': args.get('is_log2', expression_profile['is_log2']),
                             'data_profile': expression_profile,
+                            'sample_group_binding': args.get('sample_group_binding'),
                             'xlsx_row_limit': args.get('xlsx_row_limit', 12000),
                         }
+                        from agent.voom_policy import normalize_voom_method
+                        from agent.voom_analysis import VOOM_DEFAULTS
+                        for key in (
+                            'rscript_path', 'deseq2_alpha', 'deseq2_engine', 'data_scale', 'run_pca', 'pca_required',
+                            'metadata_file', 'metadata_sample_col', 'metadata_group_col',
+                            'continuous_covariates', 'categorical_covariates', 'standardize_covariates',
+                            'batch_info', 'batch_correction_method', 'p_adjust_method',
+                            'metadata_strata_col', 'combine_method', 'lfc_shrinkage', 'export_model_statistics',
+                            *VOOM_DEFAULTS,
+                        ):
+                            if key in args:
+                                pvalue_args[key] = args[key]
                         if 'write_xlsx' in args:
                             pvalue_args['write_xlsx'] = args.get('write_xlsx')
-                        if len(inferred_conditions) > 2:
+                        if len(inferred_conditions) > 2 and normalize_voom_method(args.get('test_method')) != 'voom':
                             omnibus_method, posthoc_method, method_reason = self._ai_choose_multi_group_methods(
                                 df,
                                 inferred_conditions,
@@ -32241,6 +34209,8 @@ class GeneDiseaseApp(QMainWindow):
                         }, state, log)
                         self._ai_merge_tool_result(output_files, state_updates, pvalue)
                         state.update(pvalue.get('state_updates', {}))
+                        if pvalue.get('needs_user_input'):
+                            return {**pvalue, 'files': output_files, 'state_updates': state_updates}
                         if len(inferred_conditions) > 2:
                             actions.append(f'calculated multi-group p-values from inferred groups: {", ".join(inferred_conditions.keys())}')
                             if self._ai_auto_downstream_enabled(args, default=False):
@@ -32266,6 +34236,9 @@ class GeneDiseaseApp(QMainWindow):
                                 actions.append('saved p-value results first; downstream enrichment and annotation are left for the next requested step')
                         else:
                             actions.append(f'calculated p-values from inferred groups: {test_group} vs {control_group} using {pvalue_args["test_method"]}')
+                            if args.get('_return_after_differential'):
+                                return {'message': 'Differential analysis completed; the dependent query will extract the requested ranking.',
+                                        'files': output_files, 'state_updates': state_updates}
                             try:
                                 volcano = self._ai_tool_generate_visualization_plot({
                                     'file_path': 'last_pvalue_result',
@@ -32315,17 +34288,34 @@ class GeneDiseaseApp(QMainWindow):
                         state.update(heatmap.get('state_updates', {}))
                         actions.append('generated expression heatmap from inferred sample groups')
                     first_gene = self._ai_pick_representative_gene_from_pvalue(state.get('last_pvalue_result')) or str(df.iloc[0, 0])
-                    for plot_type in ('box', 'violin'):
-                        plot = self._ai_tool_generate_visualization_plot({
-                            'file_path': file_path,
-                            'plot_type': plot_type,
-                            'export_formats': ['pdf'],
-                            'gene': first_gene,
-                            'conditions': plot_conditions,
-                        }, state, log)
-                        self._ai_merge_tool_result(output_files, state_updates, plot)
-                        state.update(plot.get('state_updates', {}))
-                        actions.append(f'generated {plot_type} plot for {first_gene}')
+                    plot_genes = [first_gene]
+                    if args.get('top_gene_count') and state.get('last_pvalue_result'):
+                        de_table = self._read_ai_agent_table(state['last_pvalue_result'])
+                        de_gene_col = self._ai_find_column(de_table, ['gene_name', 'gene', 'symbol'], de_table.columns[0])
+                        effects = pd.to_numeric(de_table['log2fc'], errors='coerce')
+                        adjusted = pd.to_numeric(de_table['padj'], errors='coerce')
+                        eligible = de_table.loc[(adjusted < float(args.get('padj_threshold', 0.05))) &
+                                                (effects.abs() > float(args.get('log2fc_threshold', 1.0)))].copy()
+                        eligible['log2fc'] = pd.to_numeric(eligible['log2fc'], errors='coerce')
+                        selected = eligible.sort_values('log2fc', ascending=False, kind='stable').head(int(args['top_gene_count']))
+                        selected_path = os.path.join(state['task_dir'], 'top_genes_by_log2fc.csv')
+                        selected[[de_gene_col, 'log2fc', 'padj']].to_csv(selected_path, index=False, encoding='utf-8-sig')
+                        output_files.append(selected_path)
+                        plot_genes = selected[de_gene_col].astype(str).tolist()
+                        actions.append(f'selected {len(plot_genes)} significant genes by descending signed log2FC for box/violin plots')
+                    for gene in list(dict.fromkeys([first_gene] + plot_genes)):
+                        for plot_type in ('box', 'violin'):
+                            plot = self._ai_tool_generate_visualization_plot({
+                                'file_path': file_path,
+                                'plot_type': plot_type,
+                                'output_basename': f'{plot_type}_{gene}' if args.get('top_gene_count') and gene != first_gene else plot_type,
+                                'export_formats': ['pdf'],
+                                'gene': gene,
+                                'conditions': plot_conditions,
+                            }, state, log)
+                            self._ai_merge_tool_result(output_files, state_updates, plot)
+                            state.update(plot.get('state_updates', {}))
+                            actions.append(f'generated {plot_type} plot for {gene}')
                 except Exception as e:
                     log(f'Expression visualization skipped: {e}')
 
@@ -32356,6 +34346,7 @@ class GeneDiseaseApp(QMainWindow):
             'state_updates': state_updates,
         }
 
+    @_record_detail_tool("run_rna_protein_spearman")
     def _ai_tool_run_rna_protein_spearman(self, args, state, log):
         import json
 
@@ -32487,6 +34478,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_operation("expression_pca")
     def _ai_generate_expression_pca(
             self, data, conditions, sample_order, args, state, log,
             *, input_file='', data_scale='', is_log2=None, dataset_label=''):
@@ -32550,6 +34542,10 @@ class GeneDiseaseApp(QMainWindow):
             feature_zscore=True,
             max_missing_fraction=max_missing_fraction,
         )
+        detail_recorder = _detail_recorder_for(state, self)
+        if detail_recorder:
+            detail_recorder.table('pca_actual_prepared_matrix', matrix, role='model_input', index=True)
+            detail_recorder.parameters(detail_recorder.current, {'resolved_transform': transform, 'max_missing_fraction': max_missing_fraction, 'preparation': prep_audit})
         scores, score_audit = calculate_pca_scores(
             matrix,
             sample_metadata=metadata,
@@ -32620,6 +34616,7 @@ class GeneDiseaseApp(QMainWindow):
             'audit': audit,
         }
 
+    @_record_detail_tool("run_joint_pca_analysis")
     def _ai_tool_run_joint_pca_analysis(self, args, state, log):
         """Calculate one PCA coordinate system across independent datasets."""
         import json
@@ -32815,10 +34812,31 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("run_pvalue_analysis")
     def _ai_tool_run_pvalue_analysis(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
+        from agent.deseq2_policy import resolve_deseq2_method
+        from agent.voom_policy import normalize_voom_method
+        from agent.sample_group_request import resolve_condition_group
+
+        condition_group_resolution = {}
+
+        def _resolve_condition_group(value, condition_map, parameter):
+            actual = resolve_condition_group(value, condition_map)
+            if actual != value:
+                condition_group_resolution[parameter] = {'requested': value, 'actual': actual}
+                log(f'Matched condition group: {parameter}={value!r} -> {actual!r}')
+            return actual
+
+        if args.get('test_method'):
+            args['test_method'] = resolve_deseq2_method(normalize_voom_method(args['test_method']))
+        elif args.get('deseq2_fit_groups'):
+            args['test_method'] = ('deseq2_r' if args.get('deseq2_engine') == 'r'
+                                   else resolve_deseq2_method('deseq2'))
+        voom_root_dir = os.path.join(state['task_dir'], '02_results', 'voom')
         output_subdir = str(args.get('output_subdir') or '').strip()
         if output_subdir:
+            voom_root_dir = os.path.join(voom_root_dir, self._safe_ai_filename(output_subdir))
             state = dict(state)
             state['task_dir'] = os.path.join(
                 state['task_dir'], self._safe_ai_filename(output_subdir)
@@ -32929,6 +34947,12 @@ class GeneDiseaseApp(QMainWindow):
                 (not isinstance(conditions, dict) or len(conditions) < 2)
                 and requested_test_group and requested_control_group
             ):
+                requested_test_group = _resolve_condition_group(
+                    requested_test_group, metadata_conditions, 'test_group'
+                )
+                requested_control_group = _resolve_condition_group(
+                    requested_control_group, metadata_conditions, 'control_group'
+                )
                 missing_requested_groups = [
                     group for group in (requested_control_group, requested_test_group)
                     if group not in metadata_conditions
@@ -32985,8 +35009,8 @@ class GeneDiseaseApp(QMainWindow):
         deseq2_fit_conditions = None
         if deseq2_fit_groups:
             requested_method = str(args.get('test_method') or '').strip().lower()
-            if requested_method != 'deseq2':
-                raise ValueError('deseq2_fit_groups is only valid when test_method="deseq2".')
+            if requested_method not in ('pydeseq2', 'deseq2_r'):
+                raise ValueError('deseq2_fit_groups requires test_method="pydeseq2" or "deseq2_r".')
             fit_source = metadata_conditions or conditions
             missing_fit_groups = [group for group in deseq2_fit_groups if group not in fit_source]
             if missing_fit_groups:
@@ -33022,8 +35046,14 @@ class GeneDiseaseApp(QMainWindow):
                 preflight_files = list(output_files)
                 numeric_cols = profile.get('columns', {}).get('sample_like_cols') or []
                 inferred_groups = self._ai_infer_sample_groups(numeric_cols)
+                group_binding = self._ai_requested_sample_group_binding(args, numeric_cols, log)
+                if group_binding:
+                    inferred_groups = group_binding['conditions']
+                    args = dict(args, sample_group_binding=group_binding)
+                    args.setdefault('test_group', group_binding['test_group'])
+                    args.setdefault('control_group', group_binding['control_group'])
                 groups_with_samples = [samples for samples in inferred_groups.values() if samples]
-                if len(groups_with_samples) >= 2 and (len(source_files) > 1 or self._ai_bool(args.get('allow_inferred_groups'), False)):
+                if len(groups_with_samples) >= 2 and (group_binding or len(source_files) > 1 or self._ai_bool(args.get('allow_inferred_groups'), False)):
                     conditions = inferred_groups
                     args = dict(args)
                     args['conditions'] = conditions
@@ -33059,6 +35089,12 @@ class GeneDiseaseApp(QMainWindow):
             data = data.rename(columns={first_col: 'GeneID'})
 
         condition_names = list(conditions.keys())
+        # The model may format a label as "Tumor" while column-prefix inference
+        # or metadata defines "tumor". Bind references to actual keys before
+        # selecting methods, building the design, or interpreting the contrast.
+        for parameter in ('test_group', 'treatment_group', 'control_group', 'ref_group', 'reference_group'):
+            if args.get(parameter):
+                args[parameter] = _resolve_condition_group(args[parameter], conditions, parameter)
         model_scope_conditions = deseq2_fit_conditions or conditions
         all_samples = [sample for samples in model_scope_conditions.values() for sample in samples]
         missing_samples = [sample for sample in all_samples if sample not in data.columns]
@@ -33066,7 +35102,7 @@ class GeneDiseaseApp(QMainWindow):
             raise ValueError(f'Samples missing from expression matrix: {missing_samples}')
         data_profile = args.get('data_profile') if isinstance(args.get('data_profile'), dict) else self._ai_expression_matrix_profile(data, all_samples)
         data_profile = self._ai_apply_user_expression_profile(data_profile, args)
-        explicit_scale = any(key in args for key in ('data_scale', 'expression_scale', 'scale', 'expression_data_type', 'is_log2')) or str(args.get('test_method') or '').strip().lower() == 'deseq2'
+        explicit_scale = any(key in args for key in ('data_scale', 'expression_scale', 'scale', 'expression_data_type', 'is_log2')) or str(args.get('test_method') or '').strip().lower() in ('pydeseq2', 'deseq2_r', 'voom')
         if data_profile.get('requires_user_confirmation') and not explicit_scale:
             message = self._ai_expression_confirmation_message(data_profile, conditions)
             log(message)
@@ -33093,7 +35129,10 @@ class GeneDiseaseApp(QMainWindow):
             'standardize_covariates': bool(standardize_covariates),
         }
 
-        if len(condition_names) > 2:
+        if args.get('test_method') == 'voom' and len(condition_names) > 2:
+            if not (args.get('test_group') and args.get('control_group')):
+                raise ValueError('Multi-group voom requires explicit test_group and control_group; all supplied groups are included in the fitted design.')
+        if len(condition_names) > 2 and args.get('test_method') != 'voom':
             import json
             task_dir = state['task_dir']
             requested_omnibus = args.get('omnibus_method') or args.get('test_method')
@@ -33190,6 +35229,8 @@ class GeneDiseaseApp(QMainWindow):
                         categorical_covariates=categorical_covariates,
                         covariate_sample_column=metadata_sample_col,
                         standardize_covariates=standardize_covariates,
+                        deseq2_engine='r' if args.get('deseq2_engine') == 'r' or args.get('test_method') == 'deseq2_r' else 'pydeseq2',
+                        rscript_path=args.get('rscript_path'),
                     )
                     if isinstance(current, tuple):
                         current = current[0]
@@ -33259,6 +35300,8 @@ class GeneDiseaseApp(QMainWindow):
                     categorical_covariates=categorical_covariates,
                     covariate_sample_column=metadata_sample_col,
                     standardize_covariates=standardize_covariates,
+                    deseq2_engine='r' if args.get('deseq2_engine') == 'r' or args.get('test_method') == 'deseq2_r' else 'pydeseq2',
+                    rscript_path=args.get('rscript_path'),
                 )
             if isinstance(results_df, tuple):
                 results_df = results_df[0]
@@ -33279,6 +35322,7 @@ class GeneDiseaseApp(QMainWindow):
                 **covariate_record,
                 'detected_profile': data_profile,
                 'analysis_mode': 'multi_group',
+                'condition_group_resolution': condition_group_resolution,
                 'data_scale': data_scale_record,
                 'omnibus_method': test_method,
                 'posthoc_method': posthoc_method,
@@ -33305,9 +35349,15 @@ class GeneDiseaseApp(QMainWindow):
                 'pca_export_formats': args.get('pca_export_formats') or ['png', 'pdf', 'svg'],
                 'pca_dpi': int(args.get('pca_dpi', 300)),
             }
+            normalization_source = next(iter(strata_results.values())) if strata_col else results_df
+            for column in ('count_normalization_engine', 'deseq2_engine_version', 'deseq2_r_version'):
+                if column in normalization_source and len(normalization_source):
+                    value = normalization_source[column].iloc[0]
+                    parameter_record[column] = value.item() if isinstance(value, np.generic) else value
             with open(params_path, 'w', encoding='utf-8') as f:
                 json.dump(parameter_record, f, ensure_ascii=False, indent=2)
             params_txt = self._ai_write_readable_record(params_path, parameter_record, title='P-value Analysis Parameters')
+            _detail_materials.differential(_detail_recorder_for(state, self), data, save_df, parameter_record)
             output_files = [params_path, params_txt, csv_path] + stratified_output_files
             output_files = list(preflight_files) + [path for path in output_files if path not in preflight_files]
             if write_xlsx:
@@ -33385,12 +35435,14 @@ class GeneDiseaseApp(QMainWindow):
 
         test_group = args.get('test_group') or args.get('treatment_group')
         control_group = args.get('control_group') or args.get('ref_group') or args.get('reference_group')
-        if not test_group:
-            test_group = condition_names[1]
-        if not control_group:
-            control_group = condition_names[0]
-        if test_group not in conditions or control_group not in conditions:
-            raise ValueError('test_group and control_group must match condition names.')
+        if not test_group and not control_group:
+            control_group, test_group = self._ai_choose_condition_contrast(conditions)
+        elif not test_group:
+            test_group = next(name for name in condition_names if name != control_group)
+        elif not control_group:
+            control_group = next(name for name in condition_names if name != test_group)
+        if test_group == control_group:
+            raise ValueError('test_group and control_group must refer to distinct condition groups.')
 
         test_method, method_selection_reason = self._ai_choose_two_group_test_method(
             data,
@@ -33411,16 +35463,20 @@ class GeneDiseaseApp(QMainWindow):
                 'state_updates': {'last_table_file': file_path, 'last_input_files': source_files},
                 'needs_user_input': True,
             }
+        if test_method == 'deseq2_r' and not data_profile.get('is_raw_count'):
+            raise ValueError('R DESeq2 requires raw integer counts; normalized/log2 expression data are not accepted.')
+        if test_method == 'voom' and (not data_profile.get('is_raw_count') or self._ai_bool(args.get('is_log2'), False)):
+            raise ValueError('voom requires raw counts; normalized, TPM/FPKM/CPM, and log2 expression data are not accepted.')
         requested_lfc_shrinkage = str(
             args.get('lfc_shrinkage', 'none') or 'none'
         ).strip().lower().replace('-', '_')
         if (
             requested_lfc_shrinkage == 'pydeseq2_adaptive_map'
-            and test_method != 'deseq2'
+            and test_method != 'pydeseq2'
         ):
             raise ValueError(
                 'lfc_shrinkage="pydeseq2_adaptive_map" requires '
-                'test_method="deseq2" on raw count data.'
+                'test_method="pydeseq2" on raw count data.'
             )
         if (
             requested_lfc_shrinkage
@@ -33431,7 +35487,11 @@ class GeneDiseaseApp(QMainWindow):
                 'lfc_shrinkage="limma_predfcm_style" requires '
                 'test_method="limma" on normalized/log2 data.'
             )
-        if test_method == 'limma':
+        if test_method == 'voom':
+            if requested_lfc_shrinkage != 'none':
+                raise ValueError('voom currently supports lfc_shrinkage="none" only; eBayes moderates variances, not log2 fold changes.')
+            lfc_shrinkage = 'none'
+        elif test_method == 'limma':
             try:
                 from function.limma_shrinkage import normalize_limma_lfc_shrinkage
             except ImportError:
@@ -33461,6 +35521,10 @@ class GeneDiseaseApp(QMainWindow):
         log(f'Method selection: {method_selection_reason}')
         adjustment_method = str(args.get('p_adjust_method') or 'BH').strip().upper()
 
+        voom_runs = {}
+        voom_output_files = []
+
+        @_record_detail_computation(_detail_recorder_for(state, self), "fit_differential_model")
         def _run_two_group_once(
             current_conditions,
             current_batch_info,
@@ -33469,7 +35533,31 @@ class GeneDiseaseApp(QMainWindow):
             model_cache_suffix='',
         ):
             current_contrast = ['condition', test_group, control_group]
-            if test_method == 'deseq2':
+            detail_recorder = _detail_recorder_for(state, self)
+            if detail_recorder:
+                selected_samples = list(dict.fromkeys(sample for samples in (current_fit_conditions or current_conditions).values() for sample in samples))
+                detail_recorder.table('model_source_matrix', data[['GeneID'] + selected_samples], role='model_input')
+                detail_recorder.table('model_sample_groups', pd.DataFrame([{'sample': sample, 'group': group} for group, samples in (current_fit_conditions or current_conditions).items() for sample in samples]), role='sample_groups')
+                detail_recorder.parameters(detail_recorder.current, {'test_method': test_method, 'contrast': current_contrast, 'is_log2': is_log2, 'batch_correction_method': batch_correction_method, 'continuous_covariates': continuous_covariates, 'categorical_covariates': categorical_covariates, 'lfc_shrinkage': lfc_shrinkage})
+            if test_method == 'voom':
+                from agent.voom_analysis import run_voom_analysis
+                import hashlib
+                scope = ('stratum_' + hashlib.sha256(model_cache_suffix.encode('utf-8')).hexdigest()[:12]) if model_cache_suffix else 'full'
+                result = run_voom_analysis(
+                    data, current_conditions, test_group, control_group, args=args,
+                    batch_info=current_batch_info, metadata=metadata_df,
+                    metadata_sample_col=metadata_sample_col,
+                    continuous_covariates=continuous_covariates,
+                    categorical_covariates=categorical_covariates,
+                    standardize_covariates=standardize_covariates,
+                    p_adjust_method=current_adjustment,
+                    diagnostics_dir=os.path.join(voom_root_dir, scope),
+                )
+                voom_runs[model_cache_suffix or 'full'] = result.attrs['voom_runtime']
+                voom_output_files.extend(result.attrs['voom_files'])
+                log('Native R limma-voom completed: ' + str(result.attrs['voom_runtime']['tested_features']) + ' features tested with observation weights.')
+                return result
+            if test_method in ('pydeseq2', 'deseq2_r'):
                 fit_conditions = current_fit_conditions or current_conditions
                 joint_model_id = str(args.get('deseq2_joint_model_id') or '').strip()
                 if not joint_model_id and len(fit_conditions) > 2:
@@ -33495,6 +35583,9 @@ class GeneDiseaseApp(QMainWindow):
                     lfc_shrinkage=lfc_shrinkage,
                     lfc_shrinkage_adapt=lfc_shrinkage_adapt,
                     lfc_shrinkage_coefficient=lfc_shrinkage_coefficient,
+                    deseq2_engine='r' if test_method == 'deseq2_r' else 'pydeseq2',
+                    rscript_path=args.get('rscript_path'),
+                    deseq2_alpha=float(args.get('deseq2_alpha', 0.05)),
                 )
             worker = PValueCalculationWorker(
                 data,
@@ -33515,6 +35606,9 @@ class GeneDiseaseApp(QMainWindow):
                 lfc_shrinkage_adapt=lfc_shrinkage_adapt,
                 parent=None,
             )
+            worker.detail_enabled = _detail_recorder_for(state, self) is not None
+            if worker.detail_enabled:
+                worker.progress_signal.connect(log)
             if test_method == 'limma':
                 errors = []
                 worker.error_signal.connect(errors.append)
@@ -33589,6 +35683,9 @@ class GeneDiseaseApp(QMainWindow):
                     current_fit_conditions=stratum_fit_conditions,
                     model_cache_suffix=str(stratum),
                 )
+                if _detail_recorder_for(state, self):
+                    # Per-stratum diagnostics have already been exported by the fit wrapper.
+                    current.attrs.pop('detail_materials', None)
                 current = self._ai_prepare_pvalue_output_df(current)
                 label = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(stratum)).strip('_') or 'stratum'
                 current_path = os.path.join(task_dir, f'pvalue_result_{label}.csv')
@@ -33607,7 +35704,7 @@ class GeneDiseaseApp(QMainWindow):
             results_df['padj'] = results_df['fisher_padj']
             if 'mean_log2fc' in results_df.columns:
                 results_df['log2fc'] = results_df['mean_log2fc']
-            if test_method in ('deseq2', 'limma'):
+            if test_method in ('pydeseq2', 'deseq2_r', 'limma'):
                 def _mean_agent_stratum_effect(column):
                     series = []
                     for label, table in strata_results.items():
@@ -33656,28 +35753,34 @@ class GeneDiseaseApp(QMainWindow):
                 )
                 results_df['lfc_shrinkage_coefficient'] = '|'.join(coefficients)
                 results_df['lfc_shrinkage_adapt'] = bool(
-                    test_method == 'deseq2'
+                    test_method == 'pydeseq2'
                     and lfc_shrinkage != 'none'
                     and lfc_shrinkage_adapt
                 )
                 results_df['pvalue_source'] = (
                     'Fisher combination of unshrunk per-stratum PyDESeq2 Wald p-values'
-                    if test_method == 'deseq2'
+                    if test_method == 'pydeseq2'
                     else 'Fisher combination of per-stratum limma-style moderated t-test p-values'
                 )
                 results_df['log2fc_source'] = (
                     (
                         'mean per-stratum PyDESeq2 adaptive MAP log2FoldChange'
-                        if test_method == 'deseq2'
+                        if test_method == 'pydeseq2'
                         else 'mean per-stratum limma predFCm-style Gaussian EB posterior mean'
                     )
                     if lfc_shrinkage != 'none'
                     else (
                         'mean per-stratum unshrunk PyDESeq2 Wald GLM coefficient'
-                        if test_method == 'deseq2'
+                        if test_method == 'pydeseq2'
                         else 'mean per-stratum unshrunk limma-style OLS coefficient'
                     )
                 )
+            if test_method == 'deseq2_r':
+                results_df['pvalue_source'] = 'Fisher combination of per-stratum R DESeq2 Wald p-values'
+                results_df['log2fc_source'] = 'mean per-stratum R DESeq2 Wald GLM coefficient'
+            if test_method == 'voom':
+                results_df['pvalue_source'] = 'Fisher combination of per-stratum R limma-voom moderated t-test p-values'
+                results_df['log2fc_source'] = 'mean per-stratum R limma-voom weighted coefficient'
             results_df['analysis_method'] = f'{test_method}_fisher'
         else:
             results_df = _run_two_group_once(
@@ -33760,10 +35863,13 @@ class GeneDiseaseApp(QMainWindow):
             **covariate_record,
             'detected_profile': data_profile,
             'analysis_mode': 'two_group',
+            'sample_group_binding': args.get('sample_group_binding'),
+            'condition_group_resolution': condition_group_resolution,
             'data_scale': data_scale_record,
             'test_group': test_group,
             'control_group': control_group,
             'test_method': test_method,
+            'analysis_engine': 'r_deseq2' if test_method == 'deseq2_r' else test_method,
             'method_selection_reason': method_selection_reason,
             'contrast': contrast,
             'is_log2': is_log2,
@@ -33777,7 +35883,7 @@ class GeneDiseaseApp(QMainWindow):
             'deseq2_fit_groups': list(deseq2_fit_groups),
             'deseq2_fit_group_count': deseq2_fit_group_count,
             'deseq2_joint_model_id': args.get('deseq2_joint_model_id'),
-            'deseq2_joint_fit': bool(test_method == 'deseq2' and deseq2_fit_conditions),
+            'deseq2_joint_fit': bool(test_method in ('pydeseq2', 'deseq2_r') and deseq2_fit_conditions),
             'deseq2_model_cache_status': deseq2_model_cache_status,
             'lfc_shrinkage_requested': actual_shrinkage_requested,
             'lfc_shrinkage_method': actual_shrinkage_method,
@@ -33787,7 +35893,7 @@ class GeneDiseaseApp(QMainWindow):
             'lfc_shrinkage_failure_count': shrinkage_summary['failure_count'],
             'lfc_shrinkage_not_estimable_count': shrinkage_summary['not_estimable_count'],
             'lfc_shrinkage_adapt': bool(
-                test_method == 'deseq2'
+                test_method == 'pydeseq2'
                 and actual_shrinkage_method != 'none'
                 and lfc_shrinkage_adapt
             ),
@@ -33797,13 +35903,13 @@ class GeneDiseaseApp(QMainWindow):
             'lfc_shrinkage_inference_policy': (
                 (
                     'moderated t statistic, pvalue, and padj remain from the unshrunk fit'
-                    if test_method == 'limma'
+                    if test_method in ('limma', 'voom')
                     else 'Wald statistic, pvalue, and padj remain from the unshrunk fit'
                 )
             ),
             'deseq2_model_reuse': (
                 'one fitted model per stratum is reused across contrast calls with the same joint model id'
-                if test_method == 'deseq2' and deseq2_fit_conditions
+                if test_method in ('pydeseq2', 'deseq2_r') and deseq2_fit_conditions
                 else 'not requested'
             ),
             'xlsx_written': write_xlsx,
@@ -33825,6 +35931,25 @@ class GeneDiseaseApp(QMainWindow):
             'pca_export_formats': args.get('pca_export_formats') or ['png', 'pdf', 'svg'],
             'pca_dpi': int(args.get('pca_dpi', 300)),
         }
+        if test_method == 'deseq2_r':
+            runtime_source = next(iter(strata_results.values())) if strata_col else results_df
+            parameter_record['analysis_engine'] = 'r_deseq2'
+            for key in ('engine_version', 'r_version', 'rscript_path', 'independent_filtering', 'alpha'):
+                column = 'deseq2_' + key
+                if column in runtime_source and len(runtime_source):
+                    value = runtime_source[column].iloc[0]
+                    parameter_record[column] = value.item() if isinstance(value, np.generic) else value
+        if test_method == 'voom':
+            parameter_record.update({
+                'analysis_engine': 'r_limma_voom',
+                'analysis_mode': 'multi_group_contrast' if len(conditions) > 2 else 'two_group',
+                'voom_runtime_by_scope': voom_runs,
+                'voom_observation_weights_used': True,
+                'voom_diagnostics_files': voom_output_files,
+                'missing_value_policy': 'reject',
+                'lfc_shrinkage_effect_policy': 'unshrunk weighted linear-model coefficient',
+                'lfc_shrinkage_inference_policy': 'native R limma eBayes moderated t-test using voom observation weights',
+            })
         if test_method == 'limma':
             fit_status_counts = {}
             if 'fit_status' in audit_save_df.columns:
@@ -33854,7 +35979,8 @@ class GeneDiseaseApp(QMainWindow):
         with open(params_path, 'w', encoding='utf-8') as f:
             json.dump(parameter_record, f, ensure_ascii=False, indent=2)
         params_txt = self._ai_write_readable_record(params_path, parameter_record, title='P-value Analysis Parameters')
-        output_files = [params_path, params_txt, csv_path] + stratified_output_files
+        _detail_materials.differential(_detail_recorder_for(state, self), data, audit_save_df, parameter_record, diagnostics=results_df.attrs.get('detail_materials'))
+        output_files = [params_path, params_txt, csv_path] + stratified_output_files + voom_output_files
         if export_model_statistics:
             output_files.append(model_statistics_path)
         output_files = list(preflight_files) + [path for path in output_files if path not in preflight_files]
@@ -33934,6 +36060,7 @@ class GeneDiseaseApp(QMainWindow):
             result['unmet_items'] = pca_unmet
         return result
 
+    @_record_detail_tool("run_gene_os_survival")
     def _ai_tool_run_gene_os_survival(self, args, state, log):
         """Run the built-in median-split gene-wise OS log-rank workflow."""
 
@@ -34126,6 +36253,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("run_gene_cox_analysis")
     def _ai_tool_run_gene_cox_analysis(self, args, state, log):
         """Run censoring-aware gene-wise univariable/multivariable Cox PH."""
 
@@ -34396,6 +36524,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("run_robust_rank_aggregation")
     def _ai_tool_run_robust_rank_aggregation(self, args, state, log):
         """Aggregate ranked evidence with the standard unweighted RRA method."""
 
@@ -34659,6 +36788,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("combine_differential_pvalues")
     def _ai_tool_combine_differential_pvalues(self, args, state, log):
         """Fisher-combine raw p-values from already computed result tables."""
 
@@ -35084,6 +37214,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("meta_analyze_differential_results")
     def _ai_tool_meta_analyze_differential_results(self, args, state, log):
         """Meta-analyze same-omics differential effects from independent datasets."""
 
@@ -35859,6 +37990,7 @@ class GeneDiseaseApp(QMainWindow):
         image_files = list(dict.fromkeys(image_files))
         return generated_files, image_files, manifest_path, failures
 
+    @_record_detail_tool("integrate_multiomics_results")
     def _ai_tool_integrate_multiomics_results(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
         raw_files = (
@@ -36663,6 +38795,7 @@ class GeneDiseaseApp(QMainWindow):
             'gmt_file': gmt_file,
         }
 
+    @_record_detail_tool("query_reactome")
     def _ai_tool_query_reactome(self, args, state, log):
         import json
 
@@ -36875,6 +39008,7 @@ class GeneDiseaseApp(QMainWindow):
             'state_updates': state_updates,
         }
 
+    @_record_detail_tool("read_text_files")
     def _ai_tool_read_text_files(self, args, state):
         import json
         read_text_files = _import_task_understanding_attr('read_text_files')
@@ -37013,6 +39147,7 @@ class GeneDiseaseApp(QMainWindow):
             'state_updates': state_updates,
         }
 
+    @_record_detail_tool("query_gene_list")
     def _ai_tool_query_gene_list(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
         task_dir = state['task_dir']
@@ -37171,6 +39306,7 @@ class GeneDiseaseApp(QMainWindow):
             'state_updates': state_updates,
         }
 
+    @_record_detail_tool("search_single_gene")
     def _ai_tool_search_single_gene(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
         gene = args.get('gene') or args.get('gene_name')
@@ -37290,6 +39426,7 @@ class GeneDiseaseApp(QMainWindow):
             data['score'] = 1.0
         return data
 
+    @_record_detail_tool("compose_figure_panels")
     def _ai_tool_compose_figure_panels(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
         task_dir = state['task_dir']
@@ -37651,7 +39788,7 @@ class GeneDiseaseApp(QMainWindow):
             )
 
         task_dir = state.get('task_dir') or self._create_ai_agent_task_dir()
-        safe_plot = self._safe_ai_filename(plot_type)
+        safe_plot = self._safe_ai_filename(args.get('output_basename') or plot_type)
         wide_path = os.path.join(task_dir, f'{safe_plot}_set_input.csv')
         members_path = os.path.join(task_dir, f'{safe_plot}_set_members.csv')
         audit_path = os.path.join(task_dir, f'{safe_plot}_set_filter_audit.csv')
@@ -37707,6 +39844,116 @@ class GeneDiseaseApp(QMainWindow):
             'audits': audit_rows,
         }
 
+    def _ai_plot_table_reference(self, value, state, plot_type, log):
+        if not isinstance(value, str) or not value.strip().upper().startswith('STEP_RESULT:'):
+            return value
+        parts = value.strip().split(':', 2)
+        if len(parts) != 3 or parts[2] != 'result_files':
+            return value
+        step_state = (state.get('_step_state_updates') or {}).get(parts[1]) or {}
+        enrichment_plots = {'bubble', 'bubble_plot', 'ridge', 'ridge_plot', 'pathway',
+                            'pathway_chart', 'up_down_pathway', 'chord', 'chord_diagram'}
+        keys = (('last_enrichment_result', 'last_gsea_result', 'last_table_query_result', 'last_table_file')
+                if plot_type in enrichment_plots else
+                ('last_pvalue_result', 'last_table_query_result', 'last_table_file'))
+        for key in keys:
+            paths = self._normalize_ai_agent_file_list(step_state.get(key))
+            if len(paths) == 1 and os.path.isfile(paths[0]):
+                reference = f'STEP_RESULT:{parts[1]}:{key}'
+                log(f'Bound plot result bundle to its data table: {value} -> {reference}')
+                return reference
+        raise ValueError(
+            f'Plot input {value} is an artifact bundle, not a single data table. '
+            'Reference the producing step\'s last_pvalue_result, last_enrichment_result, '
+            'or last_table_query_result instead.'
+        )
+
+    def _ai_unique_plot_basename(self, task_dir, basename):
+        candidate, index = basename, 2
+        suffixes = ('.png', '.pdf', '.svg', '.tif', '.tiff', '.jpg', '.jpeg',
+                    '_plot_parameters.json', '_expression_data.csv', '_gene_manifest.csv')
+        while any(os.path.exists(os.path.join(task_dir, candidate + suffix)) for suffix in suffixes):
+            candidate = f'{basename}_{index}'
+            index += 1
+        return candidate
+
+    def _ai_expression_plot_matrix(self, df, args):
+        from function.vis import _select_heatmap_expression_columns, _infer_expression_conditions_from_columns
+        matrix = self._ai_expression_matrix_from_df(df, gene_col=args.get('gene_col'))
+        sample_cols = [column for column in _select_heatmap_expression_columns(df)
+                       if column in matrix.columns]
+        if not sample_cols:
+            raise ValueError('Expression plots require sample expression columns; statistical columns are not samples.')
+        matrix = matrix[sample_cols].astype(float)
+        matrix.index = matrix.index.map(str)
+        conditions = self._ai_parse_conditions_arg(args.get('conditions'))
+        if conditions:
+            resolved = {}
+            for group, samples in conditions.items():
+                resolved[group] = []
+                for sample in samples:
+                    candidates = [sample, f'{sample}_normalized', f'{sample}_processed', f'expr__{sample}']
+                    column = next((candidate for candidate in candidates if candidate in sample_cols), None)
+                    if column is None:
+                        raise ValueError(f'Expression plot sample column was not found: {sample}')
+                    resolved[group].append(column)
+            conditions = resolved
+        else:
+            conditions = _infer_expression_conditions_from_columns(sample_cols)
+        return matrix, conditions
+
+    def _ai_expression_gene_plot_batch(self, args, state, log, df, file_path, basename, formats):
+        from function.vis import _select_top_ranked_rows
+        gene_col = args.get('gene_col') or self._ai_find_column(df, ['gene_name', 'GeneID', 'Gene', 'symbol']) or df.columns[0]
+        selected_genes = args.get('selected_genes')
+        if isinstance(selected_genes, str):
+            selected_genes = [gene.strip() for gene in re.split(r'[,;]', selected_genes) if gene.strip()]
+        selected = df.copy()
+        if selected_genes:
+            selected = selected.loc[selected[gene_col].astype(str).isin(selected_genes)]
+            missing = set(selected_genes) - set(selected[gene_col].astype(str))
+            if missing:
+                raise ValueError(f'Selected genes are absent from the expression table: {sorted(missing)}')
+        else:
+            selected = selected.loc[
+                (pd.to_numeric(selected['padj'], errors='coerce') < float(args.get('pvalue_threshold', 0.05)))
+                & (pd.to_numeric(selected['log2fc'], errors='coerce').abs() > float(args.get('log2fc_threshold', 1.0)))
+            ]
+            selected = _select_top_ranked_rows(
+                selected, top_n=int(args.get('top_n', 20)),
+                regulation_type=args.get('regulation_type') or 'Both',
+                rank_by=args.get('rank_by', 'log2fc'),
+                both_top_mode=args.get('both_top_mode', 'overall'),
+            )
+        if selected.empty:
+            raise ValueError('No genes meet the requested expression plot filters.')
+        genes = list(dict.fromkeys(selected[gene_col].astype(str)))
+        source_path = os.path.join(state['task_dir'], f'{basename}_expression_data.csv')
+        selected.to_csv(source_path, index=False, encoding='utf-8-sig')
+        output_files, images, manifest = [source_path], [], []
+        for gene in genes:
+            child_args = dict(args, file_path=source_path, gene_name=gene, gene=gene,
+                              gene_col=gene_col, export_formats=formats,
+                              output_basename=f'{basename}_{self._safe_ai_filename(gene)}',
+                              title=f'{args.get("title") or args.get("plot_type")}: {gene}')
+            result = self._ai_tool_generate_visualization_plot(child_args, state, log)
+            output_files.extend(result.get('files') or [])
+            gene_images = (result.get('state_updates') or {}).get('last_plot_files') or []
+            images.extend(gene_images)
+            manifest.extend({'gene_name': gene, 'plot_type': args.get('plot_type'), 'image_file': path}
+                            for path in gene_images)
+        manifest_path = os.path.join(state['task_dir'], f'{basename}_gene_manifest.csv')
+        pd.DataFrame(manifest).to_csv(manifest_path, index=False, encoding='utf-8-sig')
+        output_files.append(manifest_path)
+        return {
+            'message': f'Generated {len(images)} image file(s) for all {len(genes)} selected genes.',
+            'files': list(dict.fromkeys(output_files)),
+            'effective_parameters': {'input_file': file_path, 'selected_genes': genes,
+                                     'export_formats': formats, 'gene_count': len(genes)},
+            'state_updates': {'last_plot_files': images, 'last_table_file': file_path},
+        }
+
+    @_record_detail_tool("generate_visualization_plot")
     def _ai_tool_generate_visualization_plot(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
         plot_type = self._safe_ai_filename(args.get('plot_type') or 'plot').lower()
@@ -37715,9 +39962,36 @@ class GeneDiseaseApp(QMainWindow):
             'kegg_gene_pathway_interaction_network',
             'shared_pathway_gene_network',
         }
+        requested_network_color_mode = str(
+            args.get('network_color_mode') or 'standard'
+        ).strip().casefold().replace('-', '_').replace(' ', '_')
+        if gene_pathway_interaction_plot and requested_network_color_mode not in {
+            'standard', 'default', 'mean_log2fc',
+            'dataset_intersection_fixed_rgb',
+            'dataset_intersection_7color_fixed_rgb',
+            'dataset_intersection_7color', '7color_fixed_rgb',
+        }:
+            raise ValueError(
+                'Unsupported network_color_mode for gene_pathway_interaction_network: '
+                f'{args.get("network_color_mode")}. Use '
+                'dataset_intersection_fixed_rgb.'
+            )
+        # Every gene-pathway network uses exact dataset-membership signatures.
+        # Legacy standard/default names remain accepted only for old saved plans;
+        # they no longer select support-count or mean-log2FC coloring.
+        dataset_intersection_color_plot = gene_pathway_interaction_plot
+        network_color_mode = (
+            'dataset_intersection_fixed_rgb'
+            if gene_pathway_interaction_plot else requested_network_color_mode
+        )
+        if gene_pathway_interaction_plot:
+            args['network_color_mode'] = network_color_mode
         scientific_panel_chart = scientific_multiomics_agent_chart_name(plot_type)
         publication_plot = g2d_publication_plot_name(plot_type)
         task_dir = state['task_dir']
+        output_basename = self._ai_unique_plot_basename(
+            task_dir, self._safe_ai_filename(args.get('output_basename') or plot_type)
+        )
         prepared_set_data = None
         if self._ai_set_plot_builder_requested(plot_type, args):
             prepared_set_data = self._ai_prepare_filtered_plot_sets(plot_type, args, state, log)
@@ -37752,12 +40026,18 @@ class GeneDiseaseApp(QMainWindow):
                 file_arg = 'last_multiomics_intersection_feature_members'
             if not file_arg and plot_type == 'pathway_clustered_bubble_matrix':
                 file_arg = 'last_multiomics_intersection_pathway_members'
+            file_arg = self._ai_plot_table_reference(file_arg, state, plot_type, log)
             file_path, df, source_files = self._prepare_ai_agent_table_input(
                 file_arg, state, log,
                 sheet_name=args.get('sheet_name'),
                 table_name=args.get('table_name'),
                 table_index=args.get('table_index'),
             )
+        detail_recorder = _detail_recorder_for(state, self)
+        if detail_recorder:
+            detail_recorder.table('plot_source_pool', df, role='plot_source_data')
+            detail_recorder.parameters(detail_recorder.current, {'plot_type_actual': plot_type, 'plot_source_file': file_path, 'source_pool_rows': len(df)})
+            detail_recorder.process(detail_recorder.current, '已保存绘图读取的数据池；实际绘图筛选条件及成员明细以工具参数和返回文件为准。')
         scientific_secondary_path = ''
         scientific_secondary_df = None
         if scientific_panel_chart or publication_plot:
@@ -37794,13 +40074,28 @@ class GeneDiseaseApp(QMainWindow):
         if scientific_secondary_path and scientific_secondary_path not in all_source_files:
             all_source_files.append(scientific_secondary_path)
         formats = args.get('export_formats') or (
-            ['png', 'pdf', 'svg'] if gene_pathway_interaction_plot else ['pdf']
+            ['png', 'pdf', 'svg'] if gene_pathway_interaction_plot else ['png', 'pdf']
         )
         if isinstance(formats, str):
             formats = [fmt.strip() for fmt in formats.split(',') if fmt.strip()]
         formats = [str(fmt).lower().lstrip('.') for fmt in formats if str(fmt).strip()]
         if not formats:
-            formats = ['pdf']
+            formats = ['png', 'pdf']
+
+        request = getattr(self, 'ai_agent_last_question', '') or getattr(self, 'ai_current_question', '')
+        requested_format = re.search(r'(?<![A-Za-z0-9_])(?:png|pdf|svg|tiff?|jpe?g)(?![A-Za-z0-9_])|export_formats', request, re.I)
+        if (formats == ['pdf'] and not requested_format
+                and not (getattr(self, 'ai_agent_runtime_params', {}) or {}).get('export_formats')
+                and re.search(r'图|绘|plot|figure|image|visual', request, re.I)):
+            formats = ['png', 'pdf']
+            log('No user-specified export format; exporting PNG previews and editable PDF figures.')
+
+        if (plot_type in ('box', 'box_plot', 'violin', 'violin_plot')
+                and not (args.get('gene') or args.get('gene_name'))
+                and ({'padj', 'log2fc'}.issubset(df.columns) or args.get('selected_genes'))):
+            return self._ai_expression_gene_plot_batch(
+                args, state, log, df, file_path, output_basename, formats
+            )
 
         title = args.get('title') or args.get('custom_title')
         pathway_filter = (
@@ -37834,7 +40129,7 @@ class GeneDiseaseApp(QMainWindow):
         extra_output_files = list(prepared_set_data.get('files') or []) if prepared_set_data else []
 
         for fmt in formats:
-            output_path = os.path.join(task_dir, f'{plot_type}.{fmt}')
+            output_path = os.path.join(task_dir, f'{output_basename}.{fmt}')
             fig = None
             if plot_type in ('volcano', 'volcano_plot'):
                 selected_genes = args.get('selected_genes')
@@ -37872,7 +40167,6 @@ class GeneDiseaseApp(QMainWindow):
                 from scripts.build_gene_pathway_interaction_network import (
                     build_tables_from_mapping as _build_gene_pathway_mapping_tables,
                     build_tables as _build_gene_pathway_interaction_tables,
-                    create_network_figure as _create_gene_pathway_interaction_figure,
                 )
 
                 def _ordered_gene_pathway_files(argument_name):
@@ -37972,15 +40266,68 @@ class GeneDiseaseApp(QMainWindow):
                     network_input_mode,
                 ) = gene_pathway_network_prepared
                 key_gene_top_n = int(args.get('key_gene_top_n', args.get('top_n', 10)))
-                fig = _create_gene_pathway_interaction_figure(
-                    interaction_edges,
-                    interaction_nodes,
-                    max_gene_labels=key_gene_top_n,
-                    title=title or (
+                if dataset_intersection_color_plot:
+                    from scripts.recolor_three_dataset_pathway_gene_network import (
+                        DATASET_ORDER as _fixed_network_dataset_order,
+                        SIGNATURE_STYLES as _fixed_network_signature_styles,
+                        prepare_tables as _prepare_7color_network_tables,
+                        render_network as _render_7color_network,
+                    )
+
+                    pathway_fill_color = str(
+                        args.get('pathway_fill_color') or '#D5D9DF'
+                    ).upper()
+                    pathway_outline_color = str(
+                        args.get('pathway_outline_color') or '#58616B'
+                    ).upper()
+                    if pathway_fill_color != '#D5D9DF' or pathway_outline_color != '#58616B':
+                        raise ValueError(
+                            'dataset_intersection_fixed_rgb uses the recorded '
+                            'pathway colors fill=#D5D9DF and outline=#58616B.'
+                        )
+                    colored_edges, colored_nodes = _prepare_7color_network_tables(
+                        interaction_edges,
+                        interaction_nodes,
+                        dataset_order=dataset_labels,
+                    )
+                    network_title = title or (
                         'Gene–Pathway Interaction Network '
                         f'({int(interaction_nodes["node_type"].astype(str).str.contains("pathway", case=False, na=False).sum())} Pathways)'
-                    ),
-                )
+                    )
+                    fig, color_key = _render_7color_network(
+                        colored_edges,
+                        colored_nodes,
+                        max_gene_labels=key_gene_top_n,
+                        pathway_color=pathway_fill_color,
+                        pathway_outline=pathway_outline_color,
+                        title=network_title,
+                        dataset_order=dataset_labels,
+                    )
+                    if list(dataset_labels) == list(_fixed_network_dataset_order):
+                        expected_hex = [
+                            '#F66F69', '#FEB3AE', '#1597A5', '#0E606B',
+                            '#FFC24B', '#FF9E02', '#FA8600',
+                        ]
+                        actual_hex = [
+                            str(color).upper()
+                            for _, color, _, _ in _fixed_network_signature_styles
+                        ]
+                        if actual_hex != expected_hex:
+                            raise ValueError(
+                                'The registered seven-set RGB palette differs from the '
+                                'validated LUAD reproduction palette.'
+                            )
+                    render_dpi = int(
+                        args.get('dpi', 450) if fmt == 'png'
+                        else args.get('vector_dpi', 300)
+                    )
+                    fig.savefig(
+                        output_path,
+                        dpi=render_dpi,
+                        bbox_inches='tight',
+                        pad_inches=0.28,
+                        facecolor='white',
+                    )
                 if not gene_pathway_network_tables_written:
                     table_specs = [
                         ('gene_pathway_dataset_evidence.csv', evidence),
@@ -37989,6 +40336,17 @@ class GeneDiseaseApp(QMainWindow):
                         ('pathway_gene_selection_audit.csv', selection_audit),
                         ('top_key_genes.csv', getattr(fig, '_gene_pathway_top_genes', None)),
                     ]
+                    if dataset_intersection_color_plot:
+                        table_specs.append(
+                            (
+                                'dataset_intersection_color_key.csv',
+                                getattr(
+                                    fig,
+                                    '_gene_pathway_dataset_intersection_color_key',
+                                    None,
+                                ),
+                            )
+                        )
                     for file_name, table in table_specs:
                         if table is None or not isinstance(table, pd.DataFrame):
                             continue
@@ -38011,6 +40369,17 @@ class GeneDiseaseApp(QMainWindow):
                         handle.write(f'Unique gene–pathway edges: {len(interaction_edges)}\n')
                         handle.write(f'Dataset-specific evidence rows: {len(evidence)}\n')
                         handle.write(f'Input mode: {network_input_mode}\n')
+                        handle.write(f'Network color mode: {network_color_mode}\n')
+                        if dataset_intersection_color_plot:
+                            handle.write(
+                                'Exact dataset-signature RGB palette: '
+                                + '; '.join(color_key['rgb'].astype(str).tolist())
+                                + '\n'
+                            )
+                            handle.write(
+                                'Pathway square colors: fill R213 G217 B223 '
+                                '(#D5D9DF); outline R088 G097 B107 (#58616B)\n'
+                            )
                         if network_input_mode == 'multi_dataset_kegg_gsea':
                             handle.write(
                                 f'FDR rule: pathway FDR < {fdr_cutoff:g}; '
@@ -38468,7 +40837,105 @@ class GeneDiseaseApp(QMainWindow):
                     sex_grouped_heatmap_tables_written = True
             elif plot_type in ('heatmap', 'expression_heatmap'):
                 conditions = self._ai_parse_conditions_arg(args.get('conditions'))
-                if conditions:
+                matrix_profile = self._ai_profile_dataset(df, file_path=file_path, source_files=source_files)
+                is_differential_heatmap = (matrix_profile.get('flags') or {}).get('has_de_result')
+                if not conditions and not is_differential_heatmap:
+                    if 'expression_matrix' in (matrix_profile.get('detected_types') or []):
+                        inferred = self._ai_infer_sample_groups(matrix_profile['columns']['sample_like_cols'])
+                        if len(inferred) == 2:
+                            control, test = self._ai_choose_condition_contrast(inferred)
+                            conditions = {control: inferred[control], test: inferred[test]}
+                            args['conditions'] = conditions
+                            args.setdefault('top_n', 50)
+                            extra_output_files.append(self._ai_write_readable_record(
+                                os.path.join(task_dir, f'{output_basename}_inferred_groups.json'),
+                                {'source': 'full_input_column_names', 'conditions': conditions}, title='Heatmap sample groups'))
+                if is_differential_heatmap:
+                    from function.vis import (
+                        _select_heatmap_expression_columns,
+                        _infer_expression_conditions_from_columns,
+                        _select_top_ranked_rows,
+                        plot_multi_heatmap_sidebyside,
+                    )
+                    heatmap_df = df.copy()
+                    detected_columns = matrix_profile.get('columns') or {}
+                    for target, profile_key in (
+                        ('gene_name', 'gene_col'), ('log2fc', 'log2fc_col'),
+                        ('padj', 'fdr_col'), ('pvalue', 'pvalue_col'),
+                    ):
+                        source_column = detected_columns.get(profile_key)
+                        if target not in heatmap_df and source_column in heatmap_df:
+                            heatmap_df = heatmap_df.rename(columns={source_column: target})
+                    sample_cols = _select_heatmap_expression_columns(heatmap_df)
+                    if not sample_cols:
+                        raise ValueError('An expression heatmap requires saved sample expression columns in the differential result.')
+                    heatmap_df[sample_cols] = heatmap_df[sample_cols].apply(pd.to_numeric, errors='coerce').astype(float)
+                    significance_col = args.get('significance_col') or 'padj'
+                    if significance_col not in heatmap_df:
+                        raise ValueError(f'Heatmap significance column is missing: {significance_col}')
+                    heatmap_df = heatmap_df.loc[
+                        (pd.to_numeric(heatmap_df[significance_col], errors='coerce') < float(args.get('pvalue_threshold', 0.05)))
+                        & (pd.to_numeric(heatmap_df['log2fc'], errors='coerce').abs() > float(args.get('log2fc_threshold', 1.0)))
+                    ]
+                    selected_genes = args.get('selected_genes')
+                    if isinstance(selected_genes, str):
+                        selected_genes = [gene.strip() for gene in selected_genes.replace(';', ',').split(',') if gene.strip()]
+                    if selected_genes:
+                        heatmap_df = heatmap_df.loc[heatmap_df['gene_name'].isin(selected_genes)]
+                    heatmap_df = _select_top_ranked_rows(
+                        heatmap_df, top_n=int(args.get('top_n', 50)),
+                        regulation_type=args.get('regulation_type') or 'Both',
+                        rank_by=args.get('rank_by', args.get('top_rank_by', 'padj')),
+                        both_top_mode=args.get('both_top_mode', args.get('both_mode', 'overall')),
+                    )
+                    if heatmap_df.empty:
+                        raise ValueError('No differential genes meet the requested heatmap filters.')
+                    if conditions:
+                        resolved_conditions = {}
+                        for group, samples in conditions.items():
+                            resolved = []
+                            for sample in samples:
+                                candidates = [sample, f'{sample}_normalized', f'{sample}_processed', f'expr__{sample}']
+                                column = next((candidate for candidate in candidates if candidate in sample_cols), None)
+                                if column is None:
+                                    raise ValueError(f'Heatmap sample column was not found: {sample}')
+                                resolved.append(column)
+                            resolved_conditions[group] = list(dict.fromkeys(resolved))
+                        conditions = resolved_conditions
+                    else:
+                        conditions = _infer_expression_conditions_from_columns(sample_cols)
+                        if len(conditions) == 2:
+                            # Technical suffixes such as "normalized" must not
+                            # make tumor samples look like normal controls.
+                            control, test = self._ai_choose_condition_contrast({name: [] for name in conditions})
+                            conditions = {control: conditions[control], test: conditions[test]}
+                    args['conditions'] = conditions
+                    heatmap_data_path = os.path.join(task_dir, f'{output_basename}_expression_data.csv')
+                    heatmap_df.to_csv(heatmap_data_path, index=False, encoding='utf-8-sig')
+                    extra_output_files.append(heatmap_data_path)
+                    fig = plot_multi_heatmap_sidebyside(
+                        [heatmap_df.set_index('gene_name')],
+                        group_configs=[{'all_groups': list(conditions), 'group_samples': conditions}],
+                        labels=[title or 'Differential expression heatmap'],
+                        figsize=(12, 10),
+                        zscore_range=float(args.get('zscore_range', 2.0)),
+                        row_cluster=self._ai_bool(args.get('row_cluster'), True),
+                        col_cluster=self._ai_bool(args.get('col_cluster'), False),
+                        col_cluster_mode=args.get('col_cluster_mode') or 'none',
+                    )
+                    fig.suptitle('')
+                    fig.subplots_adjust(left=0.12, right=0.83, top=0.92, bottom=0.10)
+                    fig.axes[-1].set_position([0.87, 0.25, 0.02, 0.50])
+                    group_centers, group_labels, offset = [], [], 0
+                    for name, samples in conditions.items():
+                        group_centers.append(offset + (len(samples) - 1) / 2)
+                        group_labels.append(f'{name} (n={len(samples)})')
+                        if offset:
+                            fig.axes[0].axvline(offset - 0.5, color='black', linewidth=0.6)
+                        offset += len(samples)
+                    fig.axes[0].set_xticks(group_centers)
+                    fig.axes[0].set_xticklabels(group_labels, rotation=0)
+                elif conditions:
                     matrix = self._ai_expression_matrix_from_df(df, gene_col=args.get('gene_col'))
                     group_names = list(conditions.keys())
                     if len(group_names) < 2:
@@ -38819,7 +41286,7 @@ class GeneDiseaseApp(QMainWindow):
                 if fig is not None and not upset_table_written:
                     table = getattr(fig, '_upset_intersections_table', None)
                     if table is not None and not getattr(table, 'empty', True):
-                        table_path = os.path.join(task_dir, 'upset_intersections.csv')
+                        table_path = os.path.join(task_dir, f'{output_basename}_intersections.csv')
                         table.to_csv(table_path, index=False, encoding='utf-8-sig')
                         extra_output_files.append(table_path)
                         upset_table_written = True
@@ -39058,7 +41525,32 @@ class GeneDiseaseApp(QMainWindow):
                     legend_spacing=float(args.get('legend_spacing', 1.0)),
                 )
             elif plot_type in ('pathway', 'pathway_chart'):
-                gene_pathways_map = self._ai_gene_pathways_map_from_df(df)
+                pathway_data = df
+                pathway_pvalues = self._ai_pvalue_map_from_arg(args, state)
+                if not {'gene_name', 'pathway'}.issubset(df.columns) and {'Term', 'Genes'}.issubset(df.columns):
+                    # Enrichment plotting tables already carry their reported
+                    # pathway genes. Preserve that mapping instead of requiring
+                    # the model to supply a second, unrelated annotation file.
+                    fdr_col = self._ai_find_column(df, ['FDR q-val', 'padj', 'FDR', 'qvalue'])
+                    if not fdr_col:
+                        raise ValueError('Enrichment pathway plots require a saved FDR column.')
+                    pathway_data = df.copy()
+                    pathway_data[fdr_col] = pd.to_numeric(pathway_data[fdr_col], errors='coerce')
+                    if not pathway_filter:
+                        pathway_data = pathway_data.loc[pathway_data[fdr_col] <= float(args.get('fdr_threshold', 0.05))]
+                    pathway_pvalues = pathway_pvalues or dict(zip(pathway_data['Term'], pathway_data[fdr_col]))
+                    pathway_data = pd.DataFrame([
+                        {'gene_name': gene.strip(), 'pathway': str(row['Term'])}
+                        for _, row in pathway_data.dropna(subset=['Term', 'Genes']).iterrows()
+                        for gene in re.split(r'[;,]', str(row['Genes'])) if gene.strip()
+                    ], columns=['gene_name', 'pathway']).drop_duplicates()
+                    if pathway_data.empty:
+                        raise ValueError('No reported pathway genes meet the requested enrichment filters.')
+                    membership_path = os.path.join(task_dir, f'{output_basename}_gene_membership.csv')
+                    pathway_data.to_csv(membership_path, index=False, encoding='utf-8-sig')
+                    extra_output_files.append(membership_path)
+                    args['gene_membership_source'] = 'reported_enrichment_genes'
+                gene_pathways_map = self._ai_gene_pathways_map_from_df(pathway_data)
                 fig = plot_pathway(
                     gene_pathways_map,
                     output_path=output_path,
@@ -39067,7 +41559,7 @@ class GeneDiseaseApp(QMainWindow):
                     pathway_type=args.get('pathway_type', 'auto'),
                     custom_title=title,
                     show_grid=self._ai_bool(args.get('show_grid'), True),
-                    pvalue_data=self._ai_pvalue_map_from_arg(args, state),
+                    pvalue_data=pathway_pvalues,
                     fdr_threshold=float(args.get('fdr_threshold', 0.05)),
                     pathway_filter=pathway_filter,
                     pathway_match=pathway_match,
@@ -39174,8 +41666,7 @@ class GeneDiseaseApp(QMainWindow):
                 fig.tight_layout()
                 save_figure_with_editable_text(fig, output_path, bbox_inches='tight', dpi=int(args.get('dpi', 300)))
             elif plot_type in ('box', 'box_plot'):
-                matrix = self._ai_expression_matrix_from_df(df, gene_col=args.get('gene_col'))
-                conditions = self._ai_parse_conditions_arg(args.get('conditions'))
+                matrix, conditions = self._ai_expression_plot_matrix(df, args)
                 gene_name = args.get('gene') or args.get('gene_name')
                 if not gene_name:
                     gene_name = str(matrix.index[0])
@@ -39199,8 +41690,7 @@ class GeneDiseaseApp(QMainWindow):
                     padj_fontsize=int(args.get('padj_fontsize', 10)),
                 )
             elif plot_type in ('violin', 'violin_plot'):
-                matrix = self._ai_expression_matrix_from_df(df, gene_col=args.get('gene_col'))
-                conditions = self._ai_parse_conditions_arg(args.get('conditions'))
+                matrix, conditions = self._ai_expression_plot_matrix(df, args)
                 gene_name = args.get('gene') or args.get('gene_name')
                 if not gene_name:
                     gene_name = str(matrix.index[0])
@@ -39407,7 +41897,7 @@ class GeneDiseaseApp(QMainWindow):
 
         image_output_files = list(output_files)
         output_files.extend(extra_output_files)
-        params_path = os.path.join(task_dir, f'{plot_type}_plot_parameters.json')
+        params_path = os.path.join(task_dir, f'{output_basename}_plot_parameters.json')
         try:
             import json
             def _num_arg(key, default, cast=float):
@@ -39424,6 +41914,7 @@ class GeneDiseaseApp(QMainWindow):
                 'secondary_input_file': scientific_secondary_path or None,
                 'source_files': all_source_files,
                 'plot_type': plot_type,
+                'output_basename': output_basename,
                 'export_formats': formats,
                 'output_files': list(image_output_files),
                 'title': title,
@@ -39886,7 +42377,7 @@ class GeneDiseaseApp(QMainWindow):
                         pathway_match=pathway_match,
                         include_nonsignificant_targets=include_nonsignificant,
                     )
-                elif mygene_species == 'human':
+                elif plot_type == 'ridge':
                     fig = plot_ridge_cluster_style(
                         plot_df,
                         output_path=output_path,
@@ -39917,6 +42408,7 @@ class GeneDiseaseApp(QMainWindow):
 
         return output_files, matched_pathways, plot_types
 
+    @_record_detail_tool("run_metabolite_msea")
     def _ai_tool_run_metabolite_msea(self, args, state, log):
         """Run compound-level MSEA and persist a separate GSEA-ready input."""
         import json
@@ -40281,6 +42773,7 @@ class GeneDiseaseApp(QMainWindow):
         )
         return result, paths, list(paths.values())
 
+    @_record_detail_tool("run_pathway_crosstalk")
     def _ai_tool_run_pathway_crosstalk(self, args, state, log):
         """Calculate cross-dataset leading-edge pathway crosstalk scores."""
 
@@ -40467,8 +42960,31 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    def _ai_question_directed_ora_args(self, args, question):
+        """Resolve prose at the tool boundary without relaxing structured user filters."""
+        if str(args.get('method') or args.get('analysis_method') or '').casefold() != 'ora':
+            return args
+        if args.get('significance_policy') is not None or not str(question or '').strip():
+            return args
+        parsed = self._ai_parse_de_filter_args(question, 'ora')
+        policy = parsed['significance_policy']
+        keys = ('significance_col', 'significance_type', 'significance_threshold', 'padj_threshold', 'pvalue_threshold')
+        human_parameters = getattr(self, 'ai_agent_runtime_params', {}) or {}
+        if policy['mode'] != 'explicit':
+            if any(key in human_parameters for key in keys):
+                return args
+            if any(key in args for key in keys) and not policy['requires_significance']:
+                return args
+        return {**args, **parsed}
+
+    @_record_detail_tool("run_pathway_enrichment")
     def _ai_tool_run_pathway_enrichment(self, args, state, log):
         args = self._merge_ai_agent_args_with_user_params(args)
+        question = state.get('question_text') or state.get('last_user_request') or getattr(self, 'ai_agent_last_question', '')
+        args = GeneDiseaseApp._ai_question_directed_ora_args(self, args, question)
+        # Apply fallback after the final parameter merge too, including direct
+        # tool calls. A global historical GMT must not overwrite the decision.
+        args = self._ai_prepare_resource_version_fallback_args('run_pathway_enrichment', args, state)
         requested_redundancy_scope = str(
             args.get('redundancy_scope') or 'significant'
         ).strip().lower()
@@ -40585,6 +43101,10 @@ class GeneDiseaseApp(QMainWindow):
         if analysis_method not in ('ora',) and (not score_col or score_col not in df.columns):
             raise ValueError('GSEA requires a log2fc column. Provide a differential expression table with gene names and log2fc.')
 
+        detail_recorder = _detail_recorder_for(state, self)
+        detail_original_ids = df[gene_col].copy() if detail_recorder else None
+        if detail_recorder:
+            detail_recorder.table('enrichment_source_input', df, role='enrichment_source_data')
         score_values = (
             pd.to_numeric(df[score_col], errors='coerce')
             if score_col and score_col in df.columns else
@@ -40631,6 +43151,8 @@ class GeneDiseaseApp(QMainWindow):
                     log(f'Gene mapping file could not be applied; retaining original identifiers: {exc}')
         analysis_data = analysis_data[analysis_data['gene_name'] != '']
         analysis_data = analysis_data.sort_values(by='log2fc', ascending=False)
+        if detail_recorder:
+            _detail_materials.enrichment_mapping(detail_recorder, df, detail_original_ids, analysis_data, gene_col=gene_col, score_col=score_col)
         if analysis_data.empty:
             raise ValueError(f'No valid gene rows were found for {analysis_method.upper()}.')
 
@@ -40697,6 +43219,15 @@ class GeneDiseaseApp(QMainWindow):
                         for collection_name in ('GO_BP', 'GO_CC', 'GO_MF')
                         if stream_summary.get('collection_counts', {}).get(collection_name, 0) > 0
                     ]
+                    requested_collection = next((collection for collection, labels in (
+                        ('GO_BP', ('go_bp', 'biological_process', 'biological process')),
+                        ('GO_CC', ('go_cc', 'cellular_component', 'cellular component')),
+                        ('GO_MF', ('go_mf', 'molecular_function', 'molecular function')),
+                    ) if any(label in gene_set_source_arg for label in labels)), '')
+                    if requested_collection:
+                        streaming_go_collections = [
+                            name for name in streaming_go_collections if name == requested_collection
+                        ]
                 except Exception as e:
                     streaming_go_gmt_source = ''
                     streaming_go_collections = []
@@ -40731,20 +43262,47 @@ class GeneDiseaseApp(QMainWindow):
             if (pathway_gene_names and ranked_gene_names.isdisjoint(pathway_gene_names)) or (
                 streaming_go_gmt_source and not local_overlap
             ):
-                try:
-                    from function.gene_id_converter import convert_ensg_to_gene_names
-                    converted_names = convert_ensg_to_gene_names(analysis_data['gene_name'].astype(str).tolist())
-                    aligned_data = analysis_data.copy()
-                    aligned_data['gene_name'] = [str(item).strip() for item in converted_names]
-                    aligned_data = aligned_data[aligned_data['gene_name'] != '']
-                    aligned_gene_names = set(aligned_data['gene_name'].astype(str))
-                    if aligned_gene_names & pathway_gene_names:
-                        analysis_data = aligned_data
-                    elif log:
-                        log('GO GSEA identifier alignment found no overlap after ENSG-to-symbol conversion.')
-                except Exception as e:
-                    if log:
-                        log(f'GO GSEA identifier alignment skipped: {e}')
+                from function.gene_id_converter import convert_ensg_to_gene_names
+                check_cancelled = state.get('_check_cancelled') or (lambda: None)
+                check_cancelled()
+                log('Aligning GO identifiers using the local gene annotation; unresolved IDs are retained without network queries.')
+                original_names = analysis_data['gene_name'].astype(str).tolist()
+                converted_names = convert_ensg_to_gene_names(
+                    original_names, use_mygene_fallback=False, cancel_check=check_cancelled,
+                )
+                aligned_data = analysis_data.copy()
+                aligned_data['gene_name'] = [str(item).strip() for item in converted_names]
+                aligned_data = aligned_data[aligned_data['gene_name'] != '']
+                aligned_gene_names = set(aligned_data['gene_name'].astype(str))
+                aligned_overlap = bool(aligned_gene_names & pathway_gene_names)
+                if streaming_go_gmt_source:
+                    # Streaming mode deliberately has no pathway dictionary.
+                    # Check the GMT itself instead of intersecting an empty set.
+                    with open(gmt_file, encoding='utf-8-sig') as handle:
+                        for line_number, line in enumerate(handle):
+                            if line_number % 1000 == 0:
+                                check_cancelled()
+                            fields = line.rstrip().split('\t')
+                            if len(fields) < 3 or infer_gene_set_collection(fields[0], default='GO') not in streaming_go_collections:
+                                continue
+                            if not aligned_gene_names.isdisjoint(gene.strip() for gene in fields[2:]):
+                                aligned_overlap = True
+                                break
+                mapping_table = pd.DataFrame({'input_id': original_names, 'mapped_id': converted_names})
+                mapping_table['mapping_status'] = np.where(mapping_table['input_id'].eq(mapping_table['mapped_id']), 'unchanged_or_unresolved', 'mapped_locally')
+                mapping_path = os.path.join(task_dir, 'enrichment_identifier_mapping.csv')
+                mapping_table.to_csv(mapping_path, index=False, encoding='utf-8-sig')
+                gene_set_aux_files.append(mapping_path)
+                if not aligned_overlap:
+                    raise ValueError('No GO gene-set overlap after local ID mapping. Supply a matching gene mapping or GMT; automatic per-gene network fallback is disabled.')
+                analysis_data = aligned_data
+                symbol_map = dict(zip(original_names, converted_names))
+                # ORA reads df rather than the ranked analysis_data. Its
+                # foreground and tested-gene background need identical IDs.
+                normalized_ids = df[gene_col].astype(str).str.strip().map(self._ai_resolve_gene_symbol)
+                df[gene_col] = normalized_ids.map(symbol_map).fillna(normalized_ids)
+                check_cancelled()
+                log(f'Local GO alignment mapped {int(mapping_table["mapping_status"].eq("mapped_locally").sum())} identifiers; gene-set overlap verified.')
         else:
             pathway_sets = self._ai_builtin_kegg_gene_sets(enrichment_species)
             species_code = get_species_config(enrichment_species).get('code', 'hsa')
@@ -40864,6 +43422,7 @@ class GeneDiseaseApp(QMainWindow):
                 apply_gene_filter=apply_gene_filter,
                 base_mean_col=base_mean_col,
                 base_mean_threshold=base_mean_threshold,
+                significance_policy=args.get('significance_policy'),
                 # A valid experiment can have no genes passing the requested
                 # ORA threshold.  Preserve an explicit empty result bundle so
                 # method="both" still reports completed GSEA plus
@@ -40871,6 +43430,9 @@ class GeneDiseaseApp(QMainWindow):
                 allow_empty_foreground=True,
             )
 
+            if ora_audit.get('significance_selection'):
+                log(ora_audit['significance_selection']['selection_note'])
+            _detail_materials.ora_inputs(_detail_recorder_for(state, self), df, gene_col, foregrounds, background, ora_audit, self._ai_resolve_gene_symbol, significance_col=significance_col if apply_gene_filter else None, threshold=significance_threshold, effect_col=ora_log2fc_col, effect_threshold=abs_log2fc_threshold if apply_gene_filter else None, base_mean_col=base_mean_col, base_mean_threshold=base_mean_threshold)
             ora_frames = []
             ora_worker_status_files = []
             grouped_pathway_sets = {}
@@ -40920,6 +43482,18 @@ class GeneDiseaseApp(QMainWindow):
             if ora_frames:
                 result_df = pd.concat(ora_frames, ignore_index=True)
                 result_df = result_df.sort_values(['fdr', 'pval', 'FoldEnrichment'], ascending=[True, True, False]).reset_index(drop=True)
+                # Match the conventional Enrichr/GSEApy Overlap field: hits in
+                # the submitted foreground divided by the full library set
+                # size. GeneRatio and BgRatio retain their distinct meanings.
+                if {'overlap_k', 'database_gene_set_size'} <= set(result_df.columns):
+                    overlap_k = pd.to_numeric(result_df['overlap_k'], errors='coerce')
+                    set_size = pd.to_numeric(result_df['database_gene_set_size'], errors='coerce')
+                    valid_overlap = overlap_k.notna() & set_size.notna() & set_size.gt(0)
+                    result_df['Overlap'] = ''
+                    result_df.loc[valid_overlap, 'Overlap'] = (
+                        overlap_k[valid_overlap].astype(int).astype(str)
+                        + '/' + set_size[valid_overlap].astype(int).astype(str)
+                    )
             else:
                 result_df = pd.DataFrame(columns=[
                     'analysis_method', 'collection', 'direction', 'pathway_id', 'pathway_name', 'Term',
@@ -41061,6 +43635,7 @@ class GeneDiseaseApp(QMainWindow):
             with open(params_path, 'w', encoding='utf-8') as f:
                 json.dump(parameter_record, f, ensure_ascii=False, indent=2)
             params_txt = self._ai_write_readable_record(params_path, parameter_record, title='ORA Enrichment Parameters')
+            _detail_materials.gene_set_audit(_detail_recorder_for(state, self), gmt_file, background, min_size=min_size, max_size=max_size, results=save_df)
 
             output_files = [
                 background_csv, *foreground_files, gmt_file, result_csv, result_xlsx,
@@ -41330,7 +43905,7 @@ class GeneDiseaseApp(QMainWindow):
         if streaming_go_gmt_source:
             results = []
             for collection_index, collection_name in enumerate(streaming_go_collections, start=1):
-                state.get('_check_cancelled', lambda: None)()
+                (state.get('_check_cancelled') or (lambda: None))()
                 log(
                     f'Starting isolated {collection_name} GSEA; the child process will read that GMT collection '
                     f'({collection_index}/{len(streaming_go_collections)}).'
@@ -41435,6 +44010,7 @@ class GeneDiseaseApp(QMainWindow):
         input_csv = os.path.join(task_dir, 'pathway_analysis_input.csv')
 
         result_df.to_csv(result_csv, index=False, encoding='utf-8-sig')
+        _detail_materials.gene_set_audit(_detail_recorder_for(state, self), gmt_file, analysis_data['gene_name'], min_size=int(args.get('min_size', args.get('min_gene_set_size', 15))), max_size=int(args.get('max_size', args.get('max_gene_set_size', 500))), results=result_df, method='gsea')
         write_dataframe_xlsx_streaming(result_df, result_xlsx)
         plot_df.to_csv(plotting_csv, index=False, encoding='utf-8')
         write_dataframe_xlsx_streaming(plot_df, plotting_xlsx)
@@ -41634,6 +44210,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
 
+    @_record_detail_tool("create_custom_plot_template")
     def _ai_tool_create_custom_plot_template(self, args, state):
         import json
         task_dir = state['task_dir']
@@ -42813,6 +45390,15 @@ def custom_plot(inputs, params, output):
                 lines.append(combined)
         return list(dict.fromkeys(line for line in lines if str(line).strip()))
 
+    def _ai_deferred_notice_lines(self, summary):
+        completion = (summary.get('completion') or {}) if isinstance(summary, dict) else {}
+        return list(dict.fromkeys(
+            str(item.get('message') or '').strip()
+            for item in completion.get('warnings') or []
+            if isinstance(item, dict) and item.get('category') == 'planning_assumption'
+            and str(item.get('message') or '').strip()
+        ))
+
     def _ai_result_report_html(self, summary, output_lines, completed_steps):
         import html
         prefer_cn = self._ai_prefers_chinese()
@@ -42902,6 +45488,14 @@ def custom_plot(inputs, params, output):
             '</div>',
             f'<div style="font-size:15px; font-weight:700; color:#1f3554; margin:10px 0 6px 0;">{html.escape(summary_title)}</div>',
         ]
+        if summary.get('readable_report_path'):
+            from PyQt5.QtCore import QUrl
+            readable_url = QUrl.fromLocalFile(summary['readable_report_path']).toString()
+            parts.append(f'<div style="margin:12px 0"><a href="{html.escape(readable_url, quote=True)}">阅读分析过程说明 / Read workflow explanation</a></div>')
+        if summary.get('detailed_report_path'):
+            from PyQt5.QtCore import QUrl
+            detail_url = QUrl.fromLocalFile(summary['detailed_report_path']).toString()
+            parts.append(f'<div style="margin:12px 0"><a href="{html.escape(detail_url, quote=True)}">打开完整分析记录 / Open detailed workflow</a> — {html.escape(str(summary.get("detail_record_status", "")))}</div>')
         for line in overview_lines:
             parts.append(f'<div style="font-size:13px; line-height:1.45; margin:3px 0;">{html.escape(line)}</div>')
 
@@ -42923,6 +45517,12 @@ def custom_plot(inputs, params, output):
         if resource_version_lines:
             resource_version_title = '资源版本提示' if prefer_cn else 'Resource Version Notices'
             parts.append(self._ai_html_bullet_section(resource_version_title, resource_version_lines))
+
+        deferred_lines = self._ai_deferred_notice_lines(summary)
+        if deferred_lines:
+            parts.append(self._ai_html_bullet_section(
+                '执行说明' if prefer_cn else 'Execution Notes', deferred_lines
+            ))
 
         expert_lines = self._ai_report_expert_panel_lines(summary, files, tools, prefer_cn=prefer_cn)
         if expert_lines:
@@ -43655,10 +46255,15 @@ def custom_plot(inputs, params, output):
             resource_version_text = f'\n\n{resource_version_heading}:\n' + '\n'.join(
                 f'- {line}' for line in resource_version_lines
             )
+        deferred_lines = self._ai_deferred_notice_lines(summary)
+        deferred_text = ''
+        if deferred_lines:
+            heading = '执行说明' if self._ai_prefers_chinese() else 'Execution notes'
+            deferred_text = f'\n\n{heading}:\n' + '\n'.join(f'- {line}' for line in deferred_lines)
         files_section = f'\n\nFiles:\n{file_text}' if file_text else ''
         self.ai_messages.append({
             'role': 'assistant',
-            'content': f'{chat_status}{completion_text}{resource_version_text}\n\nOutput folder:\n{self.ai_agent_output_dir}{step_text}{explanation_text}{files_section}',
+            'content': f'{chat_status}{completion_text}{resource_version_text}{deferred_text}\n\nOutput folder:\n{self.ai_agent_output_dir}{step_text}{explanation_text}{files_section}',
             'files': list(visible_output_lines),
             'html': report_html,
         })
@@ -43684,6 +46289,9 @@ def custom_plot(inputs, params, output):
             self.ai_stop_requested = False
             self._stop_ai_pending_status()
             self._append_ai_agent_log('Current task stopped after the active worker process exited.')
+            detail = getattr(self, 'ai_agent_last_detail_result', {}) or {}
+            if detail.get('detailed_report_path'):
+                self._append_ai_agent_log('已保留过程记录：' + detail['detailed_report_path'])
             stopped_text = (
                 '当前任务已停止；富集分析子进程已退出，现在可以发送新任务。'
                 if self._ai_prefers_chinese() else
@@ -43712,6 +46320,9 @@ def custom_plot(inputs, params, output):
                 f'Reason: {clean_error}\n\n'
                 'The detailed error was kept in the run log; update the path or parameters and send the task again.'
             )
+        detail = getattr(self, 'ai_agent_last_detail_result', {}) or {}
+        if detail.get('detailed_report_path'):
+            chat_error += '\n已保留过程记录：' + detail['detailed_report_path']
         self.ai_messages.append({'role': 'assistant', 'content': chat_error})
         self._render_ai_chat()
         self.ai_agent_payload_handled = True
@@ -43817,6 +46428,11 @@ def custom_plot(inputs, params, output):
         text = (question or '').strip().lower()
         if not text:
             return False
+        if self._get_ai_agent_input_files() and (
+            self._ai_request_wants_model_plot_resolution(question)
+            or self._ai_request_wants_model_analysis_resolution(question)
+        ):
+            return True
         if any(term in text for term in (
             '\u5b8c\u6210', '\u6267\u884c', '\u8fd0\u884c', '\u5904\u7406', '\u5206\u6790',
             '\u6bcf\u4e2a\u5b50\u6587\u4ef6\u5939', '\u6240\u6709\u4efb\u52a1', '\u5168\u90e8\u4efb\u52a1',
@@ -43861,6 +46477,20 @@ def custom_plot(inputs, params, output):
 
     def _handle_ai_local_command(self, question):
         text = (question or '').strip().lower()
+        previous_root = getattr(self, 'ai_agent_output_dir', '')
+        if previous_root and resolve_detail_policy(question)['enabled'] and re.search(r'上次|刚才|之前|刚刚|已完成|previous|last task', text) and not re.search(r'重新|重跑|再做|再运行|比较|对比|联合|整合|改为|换成|调整|修改|改用|更换|变更|rerun|run again|compare|new analysis', text):
+            try:
+                try:
+                    from Connect.agent.detailed_record import rebuild_from_saved_run
+                except ImportError:
+                    from agent.detailed_record import rebuild_from_saved_run
+                result = rebuild_from_saved_run(previous_root, request=question)
+                self.ai_agent_last_detail_result = result
+                self.ai_messages.append({'role': 'assistant', 'content': result['message'] + '\n记录状态：' + result['detail_record_status'] + '\n详细报告：' + result['detailed_report_path']})
+                self._render_ai_chat()
+                return True
+            except (OSError, ValueError) as exc:
+                self._append_ai_agent_log('Could not rebuild the saved report: ' + str(exc))
         if text in ('remove file', 'clear file', 'detach file', '移除文件', '取消文件', '清除文件'):
             self._clear_ai_agent_file()
             self.ai_messages.append({'role': 'assistant', 'content': 'Attached file(s) removed.'})
@@ -43899,14 +46529,14 @@ def custom_plot(inputs, params, output):
         ):
             return False
         allowed_tools = {
-            'understand_user_request',
+            'understand_user_request', 'build_detailed_report',
             'read_text_file', 'read_text_files', 'inspect_task_bundle', 'inspect_task_collection', 'assess_task_feasibility',
             'solve_task_collection',
             'inspect_answer_keys_for_solved_tasks',
             'inspect_table_columns', 'auto_analyze_dataset', 'run_pvalue_analysis', 'run_gene_os_survival', 'run_gene_cox_analysis', 'run_joint_pca_analysis', 'run_robust_rank_aggregation', 'combine_differential_pvalues', 'meta_analyze_differential_results',
             'run_rna_protein_spearman',
             'integrate_multiomics_results', 'generate_visualization_plot', 'run_pathway_enrichment', 'run_pathway_crosstalk', 'run_metabolite_msea',
-            'query_reactome', 'query_gene_list', 'search_single_gene', 'compose_figure_panels',
+            'query_reactome', 'query_gene_list', 'search_single_gene', 'query_result_table', 'query_pathway_results', 'compose_figure_panels',
             'create_custom_plot_template',
         }
         steps = [
@@ -44082,7 +46712,13 @@ def custom_plot(inputs, params, output):
                 self._render_ai_chat()
             return
 
-        if self._ai_request_mentions_local_execution(question) and self._ai_message_contains_windows_path(question):
+        # A supported input can intentionally take the model-planning route.
+        # Skipping direct auto-analysis does not mean its path is inaccessible.
+        if (
+            not detected_files
+            and self._ai_request_mentions_local_execution(question)
+            and self._ai_message_contains_windows_path(question)
+        ):
             self.ai_messages.append({
                 'role': 'assistant',
                 'content': (
@@ -44206,7 +46842,7 @@ def custom_plot(inputs, params, output):
 
     def _ai_guide_screenshot_root(self):
         base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        root = os.path.join(base_dir, 'Gene2DiseaseTools', 'ai_guide_screenshots_en_v6')
+        root = os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_guide_screenshots_en_v6')
         os.makedirs(root, exist_ok=True)
         return root
 
@@ -44749,7 +47385,7 @@ def custom_plot(inputs, params, output):
 
     def _ai_feature_preview_root(self):
         base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        root = os.path.join(base_dir, 'Gene2DiseaseTools', 'ai_feature_previews_v2')
+        root = os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_feature_previews_v2')
         os.makedirs(root, exist_ok=True)
         return root
 
@@ -45629,10 +48265,9 @@ def custom_plot(inputs, params, output):
             self.temp_file_list.addItem(placeholder)
 
     def _load_temp_files(self):
-        """Scan the configured Temp Files folder and populate the Temp Files list."""
+        """Scan only this session's private folder for the Temp Files list."""
         self.temp_file_list.clear()
         self.temp_files_map = {}
-        os.makedirs(self.temp_dir, exist_ok=True)
         files = sorted(os.listdir(self.temp_dir)) if os.path.exists(self.temp_dir) else []
         for file_name in files:
             full_path = os.path.join(self.temp_dir, file_name)
@@ -45648,8 +48283,8 @@ def custom_plot(inputs, params, output):
 
     def _is_path_in_dir(self, path, directory):
         try:
-            path = os.path.abspath(path)
-            directory = os.path.abspath(directory)
+            path = os.path.normcase(os.path.realpath(path))
+            directory = os.path.normcase(os.path.realpath(directory))
             return os.path.commonpath([path, directory]) == directory
         except Exception:
             return False
@@ -45680,12 +48315,15 @@ def custom_plot(inputs, params, output):
             counter += 1
 
     def _copy_file_to_temp_dir(self, file_path):
+        self.temp_dir = self._storage_temp_files_dir()
         os.makedirs(self.temp_dir, exist_ok=True)
         source_path = os.path.abspath(file_path)
         if self._is_path_in_dir(source_path, self.temp_dir):
+            self._temp_owned_paths.add(source_path)
             return source_path
         dest_path = self._unique_file_path(self.temp_dir, os.path.basename(source_path))
         shutil.copy2(source_path, dest_path)
+        self._temp_owned_paths.add(dest_path)
         return dest_path
 
     def _current_temp_file_paths(self):
@@ -45700,55 +48338,38 @@ def custom_plot(inputs, params, output):
                 paths.append(path)
         return paths
 
-    def _migrate_visible_temp_files_to_dir(self, target_dir, old_temp_dir=None):
-        os.makedirs(target_dir, exist_ok=True)
-        old_temp_dir = os.path.abspath(old_temp_dir or getattr(self, 'temp_dir', ''))
-        for old_path in list(self._current_temp_file_paths()):
-            if not old_path or not os.path.exists(old_path):
-                continue
-            if self._is_path_in_dir(old_path, target_dir):
-                continue
-            new_path = self._unique_file_path(target_dir, os.path.basename(old_path))
-            try:
-                shutil.copy2(old_path, new_path)
-                if old_temp_dir and self._is_path_in_dir(old_path, old_temp_dir):
-                    try:
-                        os.remove(old_path)
-                    except Exception:
-                        pass
-            except Exception:
-                continue
-
     def _delete_all_temp_files(self):
-        """Delete files tracked in the configured Temp Files folder."""
-        temp_dir = os.path.abspath(getattr(self, 'temp_dir', None) or self._storage_temp_files_dir())
-        if not temp_dir or os.path.abspath(temp_dir) in (os.path.abspath(os.sep), os.path.abspath(os.path.expanduser('~'))):
+        """Delete tracked temporary copies only within this session's private folder."""
+        session_dir = getattr(self, '_temp_session_dir', None)
+        parent = getattr(self, '_temp_session_parent', None)
+        if not session_dir or not parent:
+            return False
+        session_dir = os.path.normcase(os.path.realpath(session_dir))
+        if os.path.dirname(session_dir) != os.path.normcase(os.path.realpath(parent)):
+            return False
+        if not os.path.basename(session_dir).startswith('session_'):
             return False
         deleted_any = False
-        paths = list(self._current_temp_file_paths())
-        if os.path.isdir(temp_dir):
-            for name in os.listdir(temp_dir):
-                path = os.path.join(temp_dir, name)
-                if path not in paths:
-                    paths.append(path)
+        paths = set(getattr(self, '_temp_owned_paths', set()))
         for path in paths:
-            if not path or not self._is_path_in_dir(path, temp_dir):
+            if not path or not self._is_path_in_dir(path, session_dir):
                 continue
             try:
-                if os.path.isdir(path) and not os.path.islink(path):
-                    shutil.rmtree(path)
-                elif os.path.exists(path):
+                # Do not recursively delete directories or follow links.
+                if os.path.isfile(path) and not os.path.islink(path):
                     os.remove(path)
-                deleted_any = True
-            except Exception:
+                    deleted_any = True
+            except OSError:
                 continue
+        try:
+            os.rmdir(session_dir)  # Only succeeds when nothing else remains.
+        except OSError:
+            pass
+        self._temp_owned_paths = {path for path in paths if os.path.exists(path)}
         if getattr(self, '__dict__', {}).get('temp_file_list') is not None:
-            self.temp_file_list.clear()
-            self.temp_files_map = {}
-            self._add_temp_placeholder()
-            self._sync_sidebar_cache_list_heights()
+            self._load_temp_files()
         return deleted_any
-    
+
     def _temp_display_name_for_file(self, file_path):
         """Show structured result files by result-folder context instead of long filenames."""
         try:
@@ -45771,7 +48392,7 @@ def custom_plot(inputs, params, output):
         return os.path.basename(file_path)
 
     def add_temp_file(self, file_path):
-        """Copy a file into the Temp Files folder and add it to the Temp Files list."""
+        """Copy a file into this session's private folder and list the copy."""
         if not file_path or not os.path.exists(file_path):
             return
         if os.path.getsize(file_path) == 0:
@@ -46006,6 +48627,8 @@ def custom_plot(inputs, params, output):
             except Exception as e:
                 QMessageBox.critical(self, self._tr('dialog_error'), self._tr('msg_failed_rename').format(error=str(e)))
                 return
+            self._temp_owned_paths.discard(old_path)
+            self._temp_owned_paths.add(new_path)
             if old_name in self.temp_files_map:
                 self.temp_files_map.pop(old_name)
                 self.temp_files_map[new_name] = new_path
@@ -47925,23 +50548,26 @@ def custom_plot(inputs, params, output):
         )
 
     def _pathway_infer_feature_space(self, df=None, feature_col=None, source_path='', pathway_sets=None):
-        """Infer whether a pathway-analysis input/GMT is gene-like or metabolite-like."""
+        """Prefer declared layers and ID values over incidental annotation columns."""
         text_parts = [source_path]
         if df is not None and not getattr(df, 'empty', True):
-            text_parts.extend(str(col) for col in df.columns)
-            if 'omics_type' in df.columns:
+            omics_col = self._pathway_pick_column(
+                df, ('omics_type', 'resolved_omics_type', 'omics', 'layer', 'assay', 'data_type')
+            )
+            if omics_col:
                 from function.multiomics_gsea import omics_layers
-                detected_layers = omics_layers(df['omics_type'].dropna().astype(str).tolist())
+                detected_layers = omics_layers(df[omics_col].dropna().astype(str).tolist())
                 if len(detected_layers) >= 2:
                     return 'multiomics'
-                text_parts.extend(df['omics_type'].dropna().astype(str).head(50).tolist())
-        text = ' '.join(text_parts).lower()
-        if any(token in text for token in ('metabolome', 'metabolomic', 'metabolite', 'compound', 'hmdb', 'kegg_compound')):
-            return 'metabolite'
+                if detected_layers == ['metabolome']:
+                    return 'metabolite'
+                if detected_layers in (['transcriptome'], ['proteome']):
+                    return 'gene'
 
         tokens = []
         if df is not None and feature_col and feature_col in df.columns:
-            tokens = df[feature_col].dropna().astype(str).head(200).tolist()
+            tokens = df[feature_col].dropna().astype(str).str.strip()
+            tokens = tokens[tokens.ne('')].head(200).tolist()
         elif pathway_sets:
             for members in pathway_sets.values():
                 tokens.extend(str(member) for member in list(members)[:40])
@@ -47951,7 +50577,50 @@ def custom_plot(inputs, params, output):
             metabolite_like = sum(1 for token in tokens if self._pathway_is_metabolite_token(token))
             if metabolite_like >= max(3, int(len(tokens) * 0.2)):
                 return 'metabolite'
+            if self._pathway_norm_col(feature_col) in ('genesymbol', 'symbol'):
+                return 'gene'
+
+        # A shared export schema may contain all-empty compound_id columns on
+        # gene/protein tables. Such columns carry no feature-space evidence.
+        if df is not None and not getattr(df, 'empty', True):
+            for col in df.columns:
+                values = df[col].dropna().astype(str).str.strip()
+                if values.ne('').any():
+                    text_parts.append(str(col))
+        text = ' '.join(str(part or '') for part in text_parts).lower()
+        if any(token in text for token in ('metabolome', 'metabolomic', 'metabolite', 'compound', 'hmdb', 'kegg_compound')):
+            return 'metabolite'
         return 'gene'
+
+    def _pathway_default_feature_column(self, df, source_path=''):
+        """Choose a populated ID column in the declared layer's ID space."""
+        space = self._pathway_infer_feature_space(df, source_path=source_path)
+        if space == 'multiomics':
+            aliases = (
+                'feature_key', 'pathway_input_id', 'mapped_id', 'gene_symbol', 'gene_name',
+                'gene', 'symbol', 'canonical_id', 'representative_feature',
+                'feature_name', 'metabolite', 'metabolite_name', 'compound_id',
+                'compound', 'compound_name', 'feature_id', 'id'
+            )
+        elif space == 'metabolite':
+            aliases = (
+                'compound_id', 'canonical_id', 'mapped_id', 'pathway_input_id',
+                'metabolite', 'metabolite_name', 'compound', 'compound_name',
+                'feature_id', 'gene_name', 'gene_symbol', 'id'
+            )
+        else:
+            aliases = (
+                'gene_symbol', 'gene_name', 'gene', 'symbol',
+                'pathway_input_id', 'feature_key', 'representative_feature',
+                'canonical_id', 'mapped_id', 'feature_name', 'feature_id', 'id'
+            )
+        for alias in aliases:
+            col = self._pathway_pick_column(df, (alias,))
+            if col is not None:
+                values = df[col].dropna().astype(str).str.strip()
+                if values.ne('').any():
+                    return col
+        return df.columns[0]
 
     def _pathway_overlap_count(self, query_features, pathway_members):
         query_keys = {self._pathway_feature_key(value) for value in query_features if self._pathway_clean_feature_id(value)}
@@ -48199,6 +50868,9 @@ def custom_plot(inputs, params, output):
         metadata = getattr(self, 'pathway_analysis_input_metadata', {}) or {}
         metadata.update({
             'feature_col': gene_col,
+            'feature_space': self._pathway_infer_feature_space(
+                source_df, feature_col=gene_col, source_path=metadata.get('source_file', '')
+            ),
             'rank_col': rank_col,
             'padj_col': self.pathway_padj_col_combo.currentText().strip(),
             'significance_col': self.pathway_padj_col_combo.currentText().strip(),
@@ -48876,7 +51548,7 @@ def custom_plot(inputs, params, output):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             'Select ORA Background Gene File',
-            '',
+            self._storage_import_start_dir(),
             'Gene Tables (*.csv *.tsv *.txt *.xlsx *.xls);;All Files (*)'
         )
         if file_path:
@@ -48907,7 +51579,7 @@ def custom_plot(inputs, params, output):
         file_path, _ = QFileDialog.getOpenFileName(
             self, 
             self._tr('dlg_select_data_file'),
-            '', 
+            self._storage_import_start_dir(),
             'CSV Files (*.csv);;Text Files (*.txt);;Excel Files (*.xlsx *.xls);;All Files (*)'
         )
         if file_path:
@@ -48965,25 +51637,8 @@ def custom_plot(inputs, params, output):
             omics_col_name = self._pathway_pick_column(
                 df, ('omics_type', 'omics', 'layer', 'assay', 'data_type')
             )
-            mixed_omics = False
-            if omics_col_name:
-                from function.multiomics_gsea import omics_layers
-                mixed_omics = len(omics_layers(df[omics_col_name].dropna().astype(str).tolist())) >= 2
-            feature_aliases = (
-                'feature_key', 'pathway_input_id', 'gene_symbol', 'gene_name',
-                'gene', 'symbol', 'canonical_id', 'representative_feature',
-                'feature_name', 'metabolite', 'metabolite_name', 'compound',
-                'compound_name', 'feature_id', 'id'
-            ) if mixed_omics else (
-                'gene_symbol', 'gene_name', 'gene', 'symbol',
-                'pathway_input_id', 'feature_key', 'representative_feature',
-                'feature_name', 'metabolite', 'metabolite_name', 'compound',
-                'compound_name', 'feature_id', 'id'
-            )
-            feature_col_name = self._pathway_pick_column(
-                df,
-                feature_aliases,
-                default=df.columns[0]
+            feature_col_name = self._pathway_default_feature_column(
+                df, source_path=file_path
             )
             from function.multiomics_gsea import pick_numeric_rank_column
             rank_col_name = pick_numeric_rank_column(
@@ -49103,7 +51758,7 @@ def custom_plot(inputs, params, output):
         file_path, _ = QFileDialog.getOpenFileName(
             self, 
             self._tr('dlg_select_gmt_file'),
-            '', 
+            self._storage_import_start_dir(),
             file_filters,
             gmt_filter,
         )
@@ -49919,6 +52574,7 @@ def custom_plot(inputs, params, output):
             )
         return cleaned_gene_sets
 
+    @_record_detail_operation("gsea_permutations")
     def run_gsea_analysis(self, fdr_threshold=0.05, pathway_analysis_data=None, pathway_sets=None,
                           gmt_file_path=None, progress_callback=None, store_results=True,
                           output_dir=None, threshold_metric='fdr_le', permutation_num=1000,
@@ -49953,6 +52609,7 @@ def custom_plot(inputs, params, output):
             sorted_genes = sorted(gene_log2fc.items(), key=lambda x: x[1], reverse=True)
             sorted_gene_names = [item[0] for item in sorted_genes]
             sorted_log2fc = [item[1] for item in sorted_genes]
+            _detail_materials.ranked_input(getattr(self, "_ai_detail_recorder", None), analysis_data, actual_ranked=sorted_genes)
             
             # 2. 准备通路集
             if not pathway_sets:
@@ -57982,7 +60639,7 @@ def custom_plot(inputs, params, output):
             if role == 'secondary' else self.vis_scientific_panel_primary_edit
         )
         current = edit.text().strip()
-        start_dir = os.path.dirname(current) if os.path.isfile(current) else os.getcwd()
+        start_dir = os.path.dirname(current) if os.path.isfile(current) else self._storage_import_start_dir()
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             'Select Multi-Omics Plotting Data',
@@ -59241,7 +61898,7 @@ def custom_plot(inputs, params, output):
             self._update_composer_release_button(None)
 
     def _add_composer_files(self, use_cache=False):
-        start_dir = ''
+        start_dir = self._storage_import_start_dir()
         if use_cache:
             cache_dir = getattr(self, 'cache_dir', None) or self._storage_page_selection_files_dir()
             start_dir = cache_dir if os.path.exists(cache_dir) else ''
@@ -61066,7 +63723,7 @@ def custom_plot(inputs, params, output):
     def _browse_pvalue_file(self, chart_type):
         """Browse GSEA result file for p-value annotation"""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, 'Select GSEA Result File', '',
+            self, 'Select GSEA Result File', self._storage_import_start_dir(),
             'CSV Files (*.csv);;Text Files (*.txt);;Excel Files (*.xlsx *.xls);;All Files (*)')
         if file_path:
             if chart_type == 'pathway':
@@ -63408,7 +66065,7 @@ def custom_plot(inputs, params, output):
             file_filter = 'CSV文件 (*.csv);;Excel文件 (*.xlsx *.xls);;TSV文件 (*.tsv);;All files (*)'
         
         file_path, _ = QFileDialog.getOpenFileName(
-            self, '选择数据文件', '', file_filter
+            self, '选择数据文件', self._storage_import_start_dir(), file_filter
         )
         if file_path:
             if plot_type == 'volcano':
@@ -63959,7 +66616,7 @@ def custom_plot(inputs, params, output):
             self._sync_multi_group_side_controls(chart_key)
 
     def _browse_multi_group_file(self, chart_key, idx, field_key, spec, use_cache=False):
-        start_dir = ''
+        start_dir = self._storage_import_start_dir()
         if use_cache:
             cache_dir = getattr(self, 'cache_dir', None) or self._storage_page_selection_files_dir()
             start_dir = cache_dir if os.path.exists(cache_dir) else ''
@@ -64293,7 +66950,7 @@ def custom_plot(inputs, params, output):
     def _add_heatmap_dataset(self):
         """添加热图数据集"""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, self._tr('dlg_select_dataset_file'), "",
+            self, self._tr('dlg_select_dataset_file'), self._storage_import_start_dir(),
             "Data Files (*.csv *.xlsx *.xls *.tsv *.txt);;All Files (*)"
         )
         if file_path:
@@ -64330,7 +66987,7 @@ def custom_plot(inputs, params, output):
 
     def _add_ridge_gsea_dataset(self):
         """打开文件对话框添加 GSEA 文件到多文件列表"""
-        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_gsea_result_file'), "", "CSV/Excel files (*.csv *.xlsx *.xls *.tsv)")
+        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_gsea_result_file'), self._storage_import_start_dir(), "CSV/Excel files (*.csv *.xlsx *.xls *.tsv)")
         if file_path:
             item = QListWidgetItem(os.path.basename(file_path))
             item.setData(Qt.UserRole, file_path)
@@ -64354,7 +67011,7 @@ def custom_plot(inputs, params, output):
             self._update_ridge_mg_colors()
 
     def _add_ridge_pvalue_dataset(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_pvalue_result_file'), "", "CSV/Excel files (*.csv *.xlsx *.xls *.tsv)")
+        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_pvalue_result_file'), self._storage_import_start_dir(), "CSV/Excel files (*.csv *.xlsx *.xls *.tsv)")
         if file_path:
             item = QListWidgetItem(os.path.basename(file_path))
             item.setData(Qt.UserRole, file_path)
@@ -64644,14 +67301,14 @@ def custom_plot(inputs, params, output):
             self._rebuild_ridge_group_ui()
 
     def _browse_ridge_group_gsea(self, idx):
-        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_gsea_file'), "", "Data files (*.csv *.xlsx *.xls *.tsv)")
+        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_gsea_file'), self._storage_import_start_dir(), "Data files (*.csv *.xlsx *.xls *.tsv)")
         if file_path:
             self.vis_ridge_multi_groups[idx]['gsea_path'] = file_path
             self.vis_ridge_multi_groups[idx]['name'] = os.path.splitext(os.path.basename(file_path))[0]
             self._rebuild_ridge_group_ui()
 
     def _browse_ridge_group_pvalue(self, idx):
-        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_pvalue_file'), "", "Data files (*.csv *.xlsx *.xls *.tsv)")
+        file_path, _ = QFileDialog.getOpenFileName(self, self._tr('dlg_select_pvalue_file'), self._storage_import_start_dir(), "Data files (*.csv *.xlsx *.xls *.tsv)")
         if file_path:
             self.vis_ridge_multi_groups[idx]['pvalue_path'] = file_path
             if not self.vis_ridge_multi_groups[idx].get('gsea_path'):
@@ -64700,7 +67357,7 @@ def custom_plot(inputs, params, output):
     def _add_comparison_dataset(self):
         """Add a comparison file path; data is read only when drawing/loading."""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, self._tr('dlg_select_dataset_file'), "",
+            self, self._tr('dlg_select_dataset_file'), self._storage_import_start_dir(),
             "Data Files (*.csv *.xlsx *.xls *.tsv);;All Files (*)"
         )
         if file_path:
@@ -64790,7 +67447,7 @@ def custom_plot(inputs, params, output):
     def _add_network_dataset(self):
         """添加 Network Chart 多组数据文件"""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, self._tr('dlg_select_dataset_file'), "",
+            self, self._tr('dlg_select_dataset_file'), self._storage_import_start_dir(),
             "Data Files (*.csv *.xlsx *.xls *.tsv *.txt);;All Files (*)"
         )
         if file_path:
@@ -64892,7 +67549,7 @@ def custom_plot(inputs, params, output):
     def _add_bubble_dataset(self):
         """添加 Bubble Plot 多组数据文件"""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, self._tr('dlg_select_gsea_result_file'), "",
+            self, self._tr('dlg_select_gsea_result_file'), self._storage_import_start_dir(),
             "Data Files (*.csv *.xlsx *.xls *.tsv *.txt);;All Files (*)"
         )
         if file_path:
@@ -65880,7 +68537,7 @@ def custom_plot(inputs, params, output):
                         f'Cytoscape/CyREST was not used. Local high-resolution figure and XGMML were saved. Reason: {status.get("reason", "not available")}'
                     )
             self._display_plot_inline(fig, title)
-            QMessageBox.information(self, 'Functional Evidence Network', f'Figure and network tables were saved to:\n{output_dir}')
+            QMessageBox.success(self, 'Functional Evidence Network', f'Figure and network tables were saved to:\n{output_dir}')
         except Exception as e:
             QMessageBox.critical(self, 'Functional Evidence Network Error', str(e))
 
@@ -65960,7 +68617,7 @@ def custom_plot(inputs, params, output):
             if os.path.exists(output_path) and hasattr(self, 'add_temp_file'):
                 self.add_temp_file(output_path)
             self._display_plot_inline(fig, title)
-            QMessageBox.information(self, 'Four-Method Hub Network', f'Figure and four-method hub tables were saved to:\n{output_dir}')
+            QMessageBox.success(self, 'Four-Method Hub Network', f'Figure and four-method hub tables were saved to:\n{output_dir}')
         except Exception as e:
             QMessageBox.critical(self, 'Four-Method Hub Network Error', str(e))
 
@@ -70518,7 +73175,7 @@ def custom_plot(inputs, params, output):
     def _select_group_config_path(self, target_edit):
         """Select a group config path without applying it."""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, self._tr('dlg_select_group_config_file'), '',
+            self, self._tr('dlg_select_group_config_file'), self._storage_import_start_dir(),
             'CSV Files (*.csv);;Excel Files (*.xlsx *.xls);;All Files (*)')
         if file_path:
             target_edit.setText(file_path)
@@ -70776,7 +73433,8 @@ def custom_plot(inputs, params, output):
 
 def main():
     app = QApplication(sys.argv)
-    icon_path = get_resource_path(os.path.join('assets', 'app_icon_lightbridge.ico'))
+    app.setApplicationName("Gene2Disease")
+    icon_path = get_resource_path(os.path.join('assets', 'app_icon_g2d_wordmark.ico'))
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
     window = GeneDiseaseApp()
@@ -70788,6 +73446,7 @@ if __name__ == '__main__':
     # 这可以防止子进程创建新窗口
     import multiprocessing
     multiprocessing.freeze_support()
+    if '--g2d-self-check' in sys.argv:
+        from agent.release_self_check import main as release_self_check_main
+        raise SystemExit(release_self_check_main(GeneDiseaseApp))
     main()
-
-

@@ -15,17 +15,36 @@ import importlib.metadata
 import math
 import os
 import re
+import sys
 import tempfile
 import warnings
+import traceback
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from .cache_policy import cache_controlled, cache_reads_allowed, cache_writes_allowed, cache_policy_record, note_cache_event
+
+try:
+    from function.significance_policy import policy_from_question, select_rows
+except ImportError:
+    from Connect.function.significance_policy import policy_from_question, select_rows
+
+try:
+    from Connect.function.resource_paths import resource_path
+except ImportError:
+    from function.resource_paths import resource_path
+
 from .table_inspection import read_tabular_tables
-from .go_overrepresentation import GO_ANALYSIS_SCHEMA_VERSION, go_bp_overrepresentation
+from .task_artifacts import (
+    CollectionArchive, archive_snapshot, restore_snapshot, record_stage, capture_scope, replace_file,
+)
+from .go_overrepresentation import GO_ANALYSIS_SCHEMA_VERSION, go_bp_overrepresentation, _parse_obo, _simplify_wang
 from .answer_verifier import compare_answers
+from .differential_analysis import run_deseq2_model
+from .deseq2_policy import current_deseq2_engine, deseq2_request, requested_deseq2_engine
 from .local_rnaseq import (
     asxl1_analysis,
     combination_treatment_analysis,
@@ -88,7 +107,7 @@ IDENTIFIER_COLUMNS = (
 )
 
 ANALYSIS_CACHE_SCHEMA = 1
-TASK_RESULT_CACHE_SCHEMA = 9
+TASK_RESULT_CACHE_SCHEMA = 11
 FILE_SIGNATURE_CACHE_SCHEMA = 1
 _ANALYSIS_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _GO_ANALYSIS_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
@@ -127,12 +146,28 @@ _ANALYSIS_RUNTIME_VERSIONS = {
 def _solver_code_fingerprint() -> str:
     digest = hashlib.sha256()
     directory = Path(__file__).resolve().parent
+    digest.update(b"g2d-precision-fast-20261015-r1")
+    if getattr(sys, "frozen", False):
+        manifest = Path(sys._MEIPASS) / "resources/runtime_manifest.json"
+        if manifest.is_file():
+            digest.update(manifest.read_bytes())
+            return digest.hexdigest()
     for name in (
         "task_solver.py",
         "differential_analysis.py",
+        "deseq2_policy.py",
+        "cache_policy.py",
+        "../function/r_deseq2.py",
+        "category_anova.py",
+        "precision_inference.py",
         "analysis_spec.py",
         "result_audit.py",
         "table_inspection.py",
+        "task_artifacts.py",
+        "local_rnaseq.py",
+        "go_overrepresentation.py",
+        "../function/pca_variance.py",
+        "../function/significance_policy.py",
     ):
         path = directory / name
         try:
@@ -148,7 +183,7 @@ _SOLVER_CODE_FINGERPRINT = _solver_code_fingerprint()
 
 def _file_signature_cache_root() -> Path:
     configured = os.environ.get("GENE2DISEASE_CACHE_DIR", "").strip()
-    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools"
+    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast"
     root = base / "file_signature_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -156,26 +191,27 @@ def _file_signature_cache_root() -> Path:
 
 def _sampled_file_digest(path: Path, *, size: int, mtime_ns: int) -> str:
     digest_key = (str(path.resolve()).casefold(), size, mtime_ns)
-    digest_value = _FILE_DIGEST_CACHE.get(digest_key)
+    digest_value = _FILE_DIGEST_CACHE.get(digest_key) if cache_reads_allowed("file_digest") else None
     if digest_value is not None:
         return digest_value
 
     path_key = hashlib.sha256(digest_key[0].encode("utf-8")).hexdigest()
-    try:
-        cache_file = _file_signature_cache_root() / f"{path_key}.json"
-        payload = json.loads(cache_file.read_text(encoding="utf-8"))
-        if (
-            int(payload.get("schema", -1)) == FILE_SIGNATURE_CACHE_SCHEMA
-            and payload.get("path") == digest_key[0]
-            and int(payload.get("size", -1)) == size
-            and int(payload.get("mtime_ns", -1)) == mtime_ns
-            and isinstance(payload.get("sample_sha256"), str)
-        ):
-            digest_value = str(payload["sample_sha256"])
-            _FILE_DIGEST_CACHE[digest_key] = digest_value
-            return digest_value
-    except (OSError, ValueError, TypeError):
-        pass
+    if cache_reads_allowed("file_digest_disk"):
+        try:
+            cache_file = _file_signature_cache_root() / f"{path_key}.json"
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            if (
+                int(payload.get("schema", -1)) == FILE_SIGNATURE_CACHE_SCHEMA
+                and payload.get("path") == digest_key[0]
+                and int(payload.get("size", -1)) == size
+                and int(payload.get("mtime_ns", -1)) == mtime_ns
+                and isinstance(payload.get("sample_sha256"), str)
+            ):
+                digest_value = str(payload["sample_sha256"])
+                _FILE_DIGEST_CACHE[digest_key] = digest_value
+                return digest_value
+        except (OSError, ValueError, TypeError):
+            pass
 
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -184,28 +220,29 @@ def _sampled_file_digest(path: Path, *, size: int, mtime_ns: int) -> str:
             handle.seek(offset)
             digest.update(handle.read(4096))
     digest_value = digest.hexdigest()
-    _FILE_DIGEST_CACHE[digest_key] = digest_value
-    try:
-        root = _file_signature_cache_root()
-        cache_file = root / f"{path_key}.json"
-        temporary = root / f"{path_key}.{os.getpid()}.tmp"
-        temporary.write_text(
-            json.dumps(
-                {
-                    "schema": FILE_SIGNATURE_CACHE_SCHEMA,
-                    "path": digest_key[0],
-                    "size": size,
-                    "mtime_ns": mtime_ns,
-                    "sample_sha256": digest_value,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        os.replace(temporary, cache_file)
-    except OSError:
-        pass
+    if cache_writes_allowed("file_digest"):
+        _FILE_DIGEST_CACHE[digest_key] = digest_value
+        try:
+            root = _file_signature_cache_root()
+            cache_file = root / f"{path_key}.json"
+            temporary = root / f"{path_key}.{os.getpid()}.tmp"
+            temporary.write_text(
+                json.dumps(
+                    {
+                        "schema": FILE_SIGNATURE_CACHE_SCHEMA,
+                        "path": digest_key[0],
+                        "size": size,
+                        "mtime_ns": mtime_ns,
+                        "sample_sha256": digest_value,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(temporary, cache_file)
+        except OSError:
+            pass
     return digest_value
 
 
@@ -227,12 +264,12 @@ def _dataset_signature(
         if include_mtime:
             record = (*record, mtime_ns)
         records.append(record)
-    return (namespace, *records)
+    return (namespace, current_deseq2_engine(), *records)
 
 
 def _analysis_cache_root() -> Path:
     configured = os.environ.get("GENE2DISEASE_CACHE_DIR", "").strip()
-    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools"
+    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast"
     root = base / "solver_analysis_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -242,6 +279,7 @@ def _analysis_cache_key(signature: Tuple[Any, ...]) -> str:
     payload = {
         "schema": ANALYSIS_CACHE_SCHEMA,
         "signature": signature,
+        "solver_code_fingerprint": _SOLVER_CODE_FINGERPRINT,
         "runtime_versions": _ANALYSIS_RUNTIME_VERSIONS,
     }
     encoded = json.dumps(
@@ -258,8 +296,11 @@ def _analysis_cache_get(
     signature: Tuple[Any, ...],
     *,
     source_files: Iterable[Path] = (),
+    artifact_context: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    cached = _ANALYSIS_CACHE.get(signature)
+    if not cache_reads_allowed("analysis"):
+        return None
+    cached = _ANALYSIS_CACHE.get(signature) if cache_reads_allowed("analysis_memory") else None
     cache_status = "memory_hit"
     if cached is None:
         key = _analysis_cache_key(signature)
@@ -278,7 +319,14 @@ def _analysis_cache_get(
         except (OSError, ValueError, TypeError):
             return None
 
+    if not _usable_cache_result(cached):
+        note_cache_event("analysis", "invalid_rejected")
+        return None
+    note_cache_event("analysis", cache_status)
     result = _copy_json_mapping(cached)
+    if artifact_context is not None and not restore_snapshot(artifact_context, result.get("_artifact_snapshot")):
+        return None
+    result.pop("_artifact_snapshot", None)
     current_files = [str(path) for path in source_files]
     if current_files and "files" in result:
         result["files"] = current_files
@@ -286,10 +334,14 @@ def _analysis_cache_get(
     return result
 
 
-def _analysis_cache_set(signature: Tuple[Any, ...], result: Dict[str, Any]) -> None:
+def _analysis_cache_set(signature: Tuple[Any, ...], result: Dict[str, Any], *, artifact_context: Any = None) -> None:
+    if not cache_writes_allowed("analysis") or not _usable_cache_result(result):
+        return
     stored = _copy_json_mapping({
         key: value for key, value in result.items() if key != "analysis_cache_status"
     })
+    if artifact_context is not None:
+        stored["_artifact_snapshot"] = archive_snapshot(artifact_context)
     _ANALYSIS_CACHE[signature] = stored
     result["analysis_cache_status"] = "computed"
     key = _analysis_cache_key(signature)
@@ -319,7 +371,7 @@ def _analysis_cache_set(signature: Tuple[Any, ...], result: Dict[str, Any]) -> N
 
 def _task_result_cache_root() -> Path:
     configured = os.environ.get("GENE2DISEASE_CACHE_DIR", "").strip()
-    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools"
+    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast"
     root = base / "task_result_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -393,6 +445,7 @@ def _task_result_cache_key(
         "schema": TASK_RESULT_CACHE_SCHEMA,
         "solver_code_fingerprint": _SOLVER_CODE_FINGERPRINT,
         "question": question,
+        "deseq2_engine": bundle.get("_deseq2_engine", current_deseq2_engine()),
         "solver_policy": solver_policy,
         "inputs": inputs,
         "runtime_versions": _ANALYSIS_RUNTIME_VERSIONS,
@@ -422,7 +475,29 @@ def _rebind_cached_files(result: Dict[str, Any], bundle: Dict[str, Any]) -> None
         result["files_used"] = rebound
 
 
+def _usable_cache_result(result: Dict[str, Any]) -> bool:
+    """Do not perpetuate failed identifier acquisition as a biological negative."""
+    if result.get("status") in (ERROR_STATUS, "unsupported", "needs_clarification"):
+        return False
+    if result.get("method") == "replicate_reactome_ora_failed":
+        return False
+    if "mapping" in result and result.get("submitted_count", 0) and not result.get("mapping"):
+        return False
+    if result.get("engine") == "Reactome Analysis Service identifier-list ORA" and not result.get("rows"):
+        return False
+    conditions = (result.get("details") or {}).get("conditions") or {}
+    if str(result.get("method", "")).startswith("replicate_reactome_") and isinstance(conditions, dict):
+        for condition in conditions.values():
+            if (condition.get("foreground_count", 0) > 0
+                    and condition.get("engine") == "Reactome Analysis Service identifier-list ORA"
+                    and condition.get("pathway_count", 0) == 0):
+                return False
+    return True
+
+
 def _task_result_cache_get(key: str, bundle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not cache_reads_allowed("task_result"):
+        return None
     try:
         cache_file = _task_result_cache_root() / f"{key}.json"
         payload = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -436,16 +511,17 @@ def _task_result_cache_get(key: str, bundle: Dict[str, Any]) -> Optional[Dict[st
         result = dict(payload["result"])
     except (OSError, ValueError, TypeError):
         return None
+    if not _usable_cache_result(result):
+        note_cache_event("task_result", "invalid_rejected")
+        return None
+    note_cache_event("task_result", "disk_hit")
     _rebind_cached_files(result, bundle)
     result.setdefault("details", {})["task_result_cache"] = "disk_hit"
     return result
 
 
 def _task_result_cache_set(key: str, result: Dict[str, Any]) -> None:
-    if (
-        result.get("status") == ERROR_STATUS
-        or result.get("method") == "replicate_reactome_ora_failed"
-    ):
+    if not cache_writes_allowed("task_result") or not _usable_cache_result(result):
         return
     stored = _copy_json_mapping(result)
     stored.setdefault("details", {}).pop("task_result_cache", None)
@@ -493,7 +569,7 @@ def _clean_question_text(bundle: Dict[str, Any], user_request: str = "") -> str:
     primary_path = Path(str(primary)) if primary else None
     if primary_path and primary_path.exists() and primary_path.is_file() and not is_answer_key_path(primary_path):
         try:
-            text = primary_path.read_text(encoding="utf-8-sig", errors="replace")[:20000]
+            text = primary_path.read_text(encoding="utf-8-sig", errors="replace")
             if primary_path.suffix.casefold() == ".json":
                 payload = json.loads(text)
                 if isinstance(payload, dict):
@@ -591,7 +667,7 @@ def _mapping_norm_workbook_tables(workbook_path: Path) -> Tuple[pd.DataFrame, pd
     """
 
     signature = _dataset_signature([workbook_path], "mapping_norm_workbook_tables")
-    cached = _MAPPING_NORM_WORKBOOK_CACHE.get(signature)
+    cached = _MAPPING_NORM_WORKBOOK_CACHE.get(signature) if cache_reads_allowed("mapping_workbook") else None
     if cached is not None:
         return cached
 
@@ -616,8 +692,9 @@ def _mapping_norm_workbook_tables(workbook_path: Path) -> Tuple[pd.DataFrame, pd
         sheet_name="NormCount",
         header=header_row,
     )
-    _MAPPING_NORM_WORKBOOK_CACHE.clear()
-    _MAPPING_NORM_WORKBOOK_CACHE[signature] = (mapping, norm)
+    if cache_writes_allowed("mapping_workbook"):
+        _MAPPING_NORM_WORKBOOK_CACHE.clear()
+        _MAPPING_NORM_WORKBOOK_CACHE[signature] = (mapping, norm)
     return mapping, norm
 
 
@@ -787,7 +864,7 @@ def _select_excel_replicate_pair(
     return ranked[0][3]
 
 
-def _excel_replicate_correlations(path: Path, sheet: Dict[str, Any]) -> Dict[str, Any]:
+def _excel_replicate_correlations(path: Path, sheet: Dict[str, Any], *, artifact_context: Any = None) -> Dict[str, Any]:
     """Compute all condition-level S1/S2 Spearman correlations on one worksheet."""
 
     sheet_name = str(sheet["sheet_name"])
@@ -795,7 +872,7 @@ def _excel_replicate_correlations(path: Path, sheet: Dict[str, Any]) -> Dict[str
         [path],
         f"excel_replicate_spearman_v1::{sheet_name.casefold()}",
     )
-    cached = _analysis_cache_get(signature, source_files=[path])
+    cached = _analysis_cache_get(signature, source_files=[path], artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -851,7 +928,8 @@ def _excel_replicate_correlations(path: Path, sheet: Dict[str, Any]) -> Dict[str
         "identifier_count": int(frame[identifier_column].nunique(dropna=True)) if identifier_column else None,
         "correlations": correlations,
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_excel_replicate_correlations', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -880,7 +958,7 @@ def _solve_excel_replicate_spearman(
         item for item in catalog.get("sheets") or []
         if str(item.get("sheet_name")) == str(selected["sheet_name"])
     )
-    analysis = _excel_replicate_correlations(path, sheet)
+    analysis = _excel_replicate_correlations(path, sheet, artifact_context=bundle)
     pair = (analysis.get("correlations") or {}).get(str(selected["base_key"])) or {}
     rho = pair.get("spearman_rho")
     if rho is None:
@@ -894,6 +972,7 @@ def _solve_excel_replicate_spearman(
             files=[str(path)],
             details={**pair, "sheet_name": selected["sheet_name"]},
         )
+    capture_scope(bundle, '_solve_excel_replicate_spearman', locals())
     return _answered(
         answer=_format_number(rho),
         method="excel_replicate_pairwise_spearman",
@@ -1057,6 +1136,7 @@ def _replicate_minimum_pvalue_foregrounds(
     selected_pairs: Sequence[Mapping[str, str]],
     *,
     threshold: float,
+    artifact_context: Any = None,
 ) -> Dict[str, Any]:
     """Build one foreground per condition using paired-complete minimum p-values."""
 
@@ -1095,6 +1175,7 @@ def _replicate_minimum_pvalue_foregrounds(
             "minimum_pvalue": per_row,
         }).groupby("identifier", sort=False)["minimum_pvalue"].min()
         foreground = per_identifier.index[per_identifier.lt(float(threshold))].tolist()
+        record_stage(artifact_context, "replicate_foreground", condition=pair, paired_values=numeric, included=complete, minimum_pvalues=per_identifier, foreground=foreground, threshold=threshold)
         conditions[str(pair["base_key"])] = {
             "condition": str(pair["base_label"]),
             "s1_column": s1_column,
@@ -1168,8 +1249,7 @@ def _reactome_hierarchy_relation_path(
     if gmt_path is not None:
         candidates.append(gmt_path.with_name("ReactomePathwaysRelation.txt"))
     candidates.append(
-        Path(__file__).resolve().parents[1]
-        / "resources" / "reactome" / "ReactomePathwaysRelation.txt"
+        resource_path("resources/reactome/ReactomePathwaysRelation.txt")
     )
     for path in candidates:
         if path.exists() and path.is_file():
@@ -1487,12 +1567,14 @@ def _solve_excel_replicate_reactome_enrichment(
         list(sheet.get("replicate_pairs") or []),
     )
     if not selected_pairs:
+        capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
         return _clarification(
             reason="No paired replicate condition matched the requested exposure/round.",
             method="replicate_reactome_condition_selection",
             files=[str(workbook_path)],
         )
     if operation == "most_significantly_enriched_pathway" and len(selected_pairs) != 1:
+        capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
         return _clarification(
             reason="The request asks for one top pathway, but more than one replicate condition remains after schema matching.",
             method="replicate_reactome_condition_selection",
@@ -1516,18 +1598,20 @@ def _solve_excel_replicate_reactome_enrichment(
         sheet,
         selected_pairs,
         threshold=foreground_threshold,
+        artifact_context=bundle,
     )
 
     gmt_paths = [path for path in _table_paths(bundle) if path.suffix.casefold() == ".gmt"]
     gene_sets: Dict[str, List[str]] = {}
     gmt_path: Optional[Path] = None
+    gmt_error = ""
     if gmt_paths:
         try:
             gmt_path = gmt_paths[0]
             gene_sets = _read_reactome_gmt_gene_sets(gmt_path)
-        except Exception:
+        except Exception as exc:
+            gmt_error = str(exc)
             gene_sets = {}
-            gmt_path = None
     background = list(inputs["background_identifiers"])
     background_upper = [value.upper() for value in background]
     pathway_universe = set().union(*(set(values) for values in gene_sets.values())) if gene_sets else set()
@@ -1562,6 +1646,7 @@ def _solve_excel_replicate_reactome_enrichment(
     hierarchy_relation_path: Optional[Path] = None
     if operation == "immune_relevant_condition_percentage":
         if not gene_sets or gmt_path is None:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
             return _unsupported(
                 reason="Immune-pathway classification requires a Reactome GMT with stable pathway IDs.",
                 method="replicate_reactome_immune_hierarchy_unavailable",
@@ -1569,6 +1654,7 @@ def _solve_excel_replicate_reactome_enrichment(
             )
         hierarchy_relation_path = _reactome_hierarchy_relation_path(bundle, gmt_path)
         if hierarchy_relation_path is None:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
             return _unsupported(
                 reason=(
                     "Immune-pathway classification requires ReactomePathwaysRelation.txt so the "
@@ -1584,6 +1670,7 @@ def _solve_excel_replicate_reactome_enrichment(
             )
             immune_pathway_ids = set(immune_hierarchy.pop("pathway_ids"))
         except Exception as exc:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
             return _unsupported(
                 reason=f"Could not resolve the Reactome Immune System hierarchy: {exc}",
                 method="replicate_reactome_immune_hierarchy_unavailable",
@@ -1617,6 +1704,7 @@ def _solve_excel_replicate_reactome_enrichment(
             else:
                 analysis = _reactome_ora_rows_for_identifiers(foreground)
         except Exception as exc:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
             return _unsupported(
                 reason=f"Reactome ORA failed for condition {condition['condition']}: {exc}",
                 method="replicate_reactome_ora_failed",
@@ -1627,7 +1715,20 @@ def _solve_excel_replicate_reactome_enrichment(
                 files=[str(workbook_path), *([str(gmt_path)] if gmt_path else [])],
             )
         rows = [dict(row) for row in analysis.get("rows") or []]
+        if not rows and not use_local:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
+            return _unsupported(
+                reason="Reactome returned no usable pathway rows for a nonempty foreground; enrichment acquisition did not complete.",
+                method="replicate_reactome_ora_failed",
+                files=[str(workbook_path), *([str(gmt_path)] if gmt_path else [])],
+                details={"condition": condition["condition"], "foreground_count": len(foreground),
+                         "identifier_mapping": mapping_details, "gmt_error": gmt_error,
+                         "direct_background_overlap": direct_background_overlap,
+                         "mapped_background_overlap": mapped_background_overlap,
+                         "analysis": analysis})
         condition_rows[key] = rows
+        record_stage(bundle, "condition_enrichment", condition=key, foreground=foreground,
+                     background=background_upper, full_results=rows, engine=analysis.get("engine"))
         engine = str(analysis.get("engine") or "")
         engines.append(engine)
         condition_details[key] = {
@@ -1673,6 +1774,7 @@ def _solve_excel_replicate_reactome_enrichment(
                 enriched_condition_keys.append(key)
         denominator = len(condition_rows)
         if denominator == 0:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
             return _clarification(
                 reason="No screening conditions remained after applying the requested exclusions.",
                 method="replicate_reactome_immune_condition_percentage",
@@ -1700,6 +1802,7 @@ def _solve_excel_replicate_reactome_enrichment(
         only_key = next(iter(condition_rows))
         selected_row = _most_significantly_enriched_pathway(condition_rows[only_key]) or {}
         if not selected_row:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
             return _no_significant_result(
                 reason="Reactome returned no pathway rows with a numeric p-value or FDR.",
                 method="replicate_reactome_most_significant_pathway",
@@ -1720,6 +1823,7 @@ def _solve_excel_replicate_reactome_enrichment(
             if top:
                 ranked_conditions.append((_pathway_significance_sort_key(top), key, top))
         if not ranked_conditions:
+            capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
             return _no_significant_result(
                 reason="Reactome returned no pathway rows with a numeric p-value or FDR for any condition.",
                 method="replicate_reactome_strongest_condition",
@@ -1821,6 +1925,7 @@ def _solve_excel_replicate_reactome_enrichment(
             },
         },
     }
+    capture_scope(bundle, '_solve_excel_replicate_reactome_enrichment', locals())
     return _answered(
         answer=answer,
         method=method,
@@ -2038,6 +2143,7 @@ def _solve_gene_table_lookup(question: str, bundle: Dict[str, Any]) -> Optional[
     }
     files = list(dict.fromkeys(item["path"] for item in matches))
     if len(distinct_answers) > 1:
+        capture_scope(bundle, '_solve_gene_table_lookup', locals())
         return _clarification(
             reason="Several schema-compatible tables or duplicate entity rows contain different requested values; the intended source table or duplicate rule must be specified.",
             method="ambiguous_schema_table_lookup",
@@ -2049,6 +2155,7 @@ def _solve_gene_table_lookup(question: str, bundle: Dict[str, Any]) -> Optional[
     answer = distinct_answers[0]
     matched_genes = sorted({item["gene"] for item in matches})
     if len(matched_genes) > 1:
+        capture_scope(bundle, '_solve_gene_table_lookup', locals())
         return _clarification(
             reason="More than one entity candidate from the request matched the supplied tables; identify the intended entity explicitly.",
             method="ambiguous_entity_lookup",
@@ -2079,6 +2186,7 @@ def _solve_gene_table_lookup(question: str, bundle: Dict[str, Any]) -> Optional[
                 "query_was_not_filtered": False,
             }
             if not passes_requested:
+                capture_scope(bundle, '_solve_gene_table_lookup', locals())
                 return _no_significant_result(
                     reason=(
                         f"The requested {mode} range was not met; the observed value was "
@@ -2120,6 +2228,7 @@ def _solve_gene_table_lookup(question: str, bundle: Dict[str, Any]) -> Optional[
                 "message": significance_message,
             }
             evidence_suffix = f" {significance_message}"
+    capture_scope(bundle, '_solve_gene_table_lookup', locals())
     return _answered(
         answer=answer,
         method=f"schema_table_lookup_{mode}",
@@ -2247,6 +2356,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
         return None
     selected = _categorical_status_table(bundle)
     if not selected:
+        capture_scope(bundle, '_solve_methylation_expression_categories', locals())
         return _unsupported(
             reason=(
                 "The request requires paired methylation and differential-expression status columns, "
@@ -2258,6 +2368,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
         )
     if selected.get("ambiguous_candidates"):
         candidates = list(selected["ambiguous_candidates"])
+        capture_scope(bundle, '_solve_methylation_expression_categories', locals())
         return _clarification(
             reason="Multiple tables contain compatible methylation and expression-status columns; specify the intended file or worksheet.",
             method="ambiguous_categorical_status_table",
@@ -2288,6 +2399,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
         identifiers = pd.Series(index=methylation.index, dtype="string")
         usable_identifiers = pd.Series(False, index=methylation.index, dtype=bool)
     if re.search(r"\bgenes?\b", lower) and not identifier_col:
+        capture_scope(bundle, '_solve_methylation_expression_categories', locals())
         return _clarification(
             reason="The request counts genes, but the selected status table has no recognizable gene identifier column.",
             method="gene_identifier_column_not_resolved",
@@ -2359,6 +2471,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
     if mode in {"chi_square_statistic", "chi_square_pvalue"}:
         contingency = pd.crosstab(methylation, expression, dropna=False)
         if contingency.shape[0] < 2 or contingency.shape[1] < 2:
+            capture_scope(bundle, '_solve_methylation_expression_categories', locals())
             return _unsupported(
                 reason="A chi-square independence test requires at least two observed categories in each variable.",
                 method="chi_square_insufficient_categories",
@@ -2368,6 +2481,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
         try:
             from scipy.stats import chi2_contingency
         except Exception as exc:
+            capture_scope(bundle, '_solve_methylation_expression_categories', locals())
             return _unsupported(
                 reason=f"SciPy is required for the chi-square independence test: {exc}",
                 method="chi_square_dependency_unavailable",
@@ -2415,6 +2529,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
                 f"Pearson chi-square test on {len(methylation)} paired rows gave "
                 f"p={answer}, df={int(dof)}."
             )
+        capture_scope(bundle, '_solve_methylation_expression_categories', locals())
         return _answered(
             answer=answer,
             method="categorical_methylation_expression_chi_square",
@@ -2444,6 +2559,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
 
     if mode == "hyper_up_percent":
         if hyper_count == 0:
+            capture_scope(bundle, '_solve_methylation_expression_categories', locals())
             return _unsupported(
                 reason="The percentage is undefined because no hypermethylated observations were found.",
                 method="categorical_percentage_zero_denominator",
@@ -2456,6 +2572,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
         method = "categorical_hypermethylated_up_percentage"
     elif mode == "hyper_hypo_ratio":
         if hypo_count == 0:
+            capture_scope(bundle, '_solve_methylation_expression_categories', locals())
             return _unsupported(
                 reason="The hypermethylated-to-hypomethylated ratio is undefined because the hypomethylated count is zero.",
                 method="categorical_ratio_zero_denominator",
@@ -2474,6 +2591,7 @@ def _solve_methylation_expression_categories(question: str, bundle: Dict[str, An
         answer = str(hyper_count)
         evidence = f"{hyper_count} {analysis_unit} had a hypermethylated status."
         method = "categorical_hypermethylated_count"
+    capture_scope(bundle, '_solve_methylation_expression_categories', locals())
     return _answered(
         answer=answer,
         method=method,
@@ -2589,6 +2707,7 @@ def _solve_mirna_two_group_testing(question: str, bundle: Dict[str, Any]) -> Opt
         return None
     selected = _mirna_grouped_matrix(bundle)
     if not selected:
+        capture_scope(bundle, '_solve_mirna_two_group_testing', locals())
         return _unsupported(
             reason="No feature-by-sample table with patient and control sample columns was detected.",
             method="mirna_patient_control_columns_not_found",
@@ -2598,6 +2717,7 @@ def _solve_mirna_two_group_testing(question: str, bundle: Dict[str, Any]) -> Opt
     try:
         from statsmodels.stats.multitest import multipletests
     except Exception as exc:
+        capture_scope(bundle, '_solve_mirna_two_group_testing', locals())
         return _unsupported(
             reason=f"statsmodels is required for multiple-testing correction: {exc}",
             method="multiple_testing_dependency_unavailable",
@@ -2617,6 +2737,7 @@ def _solve_mirna_two_group_testing(question: str, bundle: Dict[str, Any]) -> Opt
         log2_transform=log2_transform,
     )
     if tests.empty:
+        capture_scope(bundle, '_solve_mirna_two_group_testing', locals())
         return _unsupported(
             reason="No feature had at least two finite observations in both patient and control groups.",
             method="mirna_ttest_no_testable_features",
@@ -2628,6 +2749,8 @@ def _solve_mirna_two_group_testing(question: str, bundle: Dict[str, Any]) -> Opt
     tests["p_adjust_bh"] = multipletests(pvalues, alpha=alpha, method="fdr_bh")[1]
     tests["p_adjust_by"] = multipletests(pvalues, alpha=alpha, method="fdr_by")[1]
     tests["p_adjust_bonferroni"] = multipletests(pvalues, alpha=alpha, method="bonferroni")[1]
+    record_stage(bundle, "multiple_testing", full_tests=tests, patient_columns=patient_cols,
+                 control_columns=control_cols, log2_transform=log2_transform, alpha=alpha)
     raw_mask = tests["p_value"].le(alpha)
     bh_mask = tests["p_adjust_bh"].le(alpha)
     by_mask = tests["p_adjust_by"].le(alpha)
@@ -2687,6 +2810,7 @@ def _solve_mirna_two_group_testing(question: str, bundle: Dict[str, Any]) -> Opt
             f"{all_three_count} miRNAs had adjusted p <= {alpha:g} under BH, BY, and Bonferroni."
         )
         method = "mirna_all_three_corrections_intersection_count"
+    capture_scope(bundle, '_solve_mirna_two_group_testing', locals())
     return _answered(
         answer=answer,
         method=method,
@@ -2999,6 +3123,7 @@ def _solve_excel_worksheet_group_aggregation(question: str, bundle: Dict[str, An
             {"group": group, "significant_row_count": count, "tables": group_tables.get(group, [])}
             for group, count in sorted(group_counts.items(), key=lambda pair: (-pair[1], pair[0].casefold()))
         ]
+        capture_scope(bundle, '_solve_excel_worksheet_group_aggregation', locals())
         return _answered(
             answer=answer,
             method="excel_worksheet_group_argmax_significant_count",
@@ -3099,6 +3224,7 @@ def _solve_excel_worksheet_group_aggregation(question: str, bundle: Dict[str, An
             f"{item['entity']}: {item['significant_group_count']}" for item in entity_results
         )
         evidence = f"Evaluated {len(entity_results)} requested entities across {len(groups)} worksheet group(s)."
+    capture_scope(bundle, '_solve_excel_worksheet_group_aggregation', locals())
     return _answered(
         answer=answer,
         method="excel_worksheet_group_count_entity_significance",
@@ -3221,10 +3347,11 @@ def _solve_multimodal_patient_overlap_or_skew(
 
     if asks_skew:
         signature = _dataset_signature([expression_path], "wide_expression_skew")
-        moments = _analysis_cache_get(signature)
+        moments = _analysis_cache_get(signature, artifact_context=bundle)
         if moments is None:
             moments = _numeric_stream_moments(expression_path, delimiter="\t", chunksize=256)
-            _analysis_cache_set(signature, moments)
+            record_stage(bundle, "expression_distribution", moments=moments)
+            _analysis_cache_set(signature, moments, artifact_context=bundle)
         skewness = float(moments["skewness"])
         if skewness > 1.0:
             answer = "Highly right-skewed"
@@ -3236,6 +3363,7 @@ def _solve_multimodal_patient_overlap_or_skew(
             answer = "Left-skewed"
         else:
             answer = "Approximately symmetric"
+        capture_scope(bundle, '_solve_multimodal_patient_overlap_or_skew', locals())
         return _answered(
             answer=answer,
             method="chunked_numeric_distribution_skewness",
@@ -3268,6 +3396,7 @@ def _solve_multimodal_patient_overlap_or_skew(
     methylation_patients = header_patients(methylation_path)
     common = clinical_patients & expression_patients & methylation_patients
     answer = str(len(common))
+    capture_scope(bundle, '_solve_multimodal_patient_overlap_or_skew', locals())
     return _answered(
         answer=answer,
         method="cross_modal_patient_id_intersection",
@@ -3313,7 +3442,7 @@ def _load_previewed_table(role: Dict[str, Any], *, usecols: Optional[List[str]] 
     identity = (*_dataset_signature([path], "loaded_table_v1"), sheet)
     requested = tuple(dict.fromkeys(str(column) for column in (usecols or [])))
     requested_set = set(requested)
-    for cache_key in reversed(_LOADED_TABLE_CACHE):
+    for cache_key in (reversed(_LOADED_TABLE_CACHE) if cache_reads_allowed("loaded_table") else []):
         if cache_key[0] != identity:
             continue
         cached = _LOADED_TABLE_CACHE[cache_key]
@@ -3341,7 +3470,7 @@ def _load_previewed_table(role: Dict[str, Any], *, usecols: Optional[List[str]] 
 
     role["load_cache_status"] = "computed"
     cells = int(frame.shape[0]) * max(1, int(frame.shape[1]))
-    if 0 < cells <= _LOADED_TABLE_CACHE_MAX_CELLS:
+    if cache_writes_allowed("loaded_table") and 0 < cells <= _LOADED_TABLE_CACHE_MAX_CELLS:
         cache_key = (identity, tuple(str(column) for column in frame.columns))
         previous = _LOADED_TABLE_CACHE.pop(cache_key, None)
         if previous is not None:
@@ -3372,7 +3501,7 @@ def _group_expression_summaries(
     missing: List[Tuple[str, List[str], Tuple[Any, ...]]] = []
     for group, samples in groups:
         cache_key = (identity, tuple(sorted(dict.fromkeys(str(sample) for sample in samples))))
-        cached = _GROUP_EXPRESSION_SUMMARY_CACHE.get(cache_key)
+        cached = _GROUP_EXPRESSION_SUMMARY_CACHE.get(cache_key) if cache_reads_allowed("expression_summary") else None
         if cached is not None:
             _GROUP_EXPRESSION_SUMMARY_CACHE.move_to_end(cache_key)
             summaries[group] = cached.copy()
@@ -3423,7 +3552,7 @@ def _group_expression_summaries(
         summaries[group] = compact
         statuses[group] = "computed"
         cells = int(compact.shape[0]) * max(1, int(compact.shape[1]))
-        if 0 < cells <= _GROUP_EXPRESSION_SUMMARY_CACHE_MAX_CELLS:
+        if cache_writes_allowed("expression_summary") and 0 < cells <= _GROUP_EXPRESSION_SUMMARY_CACHE_MAX_CELLS:
             previous = _GROUP_EXPRESSION_SUMMARY_CACHE.pop(cache_key, None)
             if previous is not None:
                 _GROUP_EXPRESSION_SUMMARY_CACHE_CELLS -= int(previous.shape[0]) * max(1, int(previous.shape[1]))
@@ -3748,6 +3877,7 @@ def _solve_legacy_gene_length_expression_correlation(
             "No subgroup was specified; compatibility mode used all annotated samples and "
             f"log2(mean corrected count + 1): r={global_correlation:.6f}."
         )
+    capture_scope(bundle, '_solve_legacy_gene_length_expression_correlation', locals())
     return _answered(
         answer=answer,
         method=method,
@@ -3811,6 +3941,7 @@ def _solve_gene_length_expression_correlation(
         return None
     roles = _schema_gene_length_roles(_table_paths(bundle), question)
     if roles is None:
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _unsupported(
             reason="Could not identify expression, sample-metadata, and feature-length tables from their columns and cross-table identifiers.",
             method="schema_roles_not_resolved",
@@ -3885,6 +4016,7 @@ def _solve_gene_length_expression_correlation(
         sample for sample in metadata[sample_column].tolist() if sample in expression_columns
     ]
     if len(linked_samples) < 2:
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _unsupported(
             reason="Fewer than two sample identifiers link the metadata to expression columns.",
             method="insufficient_cross_table_sample_matches",
@@ -3902,6 +4034,7 @@ def _solve_gene_length_expression_correlation(
     else:
         groups_to_calculate.append(("all samples", linked_samples))
     if not groups_to_calculate:
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _unsupported(
             reason="None of the explicitly requested groups has samples linked to expression columns.",
             method="requested_groups_have_no_matched_samples",
@@ -3911,12 +4044,14 @@ def _solve_gene_length_expression_correlation(
     explicit_filter = _explicit_expression_filter(question)
     mentions_unparsed_filter = bool(re.search(r"low[-\s]?expression|prefilter|filter(?:ing|ed)?\s+(?:out\s+)?genes", lower))
     if mentions_unparsed_filter and explicit_filter is None:
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _clarification(
             reason="An expression filter is requested, but its aggregation scope, comparison direction, or threshold is incomplete.",
             method="expression_filter_incomplete",
             files=[str(expression_role["path"])],
         )
     if "log" in lower:
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _clarification(
             reason="A logarithmic expression scale is mentioned, but the order of aggregation, log base, and pseudocount must all be explicit before calculation.",
             method="expression_transform_incomplete",
@@ -3932,6 +4067,7 @@ def _solve_gene_length_expression_correlation(
     except ValueError as exc:
         if str(exc) != "duplicate_feature_identifiers":
             raise
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _clarification(
             reason="The expression table contains duplicate feature identifiers and no duplicate aggregation rule is specified.",
             method="duplicate_expression_identifiers",
@@ -3955,6 +4091,7 @@ def _solve_gene_length_expression_correlation(
     )
     annotation[annotation_identifier] = annotation[annotation_identifier].astype(str).str.strip()
     if annotation[annotation_identifier].duplicated().any():
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _clarification(
             reason="The feature annotation table contains duplicate identifiers and no duplicate resolution rule is specified.",
             method="duplicate_annotation_identifiers",
@@ -3967,6 +4104,7 @@ def _solve_gene_length_expression_correlation(
     protein_only = bool(re.search(r"protein[-\s]?coding", lower))
     if protein_only:
         if not biotype_column:
+            capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
             return _unsupported(
                 reason="Protein-coding genes were requested, but the annotation table has no recognizable biotype column.",
                 method="biotype_column_not_found",
@@ -3975,6 +4113,7 @@ def _solve_gene_length_expression_correlation(
         normalized_biotype = annotation[biotype_column].astype(str).map(_normalized_column_name)
         common_ids = common_ids.intersection(annotation.index[normalized_biotype.eq("proteincoding")])
     if len(common_ids) < 3:
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _unsupported(
             reason="Fewer than three eligible features have both expression and length annotations.",
             method="insufficient_matched_features",
@@ -4001,6 +4140,7 @@ def _solve_gene_length_expression_correlation(
                 filter_mask = filter_values.ge(float(explicit_filter["threshold"]))
         valid = filter_mask & lengths.notna() & mean_expression.notna()
         if int(valid.sum()) < 3 or lengths.loc[valid].nunique() < 2 or mean_expression.loc[valid].nunique() < 2:
+            capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
             return _unsupported(
                 reason=f"Group {group} does not contain at least three finite, variable feature pairs.",
                 method="pearson_correlation_insufficient_variation",
@@ -4013,6 +4153,7 @@ def _solve_gene_length_expression_correlation(
 
     if asks_group_comparison:
         if len(correlations) < 2:
+            capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
             return _clarification(
                 reason="A comparison across groups was requested, but fewer than two groups were explicitly identified.",
                 method="group_comparison_scope_incomplete",
@@ -4035,6 +4176,7 @@ def _solve_gene_length_expression_correlation(
             f"{feature_counts[selected_group]} matched features and {sample_counts[selected_group]} samples."
         )
     else:
+        capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
         return _clarification(
             reason="Several groups were named, but the request does not state how their correlations should be combined or selected.",
             method="multiple_group_output_not_specified",
@@ -4101,6 +4243,7 @@ def _solve_gene_length_expression_correlation(
             },
         },
     }
+    capture_scope(bundle, '_solve_gene_length_expression_correlation', locals())
     return _answered(
         answer=answer,
         method="schema_driven_feature_length_expression_pearson",
@@ -4114,12 +4257,9 @@ def _solve_gene_length_expression_correlation(
     )
 
 
-def _mirna_pairwise_lfc_analysis(paths: List[Path]) -> Dict[str, Any]:
+def _mirna_pairwise_lfc_analysis(paths: List[Path], *, artifact_context: Any = None) -> Dict[str, Any]:
     import numpy as np
-    import pydeseq2
     from scipy import stats
-    from pydeseq2.dds import DeseqDataSet
-    from pydeseq2.default_inference import DefaultInference
 
     expression_path = _named_path(paths, "batchcorrected")
     metadata_path = _named_path(paths, "sample", "annotated")
@@ -4129,6 +4269,7 @@ def _mirna_pairwise_lfc_analysis(paths: List[Path]) -> Dict[str, Any]:
     cached = _analysis_cache_get(
         signature,
         source_files=[expression_path, metadata_path],
+        artifact_context=artifact_context,
     )
     if cached is not None:
         return cached
@@ -4152,35 +4293,20 @@ def _mirna_pairwise_lfc_analysis(paths: List[Path]) -> Dict[str, Any]:
     counts = counts.loc[:, counts.sum(axis=0).ge(10)]
     metadata = metadata.loc[sample_ids]
 
-    inference = DefaultInference(n_cpus=1)
-    dds = DeseqDataSet(
-        counts=counts,
-        metadata=metadata,
-        design=f"~{celltype_col}",
-        refit_cooks=True,
-        inference=inference,
-        quiet=True,
-        n_cpus=1,
-    )
-    dds.deseq2()
-    coefficients = dds.varm["LFC"]
-    expected = {
-        name: next((column for column in coefficients.columns if str(column) == f"{celltype_col}[T.{name}]"), None)
-        for name in ("CD4", "CD8", "CD19")
+    pairs = {
+        "celltype_CD8_vs_CD4": ("CD8", "CD4"),
+        "celltype_CD14_vs_CD4": ("CD14", "CD4"),
+        "celltype_CD19_vs_CD4": ("CD19", "CD4"),
+        "celltype_CD14_vs_CD8": ("CD14", "CD8"),
+        "celltype_CD19_vs_CD8": ("CD19", "CD8"),
+        "celltype_CD19_vs_CD14": ("CD19", "CD14"),
     }
-    if any(value is None for value in expected.values()):
-        raise ValueError(f"Unexpected DESeq2 coefficient columns: {list(coefficients.columns)}")
-    cd4 = coefficients[str(expected["CD4"])]
-    cd8 = coefficients[str(expected["CD8"])]
-    cd19 = coefficients[str(expected["CD19"])]
-    lfc = pd.DataFrame({
-        "celltype_CD8_vs_CD4": cd8 - cd4,
-        "celltype_CD14_vs_CD4": -cd4,
-        "celltype_CD19_vs_CD4": cd19 - cd4,
-        "celltype_CD14_vs_CD8": -cd8,
-        "celltype_CD19_vs_CD8": cd19 - cd8,
-        "celltype_CD19_vs_CD14": cd19,
-    })
+    model = run_deseq2_model(counts=counts, metadata=metadata[[celltype_col]],
+        design=f"~{celltype_col}",
+        contrasts={name: (celltype_col, *pair) for name, pair in pairs.items()},
+        source_files=[expression_path, metadata_path], cache_namespace="mirna_pairwise_lfc",
+        artifact_context=artifact_context)
+    lfc = pd.DataFrame({name: frame["log2FoldChange"] for name, frame in model["raw_results"].items()})
     comparison_columns = list(lfc.columns)
     anova = stats.f_oneway(*(lfc[column] for column in comparison_columns))
     flattened = lfc.to_numpy(dtype=float).ravel()
@@ -4199,7 +4325,8 @@ def _mirna_pairwise_lfc_analysis(paths: List[Path]) -> Dict[str, Any]:
         "sample_counts": {
             str(key): int(value) for key, value in metadata[celltype_col].value_counts().items()
         },
-        "pydeseq2_version": str(pydeseq2.__version__),
+        "analysis_engine": model["engine"], "engine_version": model["engine_version"],
+        "analysis_contract": model["analysis_contract"],
         "files": [str(expression_path), str(metadata_path)],
         "method_note": (
             "Selected MIR*-matching features, removed PBMC samples, filtered total counts <10, "
@@ -4207,7 +4334,8 @@ def _mirna_pairwise_lfc_analysis(paths: List[Path]) -> Dict[str, Any]:
             "then compared those six LFC distributions by one-way ANOVA."
         ),
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_mirna_pairwise_lfc_analysis', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -4224,7 +4352,7 @@ def _solve_mirna_immune_celltype_analysis(
     paths = _table_paths(bundle)
     if not _named_path(paths, "batchcorrected"):
         return None
-    analysis = _mirna_pairwise_lfc_analysis(paths)
+    analysis = _mirna_pairwise_lfc_analysis(paths, artifact_context=bundle)
     if "f-statistic" in lower or "f statistic" in lower:
         value = float(analysis["anova_f_statistic"])
         answer = _format_number(value)
@@ -4242,6 +4370,7 @@ def _solve_mirna_immune_celltype_analysis(
         metric = "pairwise log2 fold-change distribution shape"
     else:
         return None
+    capture_scope(bundle, '_solve_mirna_immune_celltype_analysis', locals())
     return _answered(
         answer=answer,
         method="deseq2_mirna_pairwise_lfc_anova",
@@ -4251,7 +4380,7 @@ def _solve_mirna_immune_celltype_analysis(
     )
 
 
-def _depmap_expression_essentiality_analysis(paths: List[Path]) -> Dict[str, Any]:
+def _depmap_expression_essentiality_analysis(paths: List[Path], *, artifact_context: Any = None) -> Dict[str, Any]:
     import numpy as np
     from scipy import stats
     from statsmodels.stats.multitest import multipletests
@@ -4264,6 +4393,7 @@ def _depmap_expression_essentiality_analysis(paths: List[Path]) -> Dict[str, Any
     cached = _analysis_cache_get(
         signature,
         source_files=[effect_path, expression_path],
+        artifact_context=artifact_context,
     )
     if cached is not None:
         return cached
@@ -4350,7 +4480,8 @@ def _depmap_expression_essentiality_analysis(paths: List[Path]) -> Dict[str, Any
         "essentiality_orientation": "CRISPR gene effect multiplied by -1 so higher means more essential",
         "multiple_testing": "Benjamini-Hochberg FDR at alpha=0.05",
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_depmap_expression_essentiality_analysis', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -4371,14 +4502,16 @@ def _solve_depmap_expression_essentiality(
 
     if "skew" in lower and "distribution" in lower:
         signature = _dataset_signature([expression_path], "depmap_expression_skew")
-        moments = _analysis_cache_get(signature)
+        moments = _analysis_cache_get(signature, artifact_context=bundle)
         if moments is None:
             moments = _numeric_stream_moments(expression_path, chunksize=64)
-            _analysis_cache_set(signature, moments)
+            record_stage(bundle, "expression_distribution", moments=moments)
+            _analysis_cache_set(signature, moments, artifact_context=bundle)
         skewness = float(moments["skewness"])
         answer = "Right-skewed with a long tail" if skewness > 0.25 else (
             "Left-skewed with a long tail" if skewness < -0.25 else "Approximately symmetric"
         )
+        capture_scope(bundle, '_solve_depmap_expression_essentiality', locals())
         return _answered(
             answer=answer,
             method="chunked_log_expression_skewness",
@@ -4390,7 +4523,7 @@ def _solve_depmap_expression_essentiality(
             details={"moments": dict(moments), "memory_mode": "row-chunked"},
         )
 
-    analysis = _depmap_expression_essentiality_analysis(paths)
+    analysis = _depmap_expression_essentiality_analysis(paths, artifact_context=bundle)
     if "strongest negative" in lower:
         full_gene = str(analysis["strongest_negative_gene"])
         answer = re.sub(r"\s*\([^)]*\)\s*$", "", full_gene)
@@ -4403,6 +4536,7 @@ def _solve_depmap_expression_essentiality(
         metric = "BH-significant genes in either direction"
     else:
         return None
+    capture_scope(bundle, '_solve_depmap_expression_essentiality', locals())
     return _answered(
         answer=answer,
         method="aligned_depmap_spearman_bh",
@@ -4415,17 +4549,46 @@ def _solve_depmap_expression_essentiality(
     )
 
 
-def _control_tissue_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
-    import pydeseq2
-    from pydeseq2.dds import DeseqDataSet
-    from pydeseq2.default_inference import DefaultInference
-    from pydeseq2.ds import DeseqStats
+def _control_tissue_gene_selection_policy(question: str = '') -> Dict[str, Any]:
+    """Retain the established DEG population for follow-up tissue statistics.
+
+    A follow-up asking for a proportion, intersection, or binomial test does
+    not redefine the workflow's DEG population merely by omitting cutoffs.
+    Explicit question constraints replace defaults for the same metric.
+    """
+    policy = policy_from_question(question or 'significant genes', scope='gene', default_significant=True)
+    inherited = []
+    text = question.casefold()
+    for constraint, waiver in (
+        ({'kind': 'lfc', 'operator': '>', 'threshold': 1.0, 'absolute': True},
+         r'(?:no|without)\s+(?:an?\s+)?(?:lfc|(?:log2\s*)?fold[- ]change)\s+(?:cutoff|filter|threshold)|'
+         r'(?:do not|don.t)\s+filter\s+(?:by|on)\s+(?:lfc|log2fc|fold[- ]change)|'
+         r'(?:不限制|不筛选|不按).{0,8}(?:lfc|log2fc|倍数)'),
+        ({'kind': 'base_mean', 'operator': '>=', 'threshold': 10.0, 'absolute': False},
+         r'(?:no|without)\s+(?:an?\s+)?(?:basemean|base\s+mean|expression)\s+(?:cutoff|filter|threshold)|'
+         r'(?:do not|don.t)\s+filter\s+(?:by|on)\s+(?:basemean|base\s+mean|expression)|'
+         r'(?:不限制|不筛选|不按).{0,8}(?:basemean|表达量)'),
+    ):
+        if not any(item['kind'] == constraint['kind'] for item in policy['constraints']) and not re.search(waiver, text):
+            policy['constraints'].append(constraint)
+            inherited.append(dict(constraint))
+    policy['workflow_defaults'] = {
+        'workflow': 'control_tissue_differential_expression',
+        'default_significance': 'BH<0.05; retain the general implicit-significance fallback policy',
+        'inherited_constraints': inherited,
+        'source': 'user_confirmed_workflow_DEG_definition',
+    }
+    return policy
+
+
+def _control_tissue_deseq_analysis(paths: List[Path], *, artifact_context: Any = None, question: str = '') -> Dict[str, Any]:
 
     workbook_path = next((path for path in paths if path.suffix.casefold() in EXCEL_EXTENSIONS), None)
     if not workbook_path:
         raise ValueError("A workbook containing Mapping_statistics and NormCount is required.")
-    signature = _dataset_signature([workbook_path], "control_tissue_deseq")
-    cached = _analysis_cache_get(signature, source_files=[workbook_path])
+    selection_policy = _control_tissue_gene_selection_policy(question)
+    signature = (*_dataset_signature([workbook_path], "control_tissue_deseq"), json.dumps(selection_policy, sort_keys=True))
+    cached = _analysis_cache_get(signature, source_files=[workbook_path], artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -4454,39 +4617,22 @@ def _control_tissue_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
     control_metadata = metadata.loc[control_mask, [tissue_col]].copy()
     control_metadata[tissue_col] = control_metadata[tissue_col].astype(str)
     control_counts = scaled_counts.loc[control_metadata.index]
-    inference = DefaultInference(n_cpus=1)
-    dds = DeseqDataSet(
-        counts=control_counts,
-        metadata=control_metadata,
-        design=f"~{tissue_col}",
-        refit_cooks=True,
-        inference=inference,
-        quiet=True,
-        n_cpus=1,
-    )
-    dds.deseq2()
     comparisons = {
         "final_blood_vs_baseline_blood": ("final_blood", "baseline_blood"),
         "dentate_gyrus_vs_baseline_blood": ("dentate_gyrus", "baseline_blood"),
         "dentate_gyrus_vs_final_blood": ("dentate_gyrus", "final_blood"),
     }
+    model = run_deseq2_model(counts=control_counts, metadata=control_metadata,
+        design=f"~{tissue_col}",
+        contrasts={name: (tissue_col, *pair) for name, pair in comparisons.items()},
+        source_files=[workbook_path], cache_namespace="control_tissue_deseq",
+        artifact_context=artifact_context)
     deg_sets: Dict[str, set[str]] = {}
     comparison_counts: Dict[str, int] = {}
     for name, (numerator, denominator) in comparisons.items():
-        stats_result = DeseqStats(
-            dds,
-            contrast=[tissue_col, numerator, denominator],
-            inference=inference,
-            quiet=True,
-            n_cpus=1,
-        )
-        stats_result.summary()
-        frame = stats_result.results_df
-        significant = frame[
-            frame["padj"].lt(0.05)
-            & frame["log2FoldChange"].abs().gt(1.0)
-            & frame["baseMean"].ge(10.0)
-        ]
+        frame = model["raw_results"][name]
+        significant, selection = select_rows(frame, selection_policy)
+        record_stage(artifact_context, "differential_contrast", results=frame, selected=significant, numerator=numerator, denominator=denominator, comparison=name, design=f"~{tissue_col}", sample_count=len(control_metadata), selection=selection)
         genes = set(significant.index.astype(str))
         deg_sets[name] = genes
         comparison_counts[name] = len(genes)
@@ -4503,16 +4649,35 @@ def _control_tissue_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
         "total_gene_count": total_gene_count,
         "genes_after_expression_filter": int(expression.shape[1]),
         "control_sample_count": int(len(control_metadata)),
-        "pydeseq2_version": str(pydeseq2.__version__),
+        "analysis_engine": model["engine"], "engine_version": model["engine_version"],
+        "analysis_contract": model["analysis_contract"],
+        "gene_selection_policy": selection_policy,
         "files": [str(workbook_path)],
         "method_note": (
             "Recovered the hidden NormCount header, retained the 90 sample columns, removed genes "
             "with total normalized expression <10, scaled each gene to integer pseudo-counts, "
-            "and fit DESeq2 on Control samples with design ~Tissue."
+            "and fit DESeq2 on Control samples with design ~Tissue. Follow-up statistics retain "
+            "the workflow DEG defaults |log2FC|>1 and baseMean>=10 unless the question overrides them; "
+            "implicit significance starts with BH<0.05."
         ),
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_control_tissue_deseq_analysis', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
+
+
+def _binomial_negligibility(counts, total, *, threshold=0.05, alpha=0.05):
+    from scipy.stats import binomtest
+    if total <= 0 or not 0 < threshold < 1 or not 0 < alpha < 1:
+        raise ValueError('Binomial testing requires a positive gene universe and probability thresholds.')
+    rows = []
+    for name, count in counts.items():
+        test = binomtest(int(count), int(total), p=threshold, alternative='less')
+        rows.append({'comparison': name, 'deg_count': int(count), 'gene_universe': int(total),
+                     'proportion': float(test.statistic), 'null_proportion': threshold,
+                     'alternative': 'less', 'pvalue': float(test.pvalue), 'alpha': alpha,
+                     'negligible': bool(test.statistic < threshold and test.pvalue < alpha)})
+    return pd.DataFrame(rows)
 
 
 def _solve_control_tissue_deseq(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -4529,7 +4694,7 @@ def _solve_control_tissue_deseq(question: str, bundle: Dict[str, Any]) -> Option
     paths = _table_paths(bundle)
     if not any(path.suffix.casefold() in EXCEL_EXTENSIONS for path in paths):
         return None
-    analysis = _control_tissue_deseq_analysis(paths)
+    analysis = _control_tissue_deseq_analysis(paths, artifact_context=bundle, question=question)
     counts = analysis["comparison_counts"]
     final_count = int(counts["final_blood_vs_baseline_blood"])
     if "wilson" in lower and "confidence interval" in lower:
@@ -4547,8 +4712,22 @@ def _solve_control_tissue_deseq(question: str, bundle: Dict[str, Any]) -> Option
         answer = str(analysis["common_all_comparisons_count"])
         metric = "DEGs common to all three comparisons"
     elif "negligible effects" in lower:
-        answer = "Final vs Baseline Blood"
-        metric = "comparison below the 5% DEG threshold"
+        threshold_match = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:deg\s*)?threshold', lower)
+        threshold = float(threshold_match.group(1)) / 100 if threshold_match else 0.05
+        binomial_tests = _binomial_negligibility(counts, int(analysis['total_gene_count']), threshold=threshold)
+        record_stage(bundle, 'deg_proportion_binomial_test', tests=binomial_tests,
+                     universe='all genes in the supplied NormCount worksheet before expression filtering',
+                     interpretation='H0: DEG proportion >= threshold; H1: proportion < threshold')
+        labels = {'final_blood_vs_baseline_blood': 'Final vs Baseline Blood',
+                  'dentate_gyrus_vs_baseline_blood': 'Dentate gyrus vs Baseline blood',
+                  'dentate_gyrus_vs_final_blood': 'Dentate gyrus vs Final blood'}
+        selected = binomial_tests.loc[binomial_tests['negligible'], 'comparison'].tolist()
+        answer = '; '.join(labels.get(name, name) for name in selected) or 'No comparison meets the negligible-effect criterion'
+        analysis = {**analysis, 'binomial_tests': binomial_tests.to_dict(orient='records'),
+                    'binomial_universe': 'all input genes before expression filtering',
+                    'binomial_alternative': 'less', 'binomial_alpha': 0.05,
+                    'binomial_null_proportion': threshold}
+        metric = f'one-sided exact binomial test for DEG proportion < {threshold:g}, alpha=0.05'
     elif "final blood" in lower and "baseline blood" in lower and bool(
         re.search(r"report\s+the\s+count|how\s+many|count\s+of\s+genes", lower)
     ):
@@ -4556,6 +4735,7 @@ def _solve_control_tissue_deseq(question: str, bundle: Dict[str, Any]) -> Option
         metric = "final-blood vs baseline-blood DEG count"
     else:
         return None
+    capture_scope(bundle, '_solve_control_tissue_deseq', locals())
     return _answered(
         answer=answer,
         method="recovered_excel_control_tissue_deseq2",
@@ -4565,18 +4745,46 @@ def _solve_control_tissue_deseq(question: str, bundle: Dict[str, Any]) -> Option
     )
 
 
-def _tissue_response_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
-    import pydeseq2
-    from scipy import stats as scipy_stats
-    from pydeseq2.dds import DeseqDataSet
-    from pydeseq2.default_inference import DefaultInference
-    from pydeseq2.ds import DeseqStats
+def _category_expression_anova(paths, *, artifact_context=None):
+    from .category_anova import analyze_category_expression
+    workbook_path = next((path for path in paths if path.suffix.casefold() in EXCEL_EXTENSIONS), None)
+    if not workbook_path:
+        raise ValueError('Category expression ANOVA requires expression and sample metadata.')
+    mapping, norm = _mapping_norm_workbook_tables(workbook_path)
+    code_col = _find_alias_column(mapping.columns, ('Code', 'sample'))
+    tissue_col = _find_alias_column(mapping.columns, ('Tissue', 'tissue_type'))
+    response_col = _find_alias_column(mapping.columns, ('Response', 'group'))
+    gene_col = _find_alias_column(norm.columns, ('GeneID', 'gene_id', 'gene'))
+    if not all((code_col, tissue_col, response_col, gene_col)):
+        raise ValueError('Category expression ANOVA needs sample, feature, tissue and response columns.')
+    metadata = mapping.set_index(code_col)[[tissue_col, response_col]]
+    metadata.index = metadata.index.astype(str)
+    missing = metadata.index.difference(norm.columns)
+    if len(missing):
+        raise ValueError(f'Expression is missing {len(missing)} metadata samples.')
+    expression = norm.set_index(gene_col).loc[:, metadata.index].T
+    record_stage(artifact_context, 'category_anova_inputs', expression=expression, metadata=metadata,
+                 factors=[tissue_col, response_col], input_scale='normalized linear expression')
+    result = analyze_category_expression(expression, metadata, [tissue_col, response_col])
+    record_stage(artifact_context, 'category_anova_results', **result)
+    details = {key: value for key, value in result.items() if not isinstance(value, pd.DataFrame)}
+    return _answered(answer=f"{result['p_value']:.2E}", method='sample_category_expression_anova',
+                     evidence=(f"Category combines {tissue_col} and {response_col}; {result['sample_count']} samples, "
+                               f"{result['category_count']} categories. The Agent selected {result['response']} "
+                               'as the scalar response. The overall p-value describes this sample summary; '
+                               'separate per-gene ANOVA and BH-adjusted p-values are saved. '),
+                     files=[str(workbook_path)], details=details,
+                     audit={'assumptions': result['assumptions']})
+
+
+def _tissue_response_deseq_analysis(paths: List[Path], *, artifact_context: Any = None, question: str = '') -> Dict[str, Any]:
 
     workbook_path = next((path for path in paths if path.suffix.casefold() in EXCEL_EXTENSIONS), None)
     if not workbook_path:
         raise ValueError("A workbook containing Mapping_statistics and NormCount is required.")
-    signature = _dataset_signature([workbook_path], "tissue_response_deseq")
-    cached = _analysis_cache_get(signature, source_files=[workbook_path])
+    selection_policy = policy_from_question(question or 'significant genes with absolute lfc>0.5, baseMean>=10', scope='gene', default_significant=True)
+    signature = (*_dataset_signature([workbook_path], "tissue_response_deseq"), json.dumps(selection_policy, sort_keys=True))
+    cached = _analysis_cache_get(signature, source_files=[workbook_path], artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -4604,10 +4812,9 @@ def _tissue_response_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
         .div(expression.sum(axis=0).replace(0, pd.NA), axis=1)
         .round().fillna(0).astype(int)
     )
-    inference = DefaultInference(n_cpus=1)
+    model_contracts = {}
     comparison_sets: Dict[str, set[str]] = {}
     comparison_counts: Dict[str, int] = {}
-    category_logfc: Dict[str, List[float]] = {}
 
     within_tissue_specs = {
         "baseline_blood": {
@@ -4671,38 +4878,19 @@ def _tissue_response_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
         subset_metadata = metadata.loc[sample_mask, [factor]].copy()
         subset_metadata[factor] = subset_metadata[factor].astype(str)
         subset_counts = scaled_counts.loc[subset_metadata.index]
-        dds = DeseqDataSet(
-            counts=subset_counts,
-            metadata=subset_metadata,
+        model = run_deseq2_model(counts=subset_counts, metadata=subset_metadata,
             design=f"~{factor}",
-            refit_cooks=True,
-            inference=inference,
-            quiet=True,
-            n_cpus=1,
-        )
-        dds.deseq2()
-        category_logfc.setdefault(category, [])
+            contrasts={name: (factor, *pair) for name, pair in comparisons.items()},
+            source_files=[workbook_path], cache_namespace=f"tissue_response_deseq_{category}",
+            artifact_context=artifact_context)
+        model_contracts[category] = model['analysis_contract']
         for comparison, (numerator, denominator) in comparisons.items():
-            stats_result = DeseqStats(
-                dds,
-                contrast=[factor, numerator, denominator],
-                inference=inference,
-                quiet=True,
-                n_cpus=1,
-            )
-            stats_result.summary()
-            frame = stats_result.results_df
-            significant = frame[
-                frame["padj"].lt(0.05)
-                & frame["log2FoldChange"].abs().gt(0.5)
-                & frame["baseMean"].ge(10.0)
-            ]
+            frame = model["raw_results"][comparison]
+            significant, selection = select_rows(frame, selection_policy)
+            record_stage(artifact_context, "differential_contrast", results=frame, selected=significant, numerator=numerator, denominator=denominator, comparison=comparison, category=category, design=f"~{factor}", sample_count=len(subset_metadata), selection=selection)
             genes = set(significant.index.astype(str))
             comparison_sets[comparison] = genes
             comparison_counts[comparison] = len(genes)
-            category_logfc[category].extend(
-                significant["log2FoldChange"].dropna().astype(float).tolist()
-            )
 
     for tissue, spec in within_tissue_specs.items():
         run_model(
@@ -4719,7 +4907,6 @@ def _tissue_response_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
             spec["comparisons"],
         )
 
-    anova = scipy_stats.f_oneway(*[category_logfc[name] for name in category_logfc])
     brain_names = (
         "brain_good_resp_vs_ctrl", "brain_bad_resp_vs_ctrl", "brain_bad_resp_vs_good_resp",
     )
@@ -4734,22 +4921,21 @@ def _tissue_response_deseq_analysis(paths: List[Path]) -> Dict[str, Any]:
         "Dentate gyrus (brain)": comparison_counts["brain_bad_resp_vs_ctrl"],
     }
     result = {
-        "anova_category_f_statistic": float(anova.statistic),
-        "anova_category_p_value": float(anova.pvalue),
         "brain_pairwise_overlaps": brain_pairwise_overlaps,
         "bad_responder_vs_control_counts": bad_vs_control,
         "bad_responder_max_tissue": max(bad_vs_control, key=bad_vs_control.get),
         "comparison_counts": comparison_counts,
-        "category_counts": {name: len(values) for name, values in category_logfc.items()},
-        "pydeseq2_version": str(pydeseq2.__version__),
+        "analysis_engine": next(iter(model_contracts.values()))["engine"],
+        "engine_version": next(iter(model_contracts.values()))["engine_version"],
+        "model_contracts": model_contracts,
         "files": [str(workbook_path)],
         "method_note": (
             "Recovered all 90 samples from the multi-level worksheet, scaled normalized values to "
-            "integer pseudo-counts, fit six DESeq2 subgroup models, and applied padj<0.05, "
-            "|log2FC|>0.5, baseMean>=10."
+            "integer pseudo-counts, fit six DESeq2 subgroup models, and applied the question-directed gene-selection policy."
         ),
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_tissue_response_deseq_analysis', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -4757,14 +4943,16 @@ def _solve_tissue_response_deseq(question: str, bundle: Dict[str, Any]) -> Optio
     lower = question.casefold()
     relevant = (
         ("responder" in lower and "differential" in lower)
-        or ("category" in lower and "anova" in lower and "tissue" in lower)
+        or ("category" in lower and "anova" in lower)
     )
     if not relevant:
         return None
     paths = _table_paths(bundle)
     if not any(path.suffix.casefold() in EXCEL_EXTENSIONS for path in paths):
         return None
-    analysis = _tissue_response_deseq_analysis(paths)
+    if 'category' in lower and 'anova' in lower:
+        return _category_expression_anova(paths, artifact_context=bundle)
+    analysis = _tissue_response_deseq_analysis(paths, artifact_context=bundle, question=question)
     if "shared" in lower and "dentate" in lower:
         overlaps = analysis["brain_pairwise_overlaps"]
         if not any(int(value) for value in overlaps.values()):
@@ -4772,14 +4960,12 @@ def _solve_tissue_response_deseq(question: str, bundle: Dict[str, Any]) -> Optio
         else:
             answer = "Partial overlap between responder groups"
         metric = "brain responder-comparison DEG overlap"
-    elif "p-value" in lower and "category" in lower:
-        answer = f"{float(analysis['anova_category_p_value']):.2E}"
-        metric = "one-way ANOVA Category p-value"
     elif "highest number" in lower and "bad responders" in lower:
         answer = str(analysis["bad_responder_max_tissue"])
         metric = "tissue with most bad-responder-vs-control DEGs"
     else:
         return None
+    capture_scope(bundle, '_solve_tissue_response_deseq', locals())
     return _answered(
         answer=answer,
         method="multi_subgroup_tissue_response_deseq2",
@@ -4874,6 +5060,7 @@ def _solve_binary_logistic_regression(question: str, bundle: Dict[str, Any]) -> 
     }
     matching_target = next((value for value in available_outcomes if value.casefold() == "pr"), "")
     if not matching_target:
+        capture_scope(bundle, '_solve_binary_logistic_regression', locals())
         return _unsupported(
             reason="The clinical outcome table has no PR category for the requested binary response.",
             method="binary_logistic_regression_missing_target",
@@ -4902,6 +5089,7 @@ def _solve_binary_logistic_regression(question: str, bundle: Dict[str, Any]) -> 
     design = design.loc[valid].astype(float)
     y = y.loc[valid]
     if len(design) < len(predictor_names) + 3 or y.nunique() < 2:
+        capture_scope(bundle, '_solve_binary_logistic_regression', locals())
         return _unsupported(
             reason="Too few complete observations or outcome classes for binary logistic regression.",
             method="binary_logistic_regression_insufficient_data",
@@ -4915,6 +5103,7 @@ def _solve_binary_logistic_regression(question: str, bundle: Dict[str, Any]) -> 
         design_with_intercept = sm.add_constant(design, has_constant="add")
         model = sm.Logit(y, design_with_intercept).fit(disp=False, maxiter=200)
     except Exception as exc:
+        capture_scope(bundle, '_solve_binary_logistic_regression', locals())
         return _unsupported(
             reason=f"Binary logistic regression could not be fitted: {exc}",
             method="binary_logistic_regression_fit_failed",
@@ -4930,6 +5119,7 @@ def _solve_binary_logistic_regression(question: str, bundle: Dict[str, Any]) -> 
     numeric_value: float
     if "predicted probability" in lower or ("probability" in lower and "aged 65" in lower):
         if len(predictor_names) != 1 or str(predictor_names[0]).casefold() != "age":
+            capture_scope(bundle, '_solve_binary_logistic_regression', locals())
             return _unsupported(
                 reason="The requested prediction does not specify values for every model predictor.",
                 method="binary_logistic_regression_prediction_missing_covariates",
@@ -4965,6 +5155,7 @@ def _solve_binary_logistic_regression(question: str, bundle: Dict[str, Any]) -> 
         "complete_case_analysis": True,
         "sample_count": int(len(design)),
     }
+    capture_scope(bundle, '_solve_binary_logistic_regression', locals())
     return _answered(
         answer=answer,
         method="statsmodels_binary_logistic_regression",
@@ -4999,11 +5190,12 @@ def _swarming_spline_summary(
     group_col: str,
     ratio_col: str,
     area_col: str,
+    artifact_context: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Fit polynomial and R-compatible-dimension natural-spline swarming models."""
 
     signature = _dataset_signature([path], "swarming_spline_models_v2")
-    cached = _analysis_cache_get(signature, source_files=[path])
+    cached = _analysis_cache_get(signature, source_files=[path], artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -5088,7 +5280,8 @@ def _swarming_spline_summary(
         "models": model_results,
         "best_model_by_r_squared": best_name,
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_swarming_spline_summary', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -5149,6 +5342,7 @@ def _solve_swarming_group_statistics(question: str, bundle: Dict[str, Any]) -> O
             group_col=group_col,
             ratio_col=ratio_col,
             area_col=area_col,
+            artifact_context=bundle,
         )
         if model_summary is None:
             return None
@@ -5213,6 +5407,7 @@ def _solve_swarming_group_statistics(question: str, bundle: Dict[str, Any]) -> O
             "peak_grid_size": model_summary["grid_size"],
             "metric": metric,
         }
+        capture_scope(bundle, '_solve_swarming_group_statistics', locals())
         return _answered(
             answer=answer,
             method="statsmodels_swarming_polynomial_and_natural_spline",
@@ -5342,6 +5537,7 @@ def _solve_swarming_group_statistics(question: str, bundle: Dict[str, Any]) -> O
         "circularity_column": circularity_col,
         "metric": metric,
     }
+    capture_scope(bundle, '_solve_swarming_group_statistics', locals())
     return _answered(
         answer=answer,
         method="swarming_assay_group_statistics",
@@ -5445,6 +5641,7 @@ def _solve_neun_statistics(question: str, bundle: Dict[str, Any]) -> Optional[Di
         "pooled_sd": True,
         "metric": metric,
     }
+    capture_scope(bundle, '_solve_neun_statistics', locals())
     return _answered(
         answer=answer,
         method="neun_effect_size_power_and_anova",
@@ -5509,12 +5706,14 @@ def _solve_busco_single_copy_amino_acid_total(question: str, bundle: Dict[str, A
             archive_group = archive.name.split("_", 1)[0] if "_" in archive.name else "ungrouped"
             archive_group_totals[archive_group] = archive_group_totals.get(archive_group, 0) + archive_total
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        capture_scope(bundle, '_solve_busco_single_copy_amino_acid_total', locals())
         return _unsupported(
             reason=f"BUSCO sequence archives could not be read: {exc}",
             method="busco_single_copy_sequence_archive_read_failed",
             evidence="BUSCO ZIP archives and a target ortholog list were detected.",
             files=[str(path) for path in [*archives, target_path]],
         )
+    capture_scope(bundle, '_solve_busco_single_copy_amino_acid_total', locals())
     return _answered(
         answer=str(total),
         method="busco_single_copy_fasta_amino_acid_sum",
@@ -5545,7 +5744,7 @@ def _solve_busco_single_copy_amino_acid_total(question: str, bundle: Dict[str, A
     )
 
 
-def _blm_chip_cohort_summary(paths: Iterable[Path]) -> Optional[Dict[str, Any]]:
+def _blm_chip_cohort_summary(paths: Iterable[Path], *, artifact_context: Any = None) -> Optional[Dict[str, Any]]:
     """Load the multi-workbook BLM/CHIP cohort once and cache reusable summaries."""
 
     path_list = list(paths)
@@ -5561,7 +5760,7 @@ def _blm_chip_cohort_summary(paths: Iterable[Path]) -> Optional[Dict[str, Any]]:
     if comparison_path is not None:
         source_files.append(comparison_path)
     signature = _dataset_signature(source_files, "blm_chip_cohort_summary_v3")
-    cached = _analysis_cache_get(signature, source_files=source_files)
+    cached = _analysis_cache_get(signature, source_files=source_files, artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -5725,7 +5924,8 @@ def _blm_chip_cohort_summary(paths: Iterable[Path]) -> Optional[Dict[str, Any]]:
             "benign": "Among variants with a non-missing Classification, Classification equals Benign (Likely Benign is not collapsed into Benign)",
         },
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_blm_chip_cohort_summary', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -5739,7 +5939,7 @@ def _solve_blm_chip_cohort_statistics(question: str, bundle: Dict[str, Any]) -> 
     paths = _table_paths(bundle)
     if not any("trio_status" in path.name.casefold() for path in paths):
         return None
-    summary = _blm_chip_cohort_summary(paths)
+    summary = _blm_chip_cohort_summary(paths, artifact_context=bundle)
     if summary is None:
         return None
     details = dict(summary)
@@ -5864,6 +6064,7 @@ def _solve_blm_chip_cohort_statistics(question: str, bundle: Dict[str, Any]) -> 
         "metric": metric,
         **dict(summary["filter_contract"]),
     }
+    capture_scope(bundle, '_solve_blm_chip_cohort_statistics', locals())
     return _answered(
         answer=answer,
         method="multi_workbook_blm_chip_cohort_statistics",
@@ -5877,7 +6078,7 @@ def _solve_blm_chip_cohort_statistics(question: str, bundle: Dict[str, Any]) -> 
     )
 
 
-def _bcg_covid_ordinal_summary(paths: Iterable[Path]) -> Optional[Dict[str, Any]]:
+def _bcg_covid_ordinal_summary(paths: Iterable[Path], *, artifact_context: Any = None) -> Optional[Dict[str, Any]]:
     """Build subject-level severity and reusable ordered-logit/chi-square results."""
 
     path_list = list(paths)
@@ -5888,7 +6089,7 @@ def _bcg_covid_ordinal_summary(paths: Iterable[Path]) -> Optional[Dict[str, Any]
         return None
     source_files = [ae_path, dm_path, *([mh_path] if mh_path is not None else [])]
     signature = _dataset_signature(source_files, "bcg_covid_subject_max_ordinal_v2")
-    cached = _analysis_cache_get(signature, source_files=source_files)
+    cached = _analysis_cache_get(signature, source_files=source_files, artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -6001,7 +6202,8 @@ def _bcg_covid_ordinal_summary(paths: Iterable[Path]) -> Optional[Dict[str, Any]
                 "median": float(extended["MHONGO_count"].median()),
                 "max": float(extended["MHONGO_count"].max()),
             }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_bcg_covid_ordinal_summary', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -6020,7 +6222,7 @@ def _solve_bcg_covid_ordinal_and_chisquare(question: str, bundle: Dict[str, Any]
     paths = _table_paths(bundle)
     if not any(path.name.casefold().endswith("_ae.csv") for path in paths):
         return None
-    summary = _bcg_covid_ordinal_summary(paths)
+    summary = _bcg_covid_ordinal_summary(paths, artifact_context=bundle)
     if summary is None:
         return None
     details = dict(summary)
@@ -6116,6 +6318,7 @@ def _solve_bcg_covid_ordinal_and_chisquare(question: str, bundle: Dict[str, Any]
         "patient_volume_encoding": summary["patient_volume_encoding"],
         "metric": metric,
     }
+    capture_scope(bundle, '_solve_bcg_covid_ordinal_and_chisquare', locals())
     return _answered(
         answer=answer,
         method="subject_level_bcg_covid_ordered_logit_and_chisquare",
@@ -6126,9 +6329,9 @@ def _solve_bcg_covid_ordinal_and_chisquare(question: str, bundle: Dict[str, Any]
     )
 
 
-def _vcf_variant_summary(path: Path) -> Dict[str, Any]:
+def _vcf_variant_summary(path: Path, *, artifact_context: Any = None) -> Dict[str, Any]:
     signature = _dataset_signature([path], "vcf_variant_summary_v1")
-    cached = _analysis_cache_get(signature, source_files=[path])
+    cached = _analysis_cache_get(signature, source_files=[path], artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -6193,7 +6396,8 @@ def _vcf_variant_summary(path: Path) -> Dict[str, Any]:
         "ts_tv_ratio": (float(transitions) / transversions) if transversions else math.inf,
         "filter_counts": filter_counts,
     }
-    _analysis_cache_set(signature, result)
+    capture_scope(artifact_context, '_vcf_variant_summary', locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -6204,7 +6408,7 @@ def _solve_vcf_variant_statistics(question: str, bundle: Dict[str, Any]) -> Opti
     vcf_paths = [path for path in _data_paths(bundle) if path.name.casefold().endswith((".vcf", ".vcf.gz"))]
     if not vcf_paths:
         return None
-    summaries = {path.name: _vcf_variant_summary(path) for path in vcf_paths}
+    summaries = {path.name: _vcf_variant_summary(path, artifact_context=bundle) for path in vcf_paths}
     mdr_name = next((name for name in summaries if "srr35233585" in name.casefold()), None)
     if mdr_name is None and len(summaries) == 1:
         mdr_name = next(iter(summaries))
@@ -6246,6 +6450,7 @@ def _solve_vcf_variant_statistics(question: str, bundle: Dict[str, Any]) -> Opti
         return None
 
     files = [str(path) for path in vcf_paths]
+    capture_scope(bundle, '_solve_vcf_variant_statistics', locals())
     return _answered(
         answer=answer,
         method="streaming_vcf_variant_statistics",
@@ -6265,9 +6470,9 @@ def _solve_vcf_variant_statistics(question: str, bundle: Dict[str, Any]) -> Opti
     )
 
 
-def _chromosome_methylation_summary(data_path: Path, length_path: Path) -> Dict[str, Any]:
+def _chromosome_methylation_summary(data_path: Path, length_path: Path, *, artifact_context: Any = None) -> Dict[str, Any]:
     signature = _dataset_signature([data_path, length_path], "chromosome_methylation_summary_v2")
-    cached = _ANALYSIS_CACHE.get(signature)
+    cached = _analysis_cache_get(signature, artifact_context=artifact_context)
     if cached is not None:
         return cached
 
@@ -6333,7 +6538,8 @@ def _chromosome_methylation_summary(data_path: Path, length_path: Path) -> Dict[
         "filtered_density": filtered_density,
         "chromosome_lengths": length_map,
     }
-    _ANALYSIS_CACHE[signature] = result
+    capture_scope(artifact_context, "_chromosome_methylation_summary", locals())
+    _analysis_cache_set(signature, result, artifact_context=artifact_context)
     return result
 
 
@@ -6350,8 +6556,9 @@ def _solve_chromosome_cpg_statistics(question: str, bundle: Dict[str, Any]) -> O
     if not data_path or not length_path:
         return None
     try:
-        summary = _chromosome_methylation_summary(data_path, length_path)
+        summary = _chromosome_methylation_summary(data_path, length_path, artifact_context=bundle)
     except Exception as exc:
+        capture_scope(bundle, '_solve_chromosome_cpg_statistics', locals())
         return _unsupported(
             reason=f"Chromosome CpG aggregation failed: {exc}",
             method="chromosome_cpg_aggregation_failed",
@@ -6367,6 +6574,7 @@ def _solve_chromosome_cpg_statistics(question: str, bundle: Dict[str, Any]) -> O
     if "ratio" in lower and "chromosome w" in lower and "chromosome 1" in lower:
         denominator = float(filtered_density.get("1", 0.0))
         if denominator <= 0:
+            capture_scope(bundle, '_solve_chromosome_cpg_statistics', locals())
             return _unsupported(
                 reason="Chromosome 1 has zero filtered CpG density, so the requested ratio is undefined.",
                 method=method,
@@ -6465,6 +6673,7 @@ def _solve_chromosome_cpg_statistics(question: str, bundle: Dict[str, Any]) -> O
         if row_level_metric
         else "deduplicated sites across samples before chromosome aggregation"
     )
+    capture_scope(bundle, '_solve_chromosome_cpg_statistics', locals())
     return _answered(
         answer=answer,
         method=method,
@@ -6526,6 +6735,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
             },
         }
         if len(distinct) > 1:
+            capture_scope(bundle, '_solve_pca_pc1', locals())
             return _clarification(
                 reason="Multiple PCA result tables contain different PC1 variance values; specify the intended result file or worksheet.",
                 method="ambiguous_stored_pca_variance",
@@ -6533,6 +6743,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
                 files=files,
                 details=details,
             )
+        capture_scope(bundle, '_solve_pca_pc1', locals())
         return _answered(
             answer=distinct[0],
             method="pca_pc1_variance_from_schema_result_table",
@@ -6543,6 +6754,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
 
     expression_candidates = _expression_table_candidates(paths)
     if not expression_candidates:
+        capture_scope(bundle, '_solve_pca_pc1', locals())
         return _unsupported(
             reason=(
                 "The task asks for PCA explained variance, but no expression matrix or PCA plot table "
@@ -6661,6 +6873,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
             denominator=denominator,
             top_n=top_n,
             sample_order=sample_order,
+            artifact_callback=(lambda name, **values: record_stage(bundle, name, **values)) if bundle.get("_artifact_context") is not None else None,
         )
         details["pca_variance"] = selected
         method = "pca_pc1_variance_gene2disease_builtin"
@@ -6677,6 +6890,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
             evidence_suffix += f" Input inference: {expression_selection_assumption}"
 
         answer = _format_number(selected.get("pc1_variance_percent"), digits=2)
+        capture_scope(bundle, '_solve_pca_pc1', locals())
         return _answered(
             answer=answer,
             method=method,
@@ -6689,6 +6903,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
             details=details,
         )
     except Exception as exc:
+        capture_scope(bundle, '_solve_pca_pc1', locals())
         return _unsupported(
             reason=f"PCA variance calculation failed in the Gene2DiseaseTools PCA utility: {exc}",
             method="pca_variance_calculation_failed",
@@ -6704,7 +6919,13 @@ def _significant_gene_set(
     threshold: float = 0.05,
     abs_lfc: Optional[float] = None,
     min_base_mean: Optional[float] = None,
+    question: Optional[str] = None,
+    artifact_context: Any = None,
 ) -> set[str]:
+    if question is not None:
+        selected, selection = select_rows(frame, policy_from_question(question, scope='gene', default_significant=True))
+        record_stage(artifact_context, 'question_directed_gene_selection', selection=selection)
+        return set(selected.index.astype(str))
     p_column = "padj" if adjusted else "pvalue"
     mask = pd.to_numeric(frame[p_column], errors="coerce").lt(threshold)
     if abs_lfc is not None:
@@ -6717,7 +6938,7 @@ def _significant_gene_set(
 def _builtin_reactome_resource() -> Tuple[Optional[Path], Optional[Path]]:
     """Locate the versioned Reactome resource in source and PyInstaller layouts."""
 
-    resource_dir = Path(__file__).resolve().parents[1] / "resources" / "reactome"
+    resource_dir = resource_path("resources/reactome")
     gmt_path = resource_dir / "ReactomePathways.gmt"
     manifest_path = resource_dir / "manifest.json"
     return (
@@ -6787,14 +7008,14 @@ def _solve_strain_mutant_deseq(question: str, bundle: Dict[str, Any]) -> Optiona
         return None
     if not _named_path(paths, "raw_counts") or not _named_path(paths, "experiment_metadata"):
         return None
-    analysis = strain_mutant_analysis(paths)
+    analysis = strain_mutant_analysis(paths, artifact_context=bundle)
     frames = analysis["raw_results"]
     basic = {
-        strain: _significant_gene_set(frames[f"strain_{strain}_vs_1"])
+        strain: _significant_gene_set(frames[f"strain_{strain}_vs_1"], question=question, artifact_context=bundle)
         for strain in ("97", "98", "99")
     }
     fold_filtered = {
-        strain: _significant_gene_set(frames[f"strain_{strain}_vs_1"], abs_lfc=1.5)
+        strain: _significant_gene_set(frames[f"strain_{strain}_vs_1"], abs_lfc=1.5, question=question, artifact_context=bundle)
         for strain in ("97", "98", "99")
     }
     single_not_double = (basic["97"] | basic["98"]) - basic["99"]
@@ -6810,7 +7031,7 @@ def _solve_strain_mutant_deseq(question: str, bundle: Dict[str, Any]) -> Optiona
             ).lt(1e-5).sum()
         ) if "genewise_dispersions" in analysis["dispersion_table"].columns else 0,
         "model_cache": analysis["cache_status"],
-        "pydeseq2_version": analysis["pydeseq2_version"],
+        "analysis_engine": analysis["engine"], "engine_version": analysis["engine_version"],
         "design": "~Replicate+Strain+Media",
         "analysis_contract": analysis.get("analysis_contract") or {},
         "analysis_warnings": analysis.get("analysis_warnings") or [],
@@ -6819,7 +7040,7 @@ def _solve_strain_mutant_deseq(question: str, bundle: Dict[str, Any]) -> Optiona
         "analysis_contract": analysis.get("analysis_contract") or {},
         "warnings": analysis.get("analysis_warnings") or [],
         "assumptions": [
-            "The local Python backend is used; exact numerical parity with an unspecified R DESeq2 version is not assumed."
+            f"The {analysis['engine']} backend is used; its installed version is recorded in the analysis contract."
         ],
     }
     if "percentage" in lower and "jbx97" in lower and "jbx99" in lower:
@@ -6857,12 +7078,13 @@ def _solve_strain_mutant_deseq(question: str, bundle: Dict[str, Any]) -> Optiona
         metric = "genes significant in a single mutant but not the double mutant"
     else:
         return None
+    capture_scope(bundle, '_solve_strain_mutant_deseq', locals())
     return _answered(
         answer=answer,
-        method="local_multifactor_pydeseq2_set_analysis",
+        method="local_multifactor_deseq2_set_analysis",
         evidence=(
             "Removed the three documented outlier samples, fit ~Replicate+Strain+Media, "
-            f"applied BH FDR<0.05 and computed {metric}: {answer}."
+            f"applied question-directed gene selection and computed {metric}: {answer}."
         ),
         files=list(analysis["files"]),
         details=details,
@@ -6885,7 +7107,7 @@ def _solve_immune_sex_deseq(question: str, bundle: Dict[str, Any]) -> Optional[D
         return None
     from scipy.stats import ttest_ind
 
-    analysis = immune_sex_analysis(paths)
+    analysis = immune_sex_analysis(paths, artifact_context=bundle)
     cd_model = analysis["models"]["cd4_cd8"]
     other_model = analysis["models"]["other"]
     cd_shrunk = cd_model["shrunk_results"]["male_vs_female"]
@@ -6898,10 +7120,10 @@ def _solve_immune_sex_deseq(question: str, bundle: Dict[str, Any]) -> Optional[D
         return pd.to_numeric(selected, errors="coerce").dropna()
 
     cd_selected = _significant_gene_set(
-        cd_shrunk, adjusted=False, abs_lfc=0.5, min_base_mean=10.0
+        cd_shrunk, adjusted=False, abs_lfc=0.5, min_base_mean=10.0, question=question, artifact_context=bundle
     ).intersection(protein)
     other_selected = _significant_gene_set(
-        other_shrunk, adjusted=False, abs_lfc=0.5, min_base_mean=10.0
+        other_shrunk, adjusted=False, abs_lfc=0.5, min_base_mean=10.0, question=question, artifact_context=bundle
     ).intersection(protein)
     cd_protein = lfc_values(cd_shrunk, cd_selected)
     other_protein = lfc_values(other_shrunk, other_selected)
@@ -6911,7 +7133,7 @@ def _solve_immune_sex_deseq(question: str, bundle: Dict[str, Any]) -> Optional[D
     coding_test = ttest_ind(cd_all_protein, cd_nonprotein, equal_var=False, nan_policy="omit")
     # The question says specifically CD4/CD8 and explicitly includes baseMean.
     significant = _significant_gene_set(
-        cd_shrunk, abs_lfc=0.5, min_base_mean=10.0
+        cd_shrunk, abs_lfc=0.5, min_base_mean=10.0, question=question, artifact_context=bundle
     )
     details = {
         "strict_cd4_cd8_significant_count": len(significant),
@@ -6926,7 +7148,7 @@ def _solve_immune_sex_deseq(question: str, bundle: Dict[str, Any]) -> Optional[D
             "cd4_cd8": cd_model["cache_status"],
             "other": other_model["cache_status"],
         },
-        "pydeseq2_version": cd_model["pydeseq2_version"],
+        "analysis_engine": cd_model["engine"], "engine_version": cd_model["engine_version"],
         "analysis_contract": cd_model.get("analysis_contract") or {},
         "result_lfc_source": "shrunk",
     }
@@ -6959,9 +7181,10 @@ def _solve_immune_sex_deseq(question: str, bundle: Dict[str, Any]) -> Optional[D
         metric = "Welch p-value for protein-coding versus non-protein-coding LFCs"
     else:
         return None
+    capture_scope(bundle, '_solve_immune_sex_deseq', locals())
     return _answered(
         answer=answer,
-        method="local_cached_pydeseq2_sex_subgroup_analysis",
+        method="local_cached_deseq2_sex_subgroup_analysis",
         evidence=f"Fit independent ~sex models for CD4/CD8 and other cells; {metric}: {answer}.",
         files=list(analysis["files"]),
         details=details,
@@ -6976,13 +7199,14 @@ def _solve_combination_treatment_deseq(question: str, bundle: Dict[str, Any]) ->
         return None
     if not _named_path(paths, "counts_raw_unfiltered"):
         return None
-    analysis = combination_treatment_analysis(paths)
+    analysis = combination_treatment_analysis(paths, artifact_context=bundle)
     frame = analysis["raw_results"]["combo_vs_dmso"]
-    genes = _significant_gene_set(frame, abs_lfc=0.5, min_base_mean=10.0)
+    genes = _significant_gene_set(frame, abs_lfc=0.5, min_base_mean=10.0, question=question, artifact_context=bundle)
     answer = str(len(genes))
+    capture_scope(bundle, '_solve_combination_treatment_deseq', locals())
     return _answered(
         answer=answer,
-        method="local_pydeseq2_combination_treatment",
+        method="local_deseq2_combination_treatment",
         evidence=(
             "Retained genes with at least one count >10, selected combination/DMSO samples, "
             f"fit ~Group and applied padj<0.05, |log2FC|>0.5, baseMean>10: {answer} genes."
@@ -6991,7 +7215,7 @@ def _solve_combination_treatment_deseq(question: str, bundle: Dict[str, Any]) ->
         details={
             "significant_count": len(genes),
             "model_cache": analysis["cache_status"],
-            "pydeseq2_version": analysis["pydeseq2_version"],
+            "analysis_engine": analysis["engine"], "engine_version": analysis["engine_version"],
             "analysis_contract": analysis.get("analysis_contract") or {},
             "analysis_warnings": analysis.get("analysis_warnings") or [],
         },
@@ -7028,6 +7252,7 @@ def _solve_combination_treatment_reactome_overlap(
     layout_path = _named_path(paths, "sample_layout")
     mapping_path = _named_path(paths, "ensg_to_gene_name")
     if not counts_path or not layout_path or not mapping_path:
+        capture_scope(bundle, '_solve_combination_treatment_reactome_overlap', locals())
         return _unsupported(
             reason=(
                 "The Reactome overlap fraction requires counts_raw_unfiltered, sample_layout, "
@@ -7038,11 +7263,12 @@ def _solve_combination_treatment_reactome_overlap(
             files=[str(path) for path in paths],
         )
 
-    analysis = combination_treatment_analysis(paths)
+    analysis = combination_treatment_analysis(paths, artifact_context=bundle)
     frame = analysis["raw_results"]["combo_vs_dmso"].copy()
     required_columns = {"padj", "log2FoldChange"}
     missing_columns = sorted(required_columns.difference(frame.columns))
     if missing_columns:
+        capture_scope(bundle, '_solve_combination_treatment_reactome_overlap', locals())
         return _unsupported(
             reason="The local differential result is missing: " + ", ".join(missing_columns),
             method="combination_treatment_reactome_overlap_missing_columns",
@@ -7064,6 +7290,7 @@ def _solve_combination_treatment_reactome_overlap(
     id_column = _find_alias_column(mapping.columns, ("ENSG", "gene_id", "ensembl_gene_id"))
     symbol_column = _find_alias_column(mapping.columns, ("gene_name", "gene symbol", "symbol"))
     if not id_column or not symbol_column:
+        capture_scope(bundle, '_solve_combination_treatment_reactome_overlap', locals())
         return _unsupported(
             reason="The ENSG mapping table does not contain recognizable ENSG and gene-name columns.",
             method="combination_treatment_reactome_overlap_invalid_mapping",
@@ -7091,6 +7318,7 @@ def _solve_combination_treatment_reactome_overlap(
     try:
         pathway = _reactome_pathway_members("R-HSA-6791312")
     except (FileNotFoundError, KeyError, ValueError) as exc:
+        capture_scope(bundle, '_solve_combination_treatment_reactome_overlap', locals())
         return _unsupported(
             reason=str(exc),
             method="combination_treatment_reactome_overlap_resource_unavailable",
@@ -7108,9 +7336,10 @@ def _solve_combination_treatment_reactome_overlap(
         pathway.get("manifest_file", ""),
     ]))
     source_files = [path for path in source_files if path]
+    capture_scope(bundle, '_solve_combination_treatment_reactome_overlap', locals())
     return _answered(
         answer=answer,
-        method="local_pydeseq2_reactome_target_overlap_fraction",
+        method="local_deseq2_reactome_target_overlap_fraction",
         evidence=(
             "Fit the cached combination-treatment versus DMSO differential model, applied "
             "padj<0.05 and |log2FC|>=0.5, mapped significant ENSG identifiers to gene symbols, "
@@ -7150,7 +7379,7 @@ def _solve_combination_treatment_reactome_overlap(
             "overlap_count": len(overlap_genes),
             "overlap_genes": overlap_genes,
             "model_cache": analysis.get("cache_status") or analysis.get("analysis_cache_status", ""),
-            "pydeseq2_version": analysis.get("pydeseq2_version", ""),
+            "analysis_engine": analysis.get("engine"), "engine_version": analysis.get("engine_version"),
         },
     )
 
@@ -7162,7 +7391,7 @@ def _combination_enrichment_inputs(paths: List[Path]) -> Dict[str, Any]:
     if not mapping_path:
         raise ValueError("An ENSG-to-gene-name mapping table is required for symbol-based enrichment.")
     signature = _dataset_signature(paths, "combination_enrichment_inputs_v1")
-    cached = _ANALYSIS_CACHE.get(signature)
+    cached = _ANALYSIS_CACHE.get(signature) if cache_reads_allowed("analysis_memory") else None
     if cached is not None:
         return cached
 
@@ -7204,7 +7433,8 @@ def _combination_enrichment_inputs(paths: List[Path]) -> Dict[str, Any]:
         "mapping_path": mapping_path,
         "unmapped_foreground_count": len(foreground_ensg.difference(id_to_symbol)),
     }
-    _ANALYSIS_CACHE[signature] = result
+    if cache_writes_allowed("analysis_memory"):
+        _ANALYSIS_CACHE[signature] = result
     return result
 
 
@@ -7213,7 +7443,7 @@ def _read_bundled_reactome_gene_sets() -> Tuple[Dict[str, List[str]], Dict[str, 
     if not gmt_path:
         raise FileNotFoundError("Bundled Reactome GMT is unavailable.")
     signature = _dataset_signature([gmt_path], "reactome_all_gene_sets_v1")
-    cached = _ANALYSIS_CACHE.get(signature)
+    cached = _ANALYSIS_CACHE.get(signature) if cache_reads_allowed("analysis_memory") else None
     if cached is not None:
         return cached["gene_sets"], cached["manifest"]
     gene_sets: Dict[str, List[str]] = {}
@@ -7242,7 +7472,8 @@ def _read_bundled_reactome_gene_sets() -> Tuple[Dict[str, List[str]], Dict[str, 
         except Exception:
             manifest = {}
     payload = {"gene_sets": gene_sets, "manifest": manifest}
-    _ANALYSIS_CACHE[signature] = payload
+    if cache_writes_allowed("analysis_memory"):
+        _ANALYSIS_CACHE[signature] = payload
     return gene_sets, manifest
 
 
@@ -7318,6 +7549,7 @@ def _solve_combination_treatment_current_enrichment(
     try:
         inputs = _combination_enrichment_inputs(paths)
     except Exception as exc:
+        capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
         return _unsupported(
             reason=f"Could not prepare combination-treatment enrichment inputs: {exc}",
             method="combination_treatment_enrichment_input_failed",
@@ -7346,6 +7578,7 @@ def _solve_combination_treatment_current_enrichment(
         try:
             custom_gmt, custom_sets = _read_custom_go_gmt_gene_sets(paths)
         except Exception as exc:
+            capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
             return _unsupported(
                 reason=f"The requested GO GMT could not be read: {exc}",
                 method="custom_go_gmt_read_failed",
@@ -7370,6 +7603,7 @@ def _solve_combination_treatment_current_enrichment(
                 )
                 ora = enrichment.results.copy()
             except Exception as exc:
+                capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
                 return _unsupported(
                     reason=f"Custom GO GMT ORA failed: {exc}",
                     method="custom_go_gmt_ora_failed",
@@ -7377,6 +7611,7 @@ def _solve_combination_treatment_current_enrichment(
                     files=[*source_files, str(custom_gmt)],
                 )
             if ora.empty:
+                capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
                 return _no_significant_result(
                     reason="No GO Biological Process term overlapped the selected differential genes in the supplied GMT.",
                     method="custom_go_gmt_ora",
@@ -7406,6 +7641,7 @@ def _solve_combination_treatment_current_enrichment(
                 "gmt_term_count": int(len(custom_sets)),
                 "custom_gmt_consumed": True,
             })
+            capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
             return _answered(
                 answer=term,
                 method="custom_go_gmt_ora",
@@ -7450,6 +7686,7 @@ def _solve_combination_treatment_current_enrichment(
             )
             result_frame = enrichment.results.copy()
         except Exception as exc:
+            capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
             return _unsupported(
                 reason=f"Local Reactome enrichment failed: {exc}",
                 method="current_reactome_enrichment_failed",
@@ -7457,6 +7694,7 @@ def _solve_combination_treatment_current_enrichment(
                 files=source_files,
             )
         if result_frame.empty:
+            capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
             return _no_significant_result(
                 reason="No bundled Reactome pathway overlapped the selected differential genes.",
                 method="current_reactome_enrichr",
@@ -7479,6 +7717,7 @@ def _solve_combination_treatment_current_enrichment(
                     )
                 ]
             if target.empty:
+                capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
                 return _no_significant_result(
                     reason="The requested TP53 cell-cycle pathway had no overlap in the current Reactome result.",
                     method="current_reactome_enrichr_target_odds_ratio",
@@ -7521,6 +7760,7 @@ def _solve_combination_treatment_current_enrichment(
         })
         if reactome_resource_file:
             source_files.append(reactome_resource_file)
+        capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
         return _answered(
             answer=answer,
             method="current_bundled_reactome_gseapy_enrichment",
@@ -7541,6 +7781,7 @@ def _solve_combination_treatment_current_enrichment(
             similarity_cutoff=0.7,
         )
     except Exception as exc:
+        capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
         return _unsupported(
             reason=f"Local GO Biological Process enrichment failed: {exc}",
             method="current_go_bp_enrichment_failed",
@@ -7549,6 +7790,7 @@ def _solve_combination_treatment_current_enrichment(
         )
     result_frame = go_result["all_results"]
     if result_frame.empty:
+        capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
         return _no_significant_result(
             reason="No GO Biological Process term matched the selected differential genes.",
             method="current_go_bp_enrichment",
@@ -7576,6 +7818,7 @@ def _solve_combination_treatment_current_enrichment(
         "go_resource_manifest": go_result.get("resource_manifest") or [],
     })
     source_files.extend(go_result.get("resource_files") or [])
+    capture_scope(bundle, '_solve_combination_treatment_current_enrichment', locals())
     return _answered(
         answer=answer,
         method="current_local_go_bp_enrichment",
@@ -7599,41 +7842,77 @@ def _solve_asxl1_go_enrichment(question: str, bundle: Dict[str, Any]) -> Optiona
     )
     if not tissue:
         return None
-    analysis = asxl1_analysis(paths, tissue=tissue)
+    analysis = asxl1_analysis(paths, tissue=tissue, artifact_context=bundle)
     model_frame = analysis["shrunk_results"]["disease_vs_control"]
-    foreground = set(model_frame.index[pd.to_numeric(model_frame["padj"], errors="coerce").lt(0.05)].astype(str))
-    cache_key = ("asxl1_go_bp", GO_ANALYSIS_SCHEMA_VERSION, tissue, analysis["cache_key"], 0.7)
-    go_result = _GO_ANALYSIS_CACHE.get(cache_key)
+    gene_policy = policy_from_question(question, scope='gene', default_significant=True)
+    foreground_frame, gene_selection = select_rows(model_frame, gene_policy)
+    foreground = set(foreground_frame.index.astype(str))
+    if not foreground:
+        record_stage(bundle, 'question_directed_gene_selection', selection=gene_selection)
+        return _no_significant_result(
+            reason='No foreground genes satisfy the explicit question constraints; explicit thresholds were not relaxed.',
+            method='question_directed_go_foreground_empty',
+            evidence=gene_selection['selection_note'],
+            files=list(analysis['files']), details={'gene_selection':gene_selection})
+    foreground_signature = hashlib.sha256('\n'.join(sorted(foreground)).encode('utf-8')).hexdigest()
+    cache_key = ("asxl1_go_bp", GO_ANALYSIS_SCHEMA_VERSION, tissue, analysis["cache_key"], foreground_signature, 0.7)
+    go_result = _GO_ANALYSIS_CACHE.get(cache_key) if cache_reads_allowed("go_analysis") else None
     if go_result is None:
         go_result = go_bp_overrepresentation(
             foreground,
             analysis["gene_names"].keys() or model_frame.index.astype(str),
             fdr_threshold=0.05,
             similarity_cutoff=0.7,
+            artifact_context=bundle,
         )
-        _GO_ANALYSIS_CACHE[cache_key] = go_result
-    simplified = go_result["simplified_results"]
+        if cache_writes_allowed("go_analysis"):
+            _GO_ANALYSIS_CACHE[cache_key] = go_result
+    # Gene selection and eligibility of the final GO answer are independent.
+    # A request for the top term does not imply BH<0.05 for GO rows.
+    go_result = dict(go_result)
+    go_policy = policy_from_question(question, scope='pathway')
+    eligible_go, go_selection = select_rows(go_result['all_results'], go_policy)
+    answer_pool = eligible_go
+    if not eligible_go.empty:
+        if 'most enriched' in lower:
+            answer_pool = eligible_go[eligible_go['padj'].eq(eligible_go['padj'].min())]
+        else:
+            target_name = 'neutrophil activation' if 'neutrophil activation' in lower else 'regulation of t cell activation'
+            targets = eligible_go[eligible_go['term'].astype(str).str.casefold().eq(target_name)]
+            if not targets.empty:
+                answer_pool = eligible_go[eligible_go['padj'].le(targets['padj'].max())]
+    ontology = _parse_obo(Path(go_result['resource_files'][0]))
+    simplified = _simplify_wang(answer_pool, ontology['parents'], 0.7)
+    go_result['answer_candidate_results'] = answer_pool
+    go_result['answer_simplified_results'] = simplified
+    record_stage(bundle, 'question_directed_go_selection', gene_selection=gene_selection,
+                 go_selection=go_selection, answer_candidates=answer_pool, answer_simplified=simplified)
     go_contract = dict(go_result.get("analysis_contract") or {})
     go_contract["upstream_differential_expression"] = analysis.get("analysis_contract") or {}
     details = {
         "tissue": tissue,
         "significant_deg_count": len(foreground),
+        "gene_selection": gene_selection,
+        "go_answer_selection": go_selection,
+        "eligible_go_term_count": len(eligible_go),
+        "answer_candidate_go_term_count": len(answer_pool),
         "mapped_background_count": go_result["mapped_background_count"],
         "mapped_foreground_count": go_result["mapped_foreground_count"],
         "significant_go_term_count": int(len(go_result["significant_results"])),
         "simplified_go_term_count": int(len(simplified)),
         "model_cache": analysis["cache_status"],
-        "pydeseq2_version": analysis["pydeseq2_version"],
+        "analysis_engine": analysis["engine"], "engine_version": analysis["engine_version"],
         "go_method": go_result["method_note"],
         "go_resource_manifest": go_result.get("resource_manifest") or [],
         "analysis_contract": go_contract,
     }
     if simplified.empty:
+        capture_scope(bundle, '_solve_asxl1_go_enrichment', locals())
         return _no_significant_result(
-            reason="No GO Biological Process term passed the BH-adjusted significance threshold; no enriched term can be reported.",
+            reason="No GO Biological Process candidate remains under the requested selection and redundancy rules.",
             method="local_go_bp_ora_wang_simplification",
             evidence=(
-                f"The local ORA found {len(go_result['significant_results'])} terms with adjusted p-value < 0.05."
+                f"Question-directed selection retained {len(eligible_go)} GO rows before Wang reduction."
             ),
             files=list(analysis["files"]) + list(go_result["resource_files"]),
             details=details,
@@ -7648,8 +7927,9 @@ def _solve_asxl1_go_enrichment(question: str, bundle: Dict[str, Any]) -> Optiona
     if "regulation of t cell activation" in lower:
         match = simplified[simplified["term"].astype(str).str.casefold().eq("regulation of t cell activation")]
         if match.empty:
+            capture_scope(bundle, '_solve_asxl1_go_enrichment', locals())
             return _no_significant_result(
-                reason="The requested GO term was not significant and retained after semantic simplification.",
+                reason="The requested GO term was not retained under the requested selection and semantic simplification.",
                 method="local_go_bp_ora_wang_simplification",
                 evidence="No surrogate GO term was substituted for the named biological process.",
                 files=list(analysis["files"]) + list(go_result["resource_files"]),
@@ -7664,8 +7944,9 @@ def _solve_asxl1_go_enrichment(question: str, bundle: Dict[str, Any]) -> Optiona
             simplified["term"].astype(str).str.casefold().str.contains("neutrophil activation", regex=False)
         ]
         if match.empty:
+            capture_scope(bundle, '_solve_asxl1_go_enrichment', locals())
             return _no_significant_result(
-                reason="The named GO term 'neutrophil activation' was not present among significant simplified results.",
+                reason="The named GO term 'neutrophil activation' was not retained after question-directed selection and simplification.",
                 method="local_go_bp_ora_wang_simplification",
                 evidence="The solver no longer replaces a requested GO term with a semantically related term.",
                 files=list(analysis["files"]) + list(go_result["resource_files"]),
@@ -7693,6 +7974,7 @@ def _solve_asxl1_go_enrichment(question: str, bundle: Dict[str, Any]) -> Optiona
             )
     else:
         return None
+    capture_scope(bundle, '_solve_asxl1_go_enrichment', locals())
     return _answered(
         answer=answer,
         method="local_go_bp_ora_wang_simplification",
@@ -7710,7 +7992,7 @@ def _solve_asxl1_deseq(question: str, bundle: Dict[str, Any]) -> Optional[Dict[s
         return None
     if not any("blood_featurecounts" in path.name.casefold() for path in paths):
         return None
-    analysis = asxl1_analysis(paths, tissue="blood")
+    analysis = asxl1_analysis(paths, tissue="blood", artifact_context=bundle)
     shrunk = analysis["shrunk_results"]["disease_vs_control"]
     gene_names = analysis["gene_names"]
     by_name = {
@@ -7722,36 +8004,36 @@ def _solve_asxl1_deseq(question: str, bundle: Dict[str, Any]) -> Optional[Dict[s
     if grik5_id not in shrunk.index and grik5_id:
         stripped = str(grik5_id).split(".")[0]
         grik5_id = next((gene for gene in shrunk.index.astype(str) if gene.split(".")[0] == stripped), None)
-    significant = shrunk[pd.to_numeric(shrunk["padj"], errors="coerce").lt(0.05)]
+    significant, gene_selection = select_rows(shrunk, policy_from_question(question, scope='gene'))
     details = {
         "significant_total": int(len(significant)),
+        "gene_selection": gene_selection,
         "significant_upregulated": int(pd.to_numeric(significant["log2FoldChange"], errors="coerce").gt(0).sum()),
         "grik5_gene_id": grik5_id,
         "grik5_padj": float(shrunk.loc[grik5_id, "padj"]) if grik5_id else None,
         "grik5_shrunk_log2fc": float(shrunk.loc[grik5_id, "log2FoldChange"]) if grik5_id else None,
         "model_cache": analysis["cache_status"],
-        "pydeseq2_version": analysis["pydeseq2_version"],
-        "shrinkage_note": "PyDESeq2 MAP shrinkage is used locally; it is not the R apeglm estimator.",
+        "analysis_engine": analysis["engine"], "engine_version": analysis["engine_version"],
+        "shrinkage_note": analysis["analysis_contract"]["shrinkage_method"],
         "analysis_contract": analysis.get("analysis_contract") or {},
         "analysis_warnings": analysis.get("analysis_warnings") or [],
         "result_lfc_source": "shrunk",
     }
     if "maximum" in lower and "upregulated" in lower:
-        p_significant = shrunk[pd.to_numeric(shrunk["pvalue"], errors="coerce").lt(0.05)]
-        value = float(pd.to_numeric(p_significant["log2FoldChange"], errors="coerce").max())
+        value = float(pd.to_numeric(significant["log2FoldChange"], errors="coerce").max())
         answer = f"{value:.2f}"
-        metric = "maximum shrunken LFC among raw-p<0.05 genes"
+        metric = "maximum shrunken LFC in the question-selected gene population"
     elif "adjusted p-value" in lower and "grik5" in lower:
         if not grik5_id:
             raise ValueError("GRIK5 could not be mapped from the supplied Gencode annotation.")
         answer = f"{float(shrunk.loc[grik5_id, 'padj']):.2e}"
         metric = "GRIK5 adjusted p-value"
-    elif "positive log2" in lower and "padj" in lower:
+    elif ("positive log2" in lower or 'upregulated' in lower) and ('number' in lower or 'how many' in lower):
         answer = str(details["significant_upregulated"])
-        metric = "positive-LFC genes among padj<0.05 DEGs"
-    elif "total number" in lower and "padj" in lower:
+        metric = "positive-LFC genes satisfying the question constraints"
+    elif ("total number" in lower or 'how many' in lower) and ('gene' in lower or 'deg' in lower):
         answer = str(details["significant_total"])
-        metric = "total padj<0.05 DEGs"
+        metric = "total genes satisfying the question constraints"
     elif "grik5" in lower and "log2 fold" in lower:
         if not grik5_id:
             raise ValueError("GRIK5 could not be mapped from the supplied Gencode annotation.")
@@ -7759,9 +8041,10 @@ def _solve_asxl1_deseq(question: str, bundle: Dict[str, Any]) -> Optional[Dict[s
         metric = "GRIK5 shrunken log2FC"
     else:
         return None
+    capture_scope(bundle, '_solve_asxl1_deseq', locals())
     return _answered(
         answer=answer,
-        method="local_asxl1_sex_adjusted_pydeseq2",
+        method="local_asxl1_sex_adjusted_deseq2",
         evidence=f"Aligned count data to metadata, excluded the two documented samples, fit ~sex+condition; {metric}: {answer}.",
         files=list(analysis["files"]),
         details=details,
@@ -7780,30 +8063,39 @@ def _solve_knockdown_replicate_deseq(question: str, bundle: Dict[str, Any]) -> O
         return None
     if not _named_path(paths, "count"):
         return None
-    analysis = knockdown_replicate_analysis(paths)
+    analysis = knockdown_replicate_analysis(paths, artifact_context=bundle)
     counts: Dict[str, int] = {}
     adjusted_counts: Dict[str, int] = {}
+    selected_counts: Dict[str, int] = {}
+    selection_audits: Dict[str, Any] = {}
     for name, model in analysis["models"].items():
         frame = model["shrunk_results"]["wt_vs_kd"]
         counts[name] = len(_significant_gene_set(frame, adjusted=False, abs_lfc=1.0, min_base_mean=10.0))
         adjusted_counts[name] = len(_significant_gene_set(frame, adjusted=True, abs_lfc=1.0, min_base_mean=10.0))
-    before = counts["all_replicates"]
-    after = counts["without_third_replicates"]
+        selected, selection_audits[name] = select_rows(frame, policy_from_question(question, scope='gene', default_significant=True))
+        selected_counts[name] = len(selected)
+    record_stage(bundle, 'question_directed_gene_selection', selections=selection_audits)
+    before = selected_counts["all_replicates"]
+    after = selected_counts["without_third_replicates"]
     direction = "Increases" if after > before else "Decreases" if after < before else "No change in"
     answer = f"{direction} the number of differentially expressed genes"
+    capture_scope(bundle, '_solve_knockdown_replicate_deseq', locals())
     return _answered(
         answer=answer,
-        method="local_pydeseq2_replicate_sensitivity_analysis",
+        method="local_deseq2_replicate_sensitivity_analysis",
         evidence=(
-            f"With raw p<0.05, |log2FC|>1 and baseMean>10, the count changed from {before} "
+            f"With question-directed gene selection, the count changed from {before} "
             f"to {after} after excluding KL3/WL3; therefore it {direction.casefold()}."
         ),
         files=list(analysis["files"]),
         details={
             "raw_pvalue_significant_counts": counts,
+            "question_selected_counts": selected_counts,
+            "gene_selection": selection_audits,
             "adjusted_pvalue_significant_counts": adjusted_counts,
             "model_cache": {name: model["cache_status"] for name, model in analysis["models"].items()},
-            "pydeseq2_version": next(iter(analysis["models"].values()))["pydeseq2_version"],
+            "analysis_engine": next(iter(analysis["models"].values()))["engine"],
+            "engine_version": next(iter(analysis["models"].values()))["engine_version"],
             "analysis_contract": analysis["models"]["without_third_replicates"].get("analysis_contract") or {},
             "analysis_warnings": list(dict.fromkeys(
                 warning
@@ -7904,39 +8196,20 @@ def _solve_ranked_differential_result(question: str, bundle: Dict[str, Any]) -> 
     direction_mask = finite_rows["_effect"].lt(0) if wants_down else finite_rows["_effect"].gt(0)
     directional = finite_rows.loc[direction_mask].copy()
     task_intent = extract_task_intent(question)
-    explicit_range = _has_explicit_pvalue_range(question, task_intent)
-    significance_rule = _significance_rule(task_intent, lower)
-    rule_field = _normalized_column_name(significance_rule.get("field"))
-    use_raw_p = bool(
-        p_col and any(token in rule_field for token in ("pvalue", "pval"))
-        and not any(token in rule_field for token in ("adjusted", "adjp", "padj", "fdr", "qvalue"))
+    selection_policy = policy_from_question(question, scope='gene')
+    ranking_pool, selection_audit = select_rows(directional, selection_policy)
+    significance_metric = 'p_value' if selection_audit.get('effective_column') in (p_col, '_p') else 'q_value'
+    explicit_range = selection_policy['mode'] == 'explicit'
+    significance_rule = next((c for c in selection_policy['constraints'] if c['kind'] in ('raw','adjusted')), {'operator':'<','threshold':0.05})
+    sig_values = directional['_q'] if q_col else directional['_p']
+    significant = directional.loc[sig_values.lt(.05)].copy()
+    selection_note = (
+        f"Selection policy={selection_policy['mode']}; effective metric={selection_audit['effective_metric']}; "
+        f"fallback_used={selection_audit['fallback_used']}; retained {len(ranking_pool)} of {len(directional)} directional candidates. "
+        "Explicit question constraints are preserved; unrestricted ranking has no significance cutoff."
     )
-    significance_metric = "p_value" if use_raw_p or not q_col else "q_value"
-    significance_values = directional["_p"] if significance_metric == "p_value" else directional["_q"]
-    valid_significance = significance_values.notna() & np.isfinite(significance_values.to_numpy(dtype=float))
-    directional_with_significance = directional.loc[valid_significance].copy()
-    significance_values = (
-        directional_with_significance["_p"]
-        if significance_metric == "p_value"
-        else directional_with_significance["_q"]
-    )
-    default_significant = directional_with_significance.loc[significance_values.lt(0.05)].copy()
-    if explicit_range:
-        significant = directional_with_significance.loc[
-            _threshold_mask(
-                significance_values,
-                str(significance_rule.get("operator") or "<"),
-                float(significance_rule.get("threshold", 0.05)),
-            )
-        ].copy()
-        ranking_pool = significant
-    else:
-        # A p-value request without a numeric range is a lookup/ranking request,
-        # not an implicit filter. Keep every tested directional row and use
-        # p/q < 0.05 only to annotate significance in the returned evidence.
-        significant = default_significant
-        ranking_pool = directional_with_significance
     if ranking_pool.empty:
+        capture_scope(bundle, '_solve_ranked_differential_result', locals())
         return _no_significant_result(
             reason=(
                 f"No finite {'down' if wants_down else 'up'}-regulated rows passed the explicitly requested "
@@ -7983,12 +8256,7 @@ def _solve_ranked_differential_result(question: str, bundle: Dict[str, Any]) -> 
         )
     answer_detail_lines.extend([
         "",
-        (
-            "No p-value range was specified, so all finite directional rows were retained; "
-            "the conventional <0.05 threshold is reported for interpretation only."
-            if not explicit_range else
-            f"Applied the explicitly requested {significance_metric}{significance_rule.get('operator', '<')}{float(significance_rule.get('threshold', 0.05)):g} range."
-        ),
+        selection_note,
         "Ranking used adjusted significance first (q-value), raw p-value second, and directional log2 fold change as the tie-breaker.",
         (
             "One or more reported rows are outside the conventional significance range; their actual p/q values are shown above."
@@ -8020,20 +8288,9 @@ def _solve_ranked_differential_result(question: str, bundle: Dict[str, Any]) -> 
     display_columns = [gene_col, "effect", "p"] + (["q"] if q_col else [])
     significance_code_column = "p" if significance_metric == "p_value" else "q"
     filter_code_lines.extend([
-        (
-            f"selected = df[np.isfinite(df['effect']) & (df['effect'] {operator}) & "
-            f"(df[{significance_code_column!r}] {significance_rule.get('operator', '<')} "
-            f"{float(significance_rule.get('threshold', 0.05)):g})].copy()"
-            if explicit_range else
-            f"selected = df[np.isfinite(df['effect']) & (df['effect'] {operator}) & "
-            f"np.isfinite(df[{significance_code_column!r}])].copy()"
-        ),
-        *(
-            [
-                f"default_significant = selected[df[{significance_code_column!r}] < 0.05].copy()"
-            ]
-            if not explicit_range else []
-        ),
+        f"selected = df[np.isfinite(df['effect']) & (df['effect'] {operator})].copy()",
+        "from Connect.function.significance_policy import select_rows",
+        f"selected, selection_audit = select_rows(selected, {selection_policy!r}, columns={{'raw':'p', 'adjusted':'q', 'lfc':'effect'}})",
         f"selected = selected.sort_values({sort_columns!r}, ascending={sort_order!r})",
         f"top = selected.head({top_n})",
         f"print(top[{display_columns!r}])",
@@ -8066,12 +8323,8 @@ def _solve_ranked_differential_result(question: str, bundle: Dict[str, Any]) -> 
         f"**Quantitative intermediate result**: Loaded {total_rows:,} rows and {len(frame.columns)} columns. Observed `{status_col or 'status'}` values: {status_examples}; `{significant_col or 'significant'}` values: {significant_examples}.",
         "",
         "### Step 2: Filter and rank",
-        f"**Description**: Retain status-OK, finite {'negative' if wants_down else 'positive'} log2 fold changes and numeric {significance_metric} values.",
-        (
-            f"**Decision and rationale**: The explicit {significance_metric}{significance_rule.get('operator', '<')}{float(significance_rule.get('threshold', 0.05)):g} filter was applied."
-            if explicit_range else
-            "**Decision and rationale**: No numeric p-value range was supplied, so the complete finite directional set was ranked. The conventional 0.05 cutoff is used only to label rows as significant/non-significant; it does not stop the query or remove rows."
-        ),
+        f"**Description**: Retain status-OK, finite {'negative' if wants_down else 'positive'} log2 fold changes and apply the question-directed selection policy; missing statistics sort last in unrestricted ranking.",
+        f"**Decision and rationale**: {selection_note}",
         "Infinite fold changes were excluded because they arise from a zero denominator/numerator and cannot be quantitatively ranked with finite effects.",
         "```python",
         filter_code,
@@ -8087,6 +8340,8 @@ def _solve_ranked_differential_result(question: str, bundle: Dict[str, Any]) -> 
         "- Trapnell C. et al. (2013). Differential analysis of gene regulation at transcript resolution with RNA-seq. Nature Biotechnology 31:46–53. DOI: 10.1038/nbt.2450.",
         "- Benjamini Y, Hochberg Y. (1995). Controlling the false discovery rate. Journal of the Royal Statistical Society Series B 57:289–300.",
     ])
+    record_stage(bundle, 'question_directed_gene_selection', selection=selection_audit, selected_rows=ranking_pool)
+    capture_scope(bundle, '_solve_ranked_differential_result', locals())
     return _answered(
         answer=answer_text,
         method="schema_ranked_differential_result_table",
@@ -8110,6 +8365,7 @@ def _solve_ranked_differential_result(question: str, bundle: Dict[str, Any]) -> 
             "ranked_directional_rows": int(len(ranking_pool)),
             "significance_range_was_explicit": bool(explicit_range),
             "significance_rule": significance_rule,
+            "selection_audit": selection_audit,
             "non_significant_rows_in_report": int(sum(not row["passes_default_significance"] for row in top_rows)),
             "ranking_rule": [significance_metric, "p_value", effect_col],
             "trace_markdown": trace_markdown,
@@ -8172,14 +8428,15 @@ def _no_significant_result(
     }
 
 
-def _unsupported(*, reason: str, method: str = "", evidence: str = "", files: Optional[List[str]] = None) -> Dict[str, Any]:
+def _unsupported(*, reason: str, method: str = "", evidence: str = "", files: Optional[List[str]] = None,
+                 details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {
         "status": UNSUPPORTED_STATUS,
         "answer": "",
         "method": method or "unsupported_in_current_gene2disease_tool_space",
         "evidence": evidence,
         "files_used": files or [],
-        "details": {},
+        "details": details or {},
         "limitations": [reason],
     }
 
@@ -8297,12 +8554,16 @@ def _retain_legacy_candidate_answer(result: Dict[str, Any]) -> Dict[str, Any]:
     return restored
 
 
+@cache_controlled
 def solve_task_bundle(
     task_dir: Any,
     *,
     user_request: str = "",
+    force_recompute: bool = False,
+    use_cache: bool = True,
     solver_policy: str = "restored_compatibility_v1",
     _preinspected_bundle: Optional[Dict[str, Any]] = None,
+    artifact_context: Any = None,
 ) -> Dict[str, Any]:
     root = _as_path(task_dir)
     bundle = dict(_preinspected_bundle) if _preinspected_bundle is not None else inspect_task_bundle(
@@ -8325,13 +8586,23 @@ def solve_task_bundle(
     else:
         selected_solvers = ACTIVE_TASK_SOLVERS
         effective_policy = "restored_compatibility_v1"
+    bundle["_deseq2_engine"] = requested_deseq2_engine(question, user_request)
     bundle["_solver_policy"] = effective_policy
+    bundle["_artifact_context"] = artifact_context
+    if artifact_context is not None:
+        artifact_context.begin(question, user_request, effective_policy)
+        artifact_context.event("cache_policy", **cache_policy_record())
     result_cache_key = _task_result_cache_key(
         question,
         bundle,
         solver_policy=effective_policy,
     )
     solved = _task_result_cache_get(result_cache_key, bundle)
+    if solved is not None and artifact_context is not None:
+        if not restore_snapshot(artifact_context, solved.get("_artifact_snapshot")):
+            solved = None
+        else:
+            solved.pop("_artifact_snapshot", None)
 
     if solved is None:
         try:
@@ -8343,7 +8614,8 @@ def solve_task_bundle(
                     module=r"pandas\.core\.dtypes\.cast",
                 )
                 for solver in selected_solvers:
-                    solved = solver(question, bundle)
+                    with deseq2_request(question, user_request):
+                        solved = solver(question, bundle)
                     if solved:
                         break
             if not solved:
@@ -8362,6 +8634,8 @@ def solve_task_bundle(
                     files=[item.get("path", "") for item in bundle.get("data_files") or [] if item.get("path")],
                 )
         except Exception as exc:
+            if artifact_context is not None:
+                artifact_context.write_text("06_logs/error_traceback.txt", traceback.format_exc())
             solved = {
                 "status": ERROR_STATUS,
                 "answer": "",
@@ -8376,7 +8650,10 @@ def solve_task_bundle(
         solved = finalize_solver_result(question, solved)
         if effective_policy == "restored_compatibility_v1":
             solved = _retain_legacy_candidate_answer(solved)
+        if artifact_context is not None:
+            solved["_artifact_snapshot"] = archive_snapshot(artifact_context)
         _task_result_cache_set(result_cache_key, solved)
+        solved.pop("_artifact_snapshot", None)
 
     solved.update(
         {
@@ -8386,11 +8663,14 @@ def solve_task_bundle(
             "source_instruction_files": list(bundle.get("source_instruction_files") or []),
             "task_layout": bundle.get("task_layout", "folder_task"),
             "question_excerpt": question[:1200],
+            "question_text": question,
             "data_file_count": len(bundle.get("data_files") or []),
             "read_answer_keys": False,
             "solver_policy": effective_policy,
+            "solver_code_fingerprint": _SOLVER_CODE_FINGERPRINT,
         }
     )
+    solved["cache_policy"] = cache_policy_record()
     return solved
 
 
@@ -8492,6 +8772,18 @@ def _records_to_frame(records: List[Dict[str, Any]]) -> pd.DataFrame:
         rows.append(
             {
                 "task_id": item.get("task_id", ""),
+                "task_output_dir": item.get("task_output_dir", ""),
+                "report_path": item.get("report_path", ""),
+                "archive_status": item.get("archive_status", ""),
+                "detail_record_status": item.get("detail_record_status", ""),
+                "detailed_report_path": item.get("detailed_report_path", ""),
+                "readable_report_path": item.get("readable_report_path", ""),
+                "detail_step_count": item.get("detail_step_count", ""),
+                "detail_record_errors": "; ".join(item.get("detail_record_errors") or []),
+                "artifact_count": item.get("artifact_count", 0),
+                "elapsed_seconds": item.get("elapsed_seconds", ""),
+                "cache_source": item.get("cache_source", ""),
+                "archive_errors": "; ".join(item.get("archive_errors") or []),
                 "status": item.get("status", ""),
                 "spec_status": item.get("spec_status", ""),
                 "execution_status": item.get("execution_status", ""),
@@ -8683,6 +8975,19 @@ def _write_outputs(result: Dict[str, Any], output_dir: Any) -> List[str]:
         xlsx_path = out / "task_answers.xlsx"
         with pd.ExcelWriter(xlsx_path) as writer:
             df.to_excel(writer, index=False, sheet_name="answers")
+            for column in ("task_output_dir", "report_path"):
+                if column not in df.columns:
+                    continue
+                column_index = df.columns.get_loc(column)
+                for row_index, value in enumerate(df[column], 1):
+                    if not value:
+                        continue
+                    target = os.path.relpath(str(value), out).replace(os.sep, "/")
+                    sheet = writer.sheets["answers"]
+                    if writer.engine == "xlsxwriter":
+                        sheet.write_url(row_index, column_index, "external:" + target, string=str(value))
+                    elif writer.engine == "openpyxl":
+                        sheet.cell(row_index + 1, column_index + 1).hyperlink = target
         files.append(str(xlsx_path))
     except Exception:
         pass
@@ -8690,20 +8995,26 @@ def _write_outputs(result: Dict[str, Any], output_dir: Any) -> List[str]:
     return files
 
 
+@cache_controlled
 def solve_task_collection(
     task_root: Any,
     *,
     user_request: str = "",
+    force_recompute: bool = False,
+    use_cache: bool = True,
     output_dir: Any = "",
-    max_tasks: int = 500,
-    max_files_per_task: int = 2000,
+    max_tasks: int = 0,
+    max_files_per_task: int = 0,
     solver_policy: str = "restored_compatibility_v1",
     partial_executor: Optional[Callable[[str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
     _preinspected_collection: Optional[Mapping[str, Any]] = None,
+    task_output_root: Any = "",
+    detail_mode: str = "auto",
+    check_cancelled: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     root = _as_path(task_root)
-    max_tasks = max(1, min(int(max_tasks or 500), 5000))
-    max_files_per_task = max(1, min(int(max_files_per_task or 2000), 2000))
+    max_tasks = max(0, int(max_tasks or 0))
+    max_files_per_task = max(0, int(max_files_per_task or 0))
     supplied_collection = dict(_preinspected_collection or {})
     supplied_root = str(supplied_collection.get("root_dir") or "").strip()
     reuse_inventory = False
@@ -8712,11 +9023,16 @@ def solve_task_collection(
             reuse_inventory = _as_path(supplied_root).resolve(strict=False) == root.resolve(strict=False)
         except OSError:
             reuse_inventory = False
+    if reuse_inventory and (
+        (not max_tasks and supplied_collection.get('task_scan_truncated'))
+        or (not max_files_per_task and any(task.get('truncated') for task in supplied_collection.get('tasks') or []))
+    ):
+        reuse_inventory = False
     if reuse_inventory:
         collection = supplied_collection
         collection["limitations"] = list(collection.get("limitations") or [])
         inspected_tasks = list(collection.get("tasks") or [])
-        if len(inspected_tasks) > max_tasks:
+        if max_tasks and len(inspected_tasks) > max_tasks:
             collection["tasks"] = inspected_tasks[:max_tasks]
             collection["task_count"] = len(collection["tasks"])
             collection["task_unit_count"] = len(collection["tasks"])
@@ -8743,19 +9059,63 @@ def solve_task_collection(
     if not task_units and root.exists():
         task_units = [{"task_dir": str(root), "task_id": root.name, "task_unit_id": root.name}]
 
+    archive = CollectionArchive(_as_path(output_dir), task_units, _as_path(task_output_root) if task_output_root else None, detail_mode=detail_mode) if output_dir else None
     records: List[Dict[str, Any]] = []
-    for task_unit in task_units:
+    for task_index, task_unit in enumerate(task_units):
+        if check_cancelled is not None:
+            check_cancelled()
+        child_archive = archive.tasks[task_index] if archive is not None else None
         task_dir = str(task_unit.get("task_dir") or root)
-        record = solve_task_bundle(
-            task_dir,
-            user_request=user_request,
-            solver_policy=solver_policy,
-            _preinspected_bundle=task_unit,
-        )
+        if archive is not None:
+            archive.update(task_index, {**archive.records[task_index], "status": "running", "archive_status": "running"})
+        try:
+            record = solve_task_bundle(
+                task_dir,
+                user_request=user_request,
+                solver_policy=solver_policy,
+                _preinspected_bundle=task_unit,
+                artifact_context=child_archive,
+            )
+        except BaseException as exc:
+            record = {"task_id": task_unit.get("task_unit_id") or task_unit.get("task_id") or Path(task_dir).name,
+                      "task_dir": task_dir, "status": "error" if isinstance(exc, Exception) else "interrupted",
+                      "answer": "", "limitations": [str(exc)], "details": {"error": str(exc)}}
+            if child_archive is not None:
+                child_archive.write_text("06_logs/error_traceback.txt", traceback.format_exc())
+            if not isinstance(exc, Exception):
+                if child_archive is not None:
+                    child_archive.finish(record)
+                    archive.update(task_index, record)
+                raise
+        if child_archive is not None:
+            record["task_output_dir"] = str(child_archive.root)
+        if check_cancelled is not None:
+            try:
+                check_cancelled()
+            except BaseException:
+                record["status"] = "interrupted"
+                if child_archive is not None:
+                    child_archive.finish(record)
+                    archive.update(task_index, record)
+                raise
         if record.get("status") == UNSUPPORTED_STATUS and partial_executor is not None:
             try:
-                partial = partial_executor(str(task_dir), dict(record))
-            except Exception as exc:
+                partial = partial_executor(str(task_dir), dict(
+                    record, _artifact_context=child_archive,
+                    _deseq2_engine=requested_deseq2_engine(record.get('question_text', ''), user_request)))
+            except BaseException as exc:
+                cancellation = not isinstance(exc, Exception)
+                if check_cancelled is not None:
+                    try:
+                        check_cancelled()
+                    except BaseException:
+                        cancellation = True
+                if cancellation:
+                    record["status"] = "interrupted"
+                    if child_archive is not None:
+                        child_archive.finish(record)
+                        archive.update(task_index, record)
+                    raise
                 partial = None
                 record.setdefault("limitations", []).append(
                     f"Supported-part execution failed before producing a reusable result: {exc}"
@@ -8785,7 +9145,16 @@ def solve_task_collection(
                     "remaining": list(record.get("unfulfilled_parts") or []),
                     **progress,
                 }
+        if child_archive is not None:
+            child_archive.finish(record)
+            archive.update(task_index, record)
         records.append(record)
+        if output_dir:
+            # Durable per-question JSONs are the source of truth after a crash.
+            # Update a cheap checkpoint table; Excel is generated once at the end.
+            checkpoint = _as_path(output_dir) / "task_answers.csv.tmp"
+            _records_to_frame(records).to_csv(checkpoint, index=False, encoding="utf-8-sig")
+            replace_file(checkpoint, _as_path(output_dir) / "task_answers.csv")
 
     answered_count = sum(1 for item in records if item.get("status") == SUPPORTED_STATUS)
     assumed_count = sum(1 for item in records if item.get("status") == ASSUMED_STATUS)
@@ -8866,6 +9235,7 @@ def solve_task_collection(
         "partial_count": partial_count,
         "unsupported_count": unsupported_count,
         "error_count": error_count,
+        "archive_incomplete_count": sum(item.get("archive_status") == "incomplete" for item in records),
         "tasks": records,
         "coverage": {
             "requested_task_units": len(task_units),
@@ -8896,8 +9266,10 @@ def solve_task_collection(
             if path
         )),
     }
+    result["cache_policy"] = cache_policy_record()
     if output_dir:
         result["files"].extend(_write_outputs(result, output_dir))
+        result["files"].extend(str(_as_path(output_dir) / name) for name in ("collection_manifest.json", "task_index.html", "collection_events.jsonl") if (_as_path(output_dir) / name).is_file())
         result["files"] = list(dict.fromkeys(result["files"]))
     return result
 

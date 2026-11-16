@@ -318,7 +318,7 @@ class ReactomeClient:
         project_to_human: bool = True,
         include_disease: bool = True,
         include_interactors: bool = False,
-        page_size: int = 100,
+        page_size: Optional[int] = 100,
         page: int = 1,
         sort_by: str = "ENTITIES_PVALUE",
         order: str = "ASC",
@@ -333,8 +333,6 @@ class ReactomeClient:
         # trailing slash (without it the service returns HTTP 404).
         url = f"{self.analysis_base_url}/{endpoint}/"
         params = {
-            "pageSize": min(500, max(1, int(page_size))),
-            "page": max(1, int(page)),
             "sortBy": str(sort_by or "ENTITIES_PVALUE"),
             "order": str(order or "ASC").upper(),
             "resource": str(resource or "TOTAL").upper(),
@@ -342,6 +340,10 @@ class ReactomeClient:
             "includeDisease": str(bool(include_disease)).lower(),
             "interactors": str(bool(include_interactors)).lower(),
         }
+        # The official service returns all pathways when pagination is omitted:
+        # https://reactome.org/dev/analysis
+        if page_size is not None:
+            params.update({"pageSize": min(500, max(1, int(page_size))), "page": max(1, int(page))})
         body = "#Genes\n" + "\n".join(clean)
         return self._request_json(
             "POST",

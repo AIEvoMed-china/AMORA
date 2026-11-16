@@ -748,6 +748,7 @@ def prepare_ora_inputs(
     allow_empty_foreground: bool = False,
     base_mean_col: Optional[str] = None,
     base_mean_threshold: Optional[float] = None,
+    significance_policy: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, List[str]], List[str], Dict[str, object]]:
     """Derive ORA foreground(s) and experiment-specific background.
 
@@ -759,7 +760,7 @@ def prepare_ora_inputs(
     if gene_col not in data.columns:
         raise ValueError(f"ORA gene column was not found: {gene_col}")
     apply_gene_filter = bool(apply_gene_filter)
-    if apply_gene_filter:
+    if apply_gene_filter and significance_policy is None:
         if not significance_col or significance_col not in data.columns:
             raise ValueError(
                 "ORA gene filtering requires a selected raw P-value or adjusted P/FDR column."
@@ -770,7 +771,7 @@ def prepare_ora_inputs(
     work_values = {
         "gene": data[gene_col].map(lambda value: _clean_gene(value, resolver=resolver)),
     }
-    if apply_gene_filter:
+    if apply_gene_filter and significance_col in data.columns:
         work_values["significance"] = pd.to_numeric(
             data[significance_col], errors="coerce"
         )
@@ -788,7 +789,7 @@ def prepare_ora_inputs(
             raise ValueError("ORA baseMean filtering requires a valid baseMean column.")
         work["base_mean"] = pd.to_numeric(data[base_mean_col], errors="coerce")
     work = work[work["gene"] != ""].copy()
-    if apply_gene_filter:
+    if apply_gene_filter and significance_policy is None:
         work = work[work["significance"].notna()].copy()
 
     tested_genes = _unique_genes(data[gene_col], resolver=resolver)
@@ -813,7 +814,24 @@ def prepare_ora_inputs(
     if not background:
         raise ValueError("ORA background is empty after identifier cleaning.")
 
-    if apply_gene_filter:
+    selection_audit = None
+    if apply_gene_filter and significance_policy is not None:
+        try:
+            from function.significance_policy import select_rows
+        except ImportError:
+            from Connect.function.significance_policy import select_rows
+        candidate_mask = data[gene_col].map(lambda value: _clean_gene(value, resolver=resolver)).isin(background_set)
+        if str(direction).lower() in ('up', 'down'):
+            if not log2fc_col or log2fc_col not in data.columns:
+                raise ValueError('ORA direction filtering requires a valid log2FC column.')
+            effects = pd.to_numeric(data[log2fc_col], errors='coerce')
+            candidate_mask &= effects.gt(0) if str(direction).lower() == 'up' else effects.lt(0)
+        preferred = {'lfc': log2fc_col, 'base_mean': base_mean_col}
+        preferred.update(significance_policy.get('columns') or {})
+        policy_selected, selection_audit = select_rows(
+            data, significance_policy, base_mask=candidate_mask, columns=preferred)
+        selected = work.loc[work.index.isin(policy_selected.index)].copy()
+    elif apply_gene_filter:
         selected = work[
             work["significance"] <= float(significance_threshold)
         ].copy()
@@ -821,7 +839,7 @@ def prepare_ora_inputs(
             selected = selected[selected["base_mean"] > float(base_mean_threshold)].copy()
     else:
         selected = work.copy()
-    if apply_gene_filter and abs_log2fc_threshold not in (None, ""):
+    if apply_gene_filter and significance_policy is None and abs_log2fc_threshold not in (None, ""):
         if not log2fc_col or log2fc_col not in data.columns:
             raise ValueError("ORA |log2FC| filtering requires a valid log2FC column.")
         abs_threshold = float(abs_log2fc_threshold)
@@ -887,6 +905,7 @@ def prepare_ora_inputs(
         "direction": requested_direction,
         "foreground_counts": {key: int(len(genes)) for key, genes in foregrounds.items()},
         "foreground_status": "nonempty" if foregrounds else "empty_after_thresholds",
+        "significance_selection": selection_audit,
     }
     if not foregrounds and not allow_empty_foreground:
         raise ValueError("No ORA foreground genes remain after applying the selected thresholds.")

@@ -675,6 +675,19 @@ def build_resource_version_audits(
 def resource_requirements_from_tool_args(tool: Any, args: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     arguments = dict(args or {})
     explicit = merge_resource_requirements(arguments.get("resource_requirements") or [])
+    # A requested release is often encoded only in the GMT filename. Keep it
+    # as an audit requirement even when the missing file is substituted later.
+    if str(tool) == "run_pathway_enrichment":
+        inferred = []
+        for key in ("gmt_file", "gene_set_file", "pathway_file", "gene_set_source", "gene_set_library"):
+            value = str(arguments.get(key) or "")
+            inferred.extend(parse_resource_requirements(value.replace("\\", "/").rsplit("/", 1)[-1]))
+        if "allow_resource_version_fallback" in arguments:
+            allow = arguments["allow_resource_version_fallback"] not in (False, "false", "False", 0)
+            for requirement in inferred:
+                requirement.update(allow_fallback=allow, strict=not allow,
+                                   fallback_policy="continue_with_warning" if allow else "require_exact")
+        explicit = merge_resource_requirements(explicit, inferred)
     requested_version = normalize_resource_version(arguments.get("requested_resource_version"))
     if not requested_version:
         return explicit

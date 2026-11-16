@@ -9,11 +9,14 @@ redundancy reduction at a configurable cutoff.
 
 from __future__ import annotations
 
+from .cache_policy import cache_reads_allowed, cache_writes_allowed
+
 import gzip
 import hashlib
 import math
 import os
 import sqlite3
+import sys
 import tarfile
 import tempfile
 from collections import defaultdict
@@ -74,6 +77,19 @@ def _resource_root() -> Path:
 
 
 def _download_resource(name: str) -> Path:
+    try:
+        from function.resource_paths import resource_path
+    except ImportError:
+        from Connect.function.resource_paths import resource_path
+    bundled = resource_path('resources/go/' + name)
+    if bundled.is_file() and bundled.stat().st_size > 1024:
+        return bundled
+    if not getattr(sys, 'frozen', False) and os.environ.get('G2D_GO_RESOURCE_DIR'):
+        staged = Path(os.environ['G2D_GO_RESOURCE_DIR']) / name
+        if name == 'go-basic.obo' and not staged.is_file():
+            staged = staged.with_name('go-basic.current.obo')
+        if staged.is_file() and staged.stat().st_size > 1024:
+            return staged
     path = _resource_root() / name
     if path.exists() and path.stat().st_size > 1024:
         return path
@@ -94,7 +110,7 @@ def _download_resource(name: str) -> Path:
 
 
 def _parse_obo(path: Path) -> Dict[str, Any]:
-    cached = _RESOURCE_MEMORY_CACHE.get("obo")
+    cached = _RESOURCE_MEMORY_CACHE.get("obo") if cache_reads_allowed("go_resource_parse") else None
     if cached is not None:
         return cached
     names: Dict[str, str] = {}
@@ -137,12 +153,13 @@ def _parse_obo(path: Path) -> Dict[str, Any]:
                     block["part_of"].append(value.split()[1])
     finish()
     result = {"names": names, "namespaces": namespaces, "parents": dict(parents), "aliases": aliases}
-    _RESOURCE_MEMORY_CACHE["obo"] = result
+    if cache_writes_allowed("go_resource_parse"):
+        _RESOURCE_MEMORY_CACHE["obo"] = result
     return result
 
 
 def _gene_id_to_ensembl(path: Path) -> Dict[str, set[str]]:
-    cached = _RESOURCE_MEMORY_CACHE.get("gene_id_to_ensembl")
+    cached = _RESOURCE_MEMORY_CACHE.get("gene_id_to_ensembl") if cache_reads_allowed("go_resource_parse") else None
     if cached is not None:
         return cached
     mapping: Dict[str, set[str]] = defaultdict(set)
@@ -158,12 +175,13 @@ def _gene_id_to_ensembl(path: Path) -> Dict[str, set[str]]:
                 if value.startswith("Ensembl:ENSG"):
                     mapping[fields[gene_index]].add(value.split(":", 1)[1].split(".", 1)[0])
     result = dict(mapping)
-    _RESOURCE_MEMORY_CACHE["gene_id_to_ensembl"] = result
+    if cache_writes_allowed("go_resource_parse"):
+        _RESOURCE_MEMORY_CACHE["gene_id_to_ensembl"] = result
     return result
 
 
 def _direct_bp_terms(path: Path, aliases: Mapping[str, str]) -> Dict[str, set[str]]:
-    cached = _RESOURCE_MEMORY_CACHE.get("direct_bp_terms")
+    cached = _RESOURCE_MEMORY_CACHE.get("direct_bp_terms") if cache_reads_allowed("go_resource_parse") else None
     if cached is not None:
         return cached
     mapping: Dict[str, set[str]] = defaultdict(set)
@@ -180,11 +198,15 @@ def _direct_bp_terms(path: Path, aliases: Mapping[str, str]) -> Dict[str, set[st
             term = aliases.get(fields[go_index], fields[go_index])
             mapping[fields[gene_index]].add(term)
     result = dict(mapping)
-    _RESOURCE_MEMORY_CACHE["direct_bp_terms"] = result
+    if cache_writes_allowed("go_resource_parse"):
+        _RESOURCE_MEMORY_CACHE["direct_bp_terms"] = result
     return result
 
 
 def _orgdb_sqlite(archive_path: Path) -> Path:
+    bundled = archive_path.parent / 'org.Hs.eg.sqlite'
+    if bundled.is_file() and bundled.stat().st_size > 1024:
+        return bundled
     target = _resource_root() / "org.Hs.eg.sqlite"
     if target.exists() and target.stat().st_size > 1024:
         return target
@@ -300,8 +322,11 @@ def go_bp_overrepresentation(
     similarity_cutoff: float = 0.7,
     min_size: int = 10,
     max_size: int = 500,
+    artifact_context: Any = None,
 ) -> Dict[str, Any]:
     """Run human GO-BP ORA and return full/significant/simplified tables."""
+
+    from .task_artifacts import record_stage
 
     obo_path = _download_resource("go-basic.obo")
     orgdb_archive = _download_resource("org.Hs.eg.db_3.21.0.tar.gz")
@@ -311,6 +336,8 @@ def go_bp_overrepresentation(
     foreground = {str(gene).split(".", 1)[0] for gene in foreground_gene_ids}
     term_genes, mapped_background = _orgdb_bp_gene_sets(background, orgdb_path)
     mapped_foreground = foreground.intersection(mapped_background)
+    record_stage(artifact_context, "go_mapped_inputs", foreground=foreground, background=background,
+                 mapped_foreground=mapped_foreground, mapped_background=mapped_background)
     rows: list[dict[str, Any]] = []
     N = len(mapped_background)
     n = len(mapped_foreground)
@@ -337,7 +364,12 @@ def go_bp_overrepresentation(
     frame["padj"] = multipletests(frame["pvalue"].to_numpy(), method="fdr_bh")[1]
     frame = frame.sort_values(["padj", "pvalue", "term"]).reset_index(drop=True)
     significant = frame.loc[frame["padj"].lt(fdr_threshold)].copy()
+    record_stage(artifact_context, "go_overrepresentation", full_results=frame,
+                 significant_results=significant, fdr_threshold=fdr_threshold,
+                 min_size=min_size, max_size=max_size)
     simplified = _simplify_wang(significant, ontology["parents"], similarity_cutoff)
+    record_stage(artifact_context, "go_simplification", simplified_results=simplified,
+                 similarity_cutoff=similarity_cutoff, method="Wang")
     resource_paths = [obo_path, orgdb_archive, orgdb_path]
     manifest = _resource_manifest(resource_paths)
     return {
@@ -346,6 +378,8 @@ def go_bp_overrepresentation(
         "simplified_results": simplified,
         "mapped_background_count": N,
         "mapped_foreground_count": n,
+        "mapped_background_identifiers": sorted(mapped_background),
+        "mapped_foreground_identifiers": sorted(mapped_foreground),
         "resource_files": [str(path) for path in resource_paths],
         "resource_manifest": manifest,
         "analysis_contract": {

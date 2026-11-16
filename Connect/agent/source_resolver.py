@@ -38,7 +38,7 @@ ANSWER_KEY_HINTS = {
 }
 OUTPUT_DIR_NAMES = {
     "01_inputs", "02_results", "03_figures", "04_parameters", "05_reports",
-    "06_logs", "99_other", "__pycache__", ".git", ".idea", ".vscode",
+    "06_logs", "07_tasks", "99_other", "__pycache__", ".git", ".idea", ".vscode",
     ".pytest_cache", ".mypy_cache", "node_modules", "_biomedagent_runs",
     "tests", "test", "__tests__",
 }
@@ -433,11 +433,11 @@ def _inventory_directory(root: Path, *, max_depth: int, max_candidates: int) -> 
             depth = len(current_path.parts) - root_depth
             dirs[:] = sorted(
                 name for name in dirs
-                if name.casefold() not in OUTPUT_DIR_NAMES and depth < max_depth
+                if name.casefold() not in OUTPUT_DIR_NAMES and (max_depth < 0 or depth < max_depth)
             )
             for name in sorted(files):
                 output.append(current_path / name)
-                if len(output) >= max_candidates:
+                if max_candidates and len(output) >= max_candidates:
                     truncated = True
                     return output, truncated
     except OSError:
@@ -796,17 +796,17 @@ def resolve_input_sources(
     task_text: str = "",
     authorized_roots: Optional[Iterable[Any]] = None,
     inspect_references: bool = True,
-    max_reference_files: int = 50,
-    max_candidates: int = 1000,
-    max_depth: int = 4,
+    max_reference_files: int = -1,
+    max_candidates: int = 0,
+    max_depth: int = -1,
     source_selection: Optional[Mapping[str, Any]] = None,
     source_bindings: Optional[Iterable[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Resolve direct, directory-discovered, and manifest-referenced sources."""
 
-    max_reference_files = max(0, int(max_reference_files))
-    max_candidates = max(1, int(max_candidates))
-    max_depth = max(0, int(max_depth))
+    max_reference_files = int(max_reference_files)
+    max_candidates = max(0, int(max_candidates))
+    max_depth = int(max_depth)
     direct_values = normalize_source_inputs(input_files)
     if task_dir:
         direct_values = normalize_source_inputs([str(task_dir), *direct_values])
@@ -853,13 +853,13 @@ def resolve_input_sources(
         elif record.source_type == "directory":
             discovered, truncated = _inventory_directory(path, max_depth=max_depth, max_candidates=remaining_candidates)
             inventory_truncated = inventory_truncated or truncated
-            remaining_candidates = max(0, remaining_candidates - len(discovered))
+            remaining_candidates = max(0, remaining_candidates - len(discovered)) if max_candidates else 0
             for child in discovered:
                 child_record = _record_for_path(str(child), child, origin="directory_discovery", roots=roots)
                 add_record(child_record)
                 if child.suffix.casefold() in REFERENCE_TEXT_EXTENSIONS and not _is_answer_key(child):
                     manifest_files.append(child)
-            if remaining_candidates <= 0:
+            if max_candidates and remaining_candidates <= 0:
                 break
 
     task_base = Path(str(task_dir)).expanduser().resolve(strict=False) if task_dir else (roots[0] if roots else Path.cwd())
@@ -868,7 +868,7 @@ def resolve_input_sources(
         seen_manifests = set()
         for manifest in manifest_files:
             key = os.path.normcase(str(manifest.resolve(strict=False)))
-            if key in seen_manifests or len(seen_manifests) >= max(0, int(max_reference_files)):
+            if key in seen_manifests or (max_reference_files >= 0 and len(seen_manifests) >= max_reference_files):
                 continue
             seen_manifests.add(key)
             extracted = extract_source_references(manifest)
@@ -939,7 +939,7 @@ def resolve_input_sources(
         limitations.append(f"Directory discovery stopped at the configured limit of {max_candidates} candidates.")
     if status_counts.get("missing"):
         limitations.append(f"{status_counts.get('missing')} declared or discovered source path(s) could not be found.")
-    if len(set(str(path) for path in manifest_files)) > max_reference_files:
+    if max_reference_files >= 0 and len(set(str(path) for path in manifest_files)) > max_reference_files:
         limitations.append(f"Reference inspection stopped at the configured limit of {max_reference_files} manifest files.")
     if status_counts.get("outside_authorized_root"):
         limitations.append("Some referenced paths are outside the authorized roots and were not probed.")
@@ -986,7 +986,7 @@ def resolve_input_sources(
             "status_counts": status_counts,
             "format_counts": format_counts,
             "inventory_truncated": inventory_truncated,
-            "manifest_files_inspected": min(len(set(str(path) for path in manifest_files)), max_reference_files),
+            "manifest_files_inspected": len(seen_manifests) if inspect_references else 0,
         },
         "unresolved_variable_references": sorted(set(unresolved_variables)),
         "limitations": limitations,

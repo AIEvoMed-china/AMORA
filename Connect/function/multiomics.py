@@ -10,6 +10,16 @@ from urllib.request import Request, urlopen
 import numpy as np
 import pandas as pd
 
+try:
+    from Connect.agent.cache_policy import cache_reads_allowed, cache_writes_allowed
+except ImportError:
+    from agent.cache_policy import cache_reads_allowed, cache_writes_allowed
+
+try:
+    from .resource_paths import get_resource_path
+except ImportError:
+    from resource_paths import get_resource_path
+
 
 _OMICS_LAYER_ORDER = (
     ('transcript', 0),
@@ -323,7 +333,7 @@ def canonical_omics_type(value='', file_path='', columns=None):
         return 'transcriptome'
     if any(_norm_col_name(col) in {_norm_col_name(x) for x in METABOLITE_ALIASES} for col in columns):
         return 'metabolome'
-    if any(_norm_col_name(col) in {_norm_col_name(x) for x in PROTEIN_ALIASES} for col in columns):
+    if any(_norm_col_name(col) in {_norm_col_name(x) for x in PROTEIN_ID_ALIASES + ('protein_name',)} for col in columns):
         return 'proteome'
     if any(_norm_col_name(col) in {_norm_col_name(x) for x in GENE_ALIASES} for col in columns):
         return 'transcriptome'
@@ -492,6 +502,17 @@ def standardize_omics_result_table(file_path, df=None, omics_type=None,
         values = [v for v in _text_series(df, omics_col).tolist() if v and v.lower() not in ('nan', 'none')]
         if values:
             detected_omics = values[0]
+    if not detected_omics:
+        # Stable measured IDs outrank a generic gene_name alias or parent directory.
+        id_column = next((c for c in ('protein_id', 'metabolite_id', 'gene_id', 'gene_name', 'Index') if c in df.columns), None)
+        identifiers = df[id_column].dropna().astype(str).head(100) if id_column else pd.Series(dtype=str)
+        if len(identifiers):
+            if identifiers.str.match(r'^ENS[A-Z]*G\d+').mean() > 0.8:
+                detected_omics = 'transcriptome'
+            elif identifiers.str.match(r'^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9](?:[A-Z0-9]{4})?)(?:-\d+)?$').mean() > 0.8:
+                detected_omics = 'proteome'
+            elif identifiers.str.match(r'^(?:(?:ME|MAD)[A-Z]{0,4}\d{3,}|HMDB\d+|C\d{5})').mean() > 0.8:
+                detected_omics = 'metabolome'
     detected_omics = canonical_omics_type(detected_omics, file_path=file_path, columns=df.columns)
 
     feature_col, feature_name_col = _select_feature_columns(df, detected_omics)
@@ -1753,7 +1774,7 @@ def _load_builtin_kegg_id_names():
         return _BUILTIN_KEGG_ID_NAME_CACHE
     id_to_name = {}
     name_to_id = {}
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'KEGG.txt')
+    path = get_resource_path('function/KEGG.txt')
     if os.path.exists(path):
         try:
             with open(path, 'r', encoding='utf-8') as f:
@@ -1882,19 +1903,17 @@ def _load_builtin_kegg_gene_pathways(species='Human'):
     species_text = _safe_string(species).lower()
     is_rat = species_text in {'rat', 'rno', 'rattus norvegicus'} or 'rattus' in species_text
     cache_key = 'rat' if is_rat else 'human'
-    if cache_key in _BUILTIN_KEGG_GENE_PATHWAY_CACHE:
+    if cache_reads_allowed('kegg_gene_pathways') and cache_key in _BUILTIN_KEGG_GENE_PATHWAY_CACHE:
         return _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key]
     mapping = defaultdict(list)
     if is_rat:
-        path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            'sql', 'rno00001.keg',
-        )
+        path = get_resource_path('sql/rno00001.keg')
     else:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'KEGG.txt')
+        path = get_resource_path('function/KEGG.txt')
     if not os.path.exists(path):
-        _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key] = {}
-        return _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key]
+        if cache_writes_allowed('kegg_gene_pathways'):
+            _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key] = {}
+        return {}
     if is_rat:
         try:
             from .GetInfo import read_kegg_keg_file
@@ -1943,11 +1962,13 @@ def _load_builtin_kegg_gene_pathways(species='Human'):
                 gene = gene.strip().upper()
                 if gene:
                     mapping[gene].append(record)
-    _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key] = dict(mapping)
-    return _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key]
+    fresh_mapping = dict(mapping)
+    if cache_writes_allowed('kegg_gene_pathways'):
+        _BUILTIN_KEGG_GENE_PATHWAY_CACHE[cache_key] = fresh_mapping
+    return fresh_mapping
 
 
-def _builtin_kegg_pathways_for_row(row, species='Human'):
+def _builtin_kegg_pathways_for_row(row, species='Human', fresh_mapping=None):
     omics = str(row.get('omics_type') or '').lower()
     if omics not in GENE_LEVEL_OMICS:
         return []
@@ -1957,7 +1978,7 @@ def _builtin_kegg_pathways_for_row(row, species='Human'):
         row.get('original_feature_name'),
         row.get('original_feature_key'),
     ]
-    mapping = _load_builtin_kegg_gene_pathways(species)
+    mapping = _load_builtin_kegg_gene_pathways(species) if fresh_mapping is None else fresh_mapping
     pathways = []
     seen = set()
     for value in candidates:
@@ -2104,7 +2125,7 @@ def _kegg_rest_text(endpoint, timeout=12):
     endpoint = str(endpoint or '').lstrip('/')
     if not endpoint:
         return ''
-    if endpoint in _KEGG_REST_TEXT_CACHE:
+    if cache_reads_allowed('kegg_rest') and endpoint in _KEGG_REST_TEXT_CACHE:
         return _KEGG_REST_TEXT_CACHE[endpoint]
     elapsed = time.monotonic() - _KEGG_REST_LAST_CALL_AT
     if elapsed < 0.36:
@@ -2116,7 +2137,8 @@ def _kegg_rest_text(endpoint, timeout=12):
     with urlopen(request, timeout=timeout) as response:
         text = response.read().decode('utf-8', errors='replace')
     _KEGG_REST_LAST_CALL_AT = time.monotonic()
-    _KEGG_REST_TEXT_CACHE[endpoint] = text
+    if cache_writes_allowed('kegg_rest'):
+        _KEGG_REST_TEXT_CACHE[endpoint] = text
     return text
 
 
@@ -2583,11 +2605,14 @@ def build_multiomics_common_mechanism_table(standardized_df, integrated_df=None,
         integrated_lookup = {str(row.get('feature_key')): row for _, row in integrated_df.iterrows()}
 
     rows = []
+    fresh_builtin_mapping = None
     for _, row in df.iterrows():
         feature_key = str(row.get('feature_key') or '')
         pathways = []
         pathways.extend(_annotation_pathways_for_row(row))
-        pathways.extend(_builtin_kegg_pathways_for_row(row, species=species))
+        if fresh_builtin_mapping is None and str(row.get('omics_type') or '').lower() in GENE_LEVEL_OMICS:
+            fresh_builtin_mapping = _load_builtin_kegg_gene_pathways(species)
+        pathways.extend(_builtin_kegg_pathways_for_row(row, species=species, fresh_mapping=fresh_builtin_mapping))
         pathways.extend(_metabolite_pathways_for_row(row, metabolite_lookup))
         if not pathways:
             continue

@@ -130,7 +130,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "description": "Optional bounded roots for resolving referenced paths. Each root is subject to the runner's path policy.",
                 },
                 "resolve_source_references": {"type": "boolean", "default": True},
-                "max_source_candidates": {"type": "integer", "default": 1000},
+                "max_source_candidates": {"type": "integer", "default": 0, "description": "0 inventories all authorized source candidates."},
                 "include_content_profiles": {"type": "boolean", "default": True},
                 "max_profile_files": {"type": "integer", "default": 100},
                 "max_preview_rows": {"type": "integer", "default": 5},
@@ -170,7 +170,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "task_dir": {"type": "string"},
-                "max_files": {"type": "integer", "default": 300},
+                "max_files": {"type": "integer", "default": 0, "description": "0 scans all selected inputs."},
                 "include_text_preview": {"type": "boolean", "default": True},
                 "max_text_chars": {"type": "integer", "default": 6000},
                 "include_table_profiles": {"type": "boolean", "default": True},
@@ -196,8 +196,8 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "properties": {
                 "task_root": {"type": "string"},
                 "task_dir": {"type": "string"},
-                "max_tasks": {"type": "integer", "default": 300},
-                "max_files_per_task": {"type": "integer", "default": 2000},
+                "max_tasks": {"type": "integer", "default": 0, "description": "0 scans all selected inputs."},
+                "max_files_per_task": {"type": "integer", "default": 0, "description": "0 inventories all selected files; positive values are an explicit caller limit."},
                 "include_text_preview": {"type": "boolean", "default": True},
                 "max_text_chars": {"type": "integer", "default": 2500},
                 "include_table_profiles": {"type": "boolean", "default": True},
@@ -231,7 +231,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "Gene2DiseaseTools table operations and the built-in PCA variance "
             "utility. It first relies on the "
             "general task-understanding layer, never reads answer keys, writes "
-            "task_answers.csv/xlsx/txt/json. Material parameters come from the request, input schema, "
+            "task_answers.csv/xlsx/txt/json and per-question archives of actual intermediate "
+            "tables, parameters, evidence and logs, saved as tasks finish, plus an HTML task index. "
+            "Material parameters come from the request, input schema, "
             "a declared standard, or a recorded general inference. Computed values that require a "
             "transparent default remain in the answer field with answered_with_assumptions status; "
             "explicit method conflicts still become clarification requests. "
@@ -244,8 +246,8 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "task_root": {"type": "string"},
                 "task_dir": {"type": "string"},
                 "output_dir": {"type": "string"},
-                "max_tasks": {"type": "integer", "default": 500},
-                "max_files_per_task": {"type": "integer", "default": 2000},
+                "max_tasks": {"type": "integer", "default": 0, "description": "0 discovers all selected tasks; positive values are an explicit caller limit."},
+                "max_files_per_task": {"type": "integer", "default": 0, "description": "0 inventories all selected files; positive values are an explicit caller limit."},
             },
             "additionalProperties": True,
         },
@@ -313,6 +315,10 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "description": "Optional complete unfiltered differential-expression table for automatic GSEA.",
                 },
                 "top_n": {"type": "integer", "default": 20},
+                "top_gene_count": {
+                    "type": "integer", "minimum": 1, "maximum": 100,
+                    "description": "Optional significant-gene count for box and violin plots, ranked by descending signed log2FC after strict padj and absolute log2FC filtering. The legacy representative-gene charts are retained.",
+                },
                 "fdr_threshold": {"type": "number", "default": 0.05},
                 "pvalue_threshold": {"type": "number", "default": 0.05},
                 "significance_col": {
@@ -358,7 +364,9 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "two-group data, limma uses one shared feature-wise NaN-aware linear-model "
             "core: finite observations are selected independently per feature without "
             "imputation, and the output records observation counts, residual degrees "
-            "of freedom, fit status, and missing-value policy."
+            "of freedom, fit status, and missing-value policy. "
+            "Explicit test_method=voom runs native R limma-voom on raw counts using "
+            "edgeR normalization and observation-weighted lmFit/eBayes; R, limma and edgeR are required."
         ),
         "inputSchema": {
             "type": "object",
@@ -401,6 +409,19 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                         "model across repeated contrast calls in the same process."
                     ),
                 },
+                "rscript_path": {
+                    "type": "string",
+                    "description": "Optional Rscript executable for test_method=deseq2_r or voom; otherwise uses G2D_RSCRIPT, R_HOME or PATH. Requires DESeq2 for deseq2_r, or limma and edgeR for voom.",
+                },
+                "deseq2_alpha": {
+                    "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1,
+                    "default": 0.05,
+                    "description": "R DESeq2 results alpha for native independent filtering. Native pvalue/padj including NA are preserved.",
+                },
+                "deseq2_engine": {
+                    "type": "string", "enum": ["r", "pydeseq2"], "default": "pydeseq2",
+                    "description": "DESeq2 normalization engine for multi-group count workflows. PyDESeq2 is the default; r selects the retained R/Bioconductor DESeq2 implementation explicitly.",
+                },
                 "lfc_shrinkage": {
                     "type": "string",
                     "enum": [
@@ -411,7 +432,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "default": "none",
                     "description": (
                         "Optional method-specific LFC shrinkage. Use "
-                        "pydeseq2_adaptive_map with test_method=deseq2 or "
+                        "pydeseq2_adaptive_map with explicit test_method=pydeseq2 or "
                         "limma_predfcm_style with test_method=limma. When enabled, "
                         "canonical log2fc is shrunken while pvalue/padj remain from "
                         "the unshrunk model test. Raw effects and standard errors can "
@@ -432,6 +453,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 },
                 "test_method": {
                     "type": "string",
+                    "description": "Raw counts default to PyDESeq2. Bare deseq2 follows the request engine preference and otherwise means pydeseq2. Use deseq2_r for an explicit R/Bioconductor DESeq2 request.",
                     "enum": [
                         "ttest_ind",
                         "ttest_paired",
@@ -440,9 +462,24 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                         "wilcoxon",
                         "kruskal",
                         "deseq2",
+                        "deseq2_r",
+                        "pydeseq2",
                         "limma",
+                        "voom",
                     ],
                 },
+                "voom_normalization": {"type": "string", "enum": ["TMM", "TMMwsp", "RLE", "upperquartile", "none"], "default": "TMM"},
+                "voom_normalize_method": {"type": "string", "enum": ["none", "scale", "quantile", "cyclicloess"], "default": "none"},
+                "voom_span": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.5},
+                "voom_adaptive_span": {"type": "boolean", "default": True, "description": "Use limma's adaptive span; overrides voom_span when enabled."},
+                "voom_filter_by_expr": {"type": "boolean", "default": True},
+                "voom_min_count": {"type": "number", "minimum": 0, "default": 10},
+                "voom_min_total_count": {"type": "number", "minimum": 0, "default": 15},
+                "voom_large_n": {"type": "number", "exclusiveMinimum": 0, "default": 10},
+                "voom_min_prop": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.7},
+                "voom_robust": {"type": "boolean", "default": False, "description": "Pass robust to native limma eBayes; may require statmod."},
+                "voom_trend": {"type": "boolean", "default": False, "description": "Pass trend to eBayes; normally false because voom already models the mean-variance relationship."},
+                "voom_timeout": {"type": "number", "exclusiveMinimum": 0, "default": 1800},
                 "omnibus_method": {"type": "string"},
                 "posthoc_method": {"type": "string"},
                 "do_posthoc": {"type": "boolean"},
@@ -1585,6 +1622,16 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "enum": ["pvalue", "padj"],
                     "description": "Choose raw pvalue or adjusted padj/FDR when significance_col is omitted.",
                 },
+                "significance_policy": {
+                    "type": "object",
+                    "description": "Question-directed ORA selection. Explicit constraints are never relaxed; prefer_bh uses BH<0.05, then raw p<0.05, then all candidates while preserving effect/expression constraints. mode=none applies no significance cutoff.",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["explicit", "prefer_bh", "none"]},
+                        "scope": {"type": "string", "enum": ["gene", "pathway"]},
+                        "default_threshold": {"type": "number"},
+                        "constraints": {"type": "array", "items": {"type": "object"}},
+                    },
+                },
                 "significance_threshold": {
                     "type": "number",
                     "default": 0.05,
@@ -2025,6 +2072,13 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                         "common_direction_proteome_acetylome_scatter, "
                         "ptmsea_enrichment_bubble_matrix, multi_tissue_differential_gene_upset, "
                         "and assay_tissue_differential_analyte_matrix"
+                    ),
+                },
+                "output_basename": {
+                    "type": "string",
+                    "description": (
+                        "Optional unique basename for this figure and its audit tables. "
+                        "Use it when one Agent plan renders more than one plot of the same type."
                     ),
                 },
                 "title": {"type": "string"},
@@ -2513,6 +2567,43 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                         "are resolved by connected pathway count, then absolute mean log2FC."
                     ),
                 },
+                "network_color_mode": {
+                    "type": "string",
+                    "enum": [
+                        "dataset_intersection_fixed_rgb",
+                        "dataset_intersection_7color_fixed_rgb",
+                    ],
+                    "default": "dataset_intersection_fixed_rgb",
+                    "description": (
+                        "Required color encoding for gene_pathway_interaction_network. Gene "
+                        "nodes and gene-pathway edges are colored by each exact dataset set or "
+                        "intersection, never by support count alone. With three datasets the "
+                        "validated seven fixed RGB colors are used. The older 7color name is "
+                        "accepted as a compatible alias. A color audit is always exported."
+                    ),
+                },
+                "pathway_fill_color": {
+                    "type": "string",
+                    "description": (
+                        "Pathway-square fill. Exact-intersection network rendering requires "
+                        "#D5D9DF (R213 G217 B223)."
+                    ),
+                },
+                "pathway_outline_color": {
+                    "type": "string",
+                    "description": (
+                        "Pathway-square outline. Exact-intersection network rendering requires "
+                        "#58616B (R088 G097 B107)."
+                    ),
+                },
+                "vector_dpi": {
+                    "type": "integer",
+                    "minimum": 72,
+                    "description": (
+                        "PDF/SVG save DPI for the exact-intersection network; "
+                        "the validated historical value is 300."
+                    ),
+                },
                 "expression_files": {
                     "type": "array", "items": FILE_PATH_SCHEMA,
                     "description": (
@@ -2658,6 +2749,85 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+
+AGENT_TOOL_SCHEMAS['query_result_table'] = {
+    'name': 'query_result_table',
+    'description': ('View, filter, sort, rank, count, summarize and extract columns/Top N from saved result tables. '
+                    'Use after analysis or directly on existing CSV/TSV/Excel tables. No refitting or implicit significance cutoff. '
+                    'Returns full query CSV, readable answer preview and exact audited rules; ordinary table operations are supported.'),
+    'inputSchema': {
+        'type': 'object',
+        'properties': {
+            'file_path': FILE_PATH_SCHEMA,
+            'file_paths': FILE_PATH_SCHEMA,
+            'sheet_name': {'type': 'string'},
+            'table_name': {'type': 'string'},
+            'table_index': {'type': 'integer', 'minimum': 0},
+            'filters': {'description': 'List of AND predicates, or nested {all:[...]} / {any:[...]}. Predicate: column, operator, value, optional type=number/text/auto, absolute, case_sensitive. Operators: == != < <= > >= in not_in between contains starts_with ends_with isna notna. Text matching is literal.',
+                        'oneOf': [{'type': 'array', 'items': JSON_OBJECT_SCHEMA}, JSON_OBJECT_SCHEMA]},
+            'significance_policy': JSON_OBJECT_SCHEMA,
+            'sort_by': {'description': 'Ordered keys: column, ascending (boolean, default true), type=number/text/auto, absolute (boolean). Nulls last; ties retain original row order.',
+                        'type': 'array', 'items': {'oneOf': [{'type': 'string'}, JSON_OBJECT_SCHEMA]}},
+            'columns': {'type': 'array', 'items': {'type': 'string'}},
+            'top_n': {'type': 'integer', 'minimum': 0, 'description': 'Omit to export every matching row; not a preview cap.'},
+            'limit': {'type': 'integer', 'minimum': 0},
+            'offset': {'type': 'integer', 'minimum': 0, 'default': 0},
+            'distinct': {'oneOf': [{'type': 'boolean'}, {'type': 'array', 'items': {'type': 'string'}}]},
+            'group_by': {'type': 'array', 'items': {'type': 'string'}},
+            'aggregations': {'type': 'array', 'items': {'type': 'object', 'required': ['operator'],
+                'properties': {'column': {'type': 'string'}, 'operator': {'type': 'string', 'enum': ['count', 'size', 'min', 'max', 'mean', 'median', 'sum', 'nunique']}, 'name': {'type': 'string'}}}},
+            'output_basename': {'type': 'string'},
+        },
+        'additionalProperties': False,
+    },
+}
+
+AGENT_TOOL_SCHEMAS['build_detailed_report'] = {
+    'name': 'build_detailed_report',
+    'description': 'Rebuild an offline detailed report from saved workflow evidence. Never reruns scientific analysis; marks unavailable historical materials as gaps.',
+    'inputSchema': {'type': 'object', 'required': ['task_dir'], 'properties': {'task_dir': {'type': 'string', 'description': 'Existing completed task root with workflow_record.json or task_summary.json.'}}},
+}
+AGENT_TOOL_SCHEMAS['query_pathway_results'] = {
+    'name': 'query_pathway_results',
+    'description': 'Answer saved-result pathway questions: Top-N gene-to-GMT memberships, or hierarchy-based category counts with details. No refit or network. Use exact analysis outputs via STEP_RESULT:<id>:result_files. Full GSEA/ORA and collection are kept separate; missing inputs fail rather than count as zero.',
+    'inputSchema': {'type': 'object', 'required': ['operation'], 'properties': {
+        'operation': {'type': 'string', 'enum': ['gene_membership', 'category_counts']},
+        'file_path': FILE_PATH_SCHEMA, 'file_paths': FILE_PATH_SCHEMA,
+        'top_n': {'type': 'integer', 'minimum': 1},
+        'collection': {'type': 'string', 'enum': ['KEGG', 'GO', 'Reactome'], 'default': 'KEGG'},
+        'method': {'type': 'string', 'enum': ['gsea', 'ora'], 'default': 'gsea'},
+        'categories': {'type': 'array', 'items': {'type': 'string'}},
+        'category_roots': JSON_OBJECT_SCHEMA,
+        'significance_policy': JSON_OBJECT_SCHEMA,
+    }, 'additionalProperties': False},
+}
+
+AGENT_TOOL_SCHEMAS['prepare_multiomics_annotations'] = {
+    'name': 'prepare_multiomics_annotations',
+    'description': 'Prepare source-supported IDs and KEGG sets from adjacent submitted-report annotations, or attach those audited annotations to newly computed complete results without altering statistics. Never invent IDs or combine measured rows.',
+    'inputSchema': {'type': 'object', 'required': ['file_paths', 'omics_types'], 'properties': {
+        'operation': {'type': 'string', 'enum': ['prepare', 'attach_results'], 'default': 'prepare'},
+        'file_paths': FILE_PATH_SCHEMA,
+        'omics_types': {'type': 'array', 'items': {'type': 'string'}},
+        'annotation_manifest': FILE_PATH_SCHEMA,
+    }, 'additionalProperties': False},
+}
+
+TOOL_DETAIL_CONTRACTS = {}
+for _tool_name, _tool_schema in AGENT_TOOL_SCHEMAS.items():
+    _tool_schema["inputSchema"].setdefault("properties", {}).update({
+        "force_recompute": {"type": "boolean", "default": False, "description": "Skip all task, mapping, enrichment and model cache reads for this execution; save fresh valid results. Cannot weaken an inherited user bypass."},
+        "use_cache": {"type": "boolean", "default": True, "description": "False disables both cache reads and writes for this execution; never deletes existing caches."},
+        "detail_mode": {"type": "string", "enum": ["auto", "detailed", "standard"], "default": "auto", "description": "Save factual step records, parameters and intermediate materials; auto follows the user request."},
+        "user_request": {"type": "string", "description": "Original request for reporting intent and provenance."},
+    })
+    TOOL_DETAIL_CONTRACTS[_tool_name] = {"required_fields": ["goal", "tool", "parameters", "inputs", "outputs", "process", "status", "next_step"], "material_policy": "returned_files_and_method_diagnostics"}
+
+
+TOOL_DETAIL_CONTRACTS['run_pvalue_analysis']['required_roles'] = ['full_statistics', 'model_input', 'sample_groups']
+TOOL_DETAIL_CONTRACTS['run_pathway_enrichment']['conditional_roles'] = {'ora': ['foreground', 'background', 'filter_audit'], 'gsea': ['ranked_input']}
+TOOL_DETAIL_CONTRACTS['solve_task_collection']['material_policy'] = 'per_question_solver_evidence_contracts_and_child_reports'
+TOOL_DETAIL_CONTRACTS['build_detailed_report']['material_policy'] = 'saved_evidence_only; no_recomputation'
 
 def list_tool_schemas() -> List[Dict[str, Any]]:
     """Return schemas in a stable display order."""

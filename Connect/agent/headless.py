@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from .outcomes import build_completion_summary
 from .schemas import AGENT_TOOL_SCHEMAS, list_tool_schemas
+from .cache_policy import cache_controlled, cache_scope, cache_policy_record
 from .task_understanding import (
     assess_task_feasibility,
     build_source_resolution_execution_report,
@@ -54,6 +55,8 @@ SENTINEL_PATHS = {
     "LAST_METABOLITE_MSEA_MAPPED_STATISTICS",
     "LAST_METABOLITE_MSEA_GMT",
     "LAST_TABLE_FILE",
+    "LAST_TABLE_QUERY_RESULT",
+    "LAST_TABLE_QUERY_RESULTS",
     "LAST_NETWORK_RESULT",
     "LAST_PATHWAY_MAPPING",
     "LAST_PATHWAY_GMT",
@@ -93,6 +96,7 @@ FILE_ARG_KEYS = {
     "output_dir",
     "gmt_file",
     "mapping_file",
+    "annotation_manifest",
     "full_de_file",
     "pvalue_file",
     "image_files",
@@ -121,10 +125,14 @@ class Gene2DiseaseHeadlessRunner:
         output_root: Optional[str] = None,
         allow_external_paths: bool = False,
         progress_callback: Optional[ProgressCallback] = None,
+        detail_mode: str = "auto",
     ) -> None:
         self.output_root = output_root or ""
         self.allow_external_paths = allow_external_paths
         self.progress_callback = progress_callback
+        from .detailed_record import resolve_detail_policy
+        resolve_detail_policy(mode=detail_mode)
+        self.detail_mode = detail_mode
         self._app = None
         self._window = None
 
@@ -151,6 +159,13 @@ class Gene2DiseaseHeadlessRunner:
         """Execute one registered tool or a full ``run_agent_plan`` call."""
 
         arguments = dict(arguments or {})
+        reporting_mode = arguments.pop("detail_mode", self.detail_mode)
+        request_from_args = arguments.pop("user_request", "")
+        user_request = request_from_args or user_request
+        if name == "build_detailed_report":
+            from .detailed_record import rebuild_from_saved_run
+            self._validate_runtime_paths({'steps': [{'tool': name, 'args': arguments}]}, [], output_root or self.output_root)
+            return rebuild_from_saved_run(arguments.get('task_dir'), request=user_request)
         if name == "run_agent_plan":
             plan = {
                 "summary": arguments.get("summary", "External Agent plan"),
@@ -158,6 +173,7 @@ class Gene2DiseaseHeadlessRunner:
                 "steps": arguments.get("steps") or [],
                 "unfulfilled_requirements": arguments.get("unfulfilled_requirements") or [],
             }
+            plan.update({key: arguments[key] for key in ('force_recompute', 'use_cache') if key in arguments})
         else:
             if name not in AGENT_TOOL_SCHEMAS:
                 raise ValueError(f"Unsupported Gene2DiseaseTools Agent tool: {name}")
@@ -165,11 +181,14 @@ class Gene2DiseaseHeadlessRunner:
                 "summary": f"External Agent call: {name}",
                 "steps": [{"tool": name, "args": arguments}],
             }
+            plan["detail_mode"] = reporting_mode
             if name in READ_ONLY_TOOLS:
                 resolved_output_root = output_root if output_root is not None else self.output_root
                 self._validate_plan(plan)
                 self._validate_runtime_paths(plan, input_files or [], resolved_output_root)
-                return self._execute_read_only_plan(plan, input_files=input_files, user_request=user_request)
+                return self.execute_plan(plan, input_files=input_files, user_request=user_request,
+                                         output_root=resolved_output_root, runtime_params=runtime_params)
+        plan["detail_mode"] = reporting_mode
         return self.execute_plan(
             plan,
             input_files=input_files,
@@ -179,6 +198,7 @@ class Gene2DiseaseHeadlessRunner:
             progress_callback=progress_callback,
         )
 
+    @cache_controlled
     def execute_plan(
         self,
         plan: Dict[str, Any],
@@ -198,7 +218,7 @@ class Gene2DiseaseHeadlessRunner:
         self._validate_runtime_paths(plan, input_files or [], resolved_output_root)
 
         if self._plan_is_read_only(plan):
-            return self._execute_read_only_plan(plan, input_files=input_files, user_request=user_request)
+            return self._execute_read_only_plan(plan, input_files=input_files, user_request=user_request, output_root=resolved_output_root)
 
         progress_events: List[str] = []
         callback = progress_callback or self.progress_callback
@@ -217,6 +237,7 @@ class Gene2DiseaseHeadlessRunner:
         window = self.window
         normalized_input_files = self._normalize_file_list(input_files or [])
         window.ai_agent_runtime_params = dict(runtime_params or {})
+        window.ai_agent_runtime_detail_mode = plan.get("detail_mode", self.detail_mode)
         window.ai_agent_runtime_input_files = normalized_input_files
         window.ai_agent_runtime_input_file = window._format_ai_agent_file_list(normalized_input_files)
         window.ai_agent_runtime_output_root = resolved_output_root or ""
@@ -235,6 +256,7 @@ class Gene2DiseaseHeadlessRunner:
             "results": summary.get("results", []),
             "progress": progress_events,
             "summary": summary,
+            **{key: summary[key] for key in ("detail_record_status", "detailed_report_path", "readable_report_path", "readable_report_markdown_path", "detailed_record_dir", "detail_step_count", "detail_record_errors") if key in summary},
         }
 
     def _create_hidden_window(self):
@@ -330,6 +352,12 @@ class Gene2DiseaseHeadlessRunner:
         return ";".join(normalized)
 
     def _execute_read_only_step(self, tool: str, args: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+        with cache_scope(args, state.get('last_user_request', '')):
+            result = self._execute_read_only_step_with_cache_policy(tool, args, state)
+            result['cache_policy'] = cache_policy_record()
+            return result
+
+    def _execute_read_only_step_with_cache_policy(self, tool: str, args: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
         if tool == "understand_user_request":
             result = understand_user_request(
                 user_request=args.get("user_request") or state.get("last_user_request", ""),
@@ -339,7 +367,7 @@ class Gene2DiseaseHeadlessRunner:
                 requirement_spec=args.get("requirement_spec"),
                 authorized_roots=args.get("authorized_roots"),
                 resolve_source_references=bool(args.get("resolve_source_references", True)),
-                max_source_candidates=int(args.get("max_source_candidates") or 1000),
+                max_source_candidates=int(args.get("max_source_candidates") or 0),
                 include_content_profiles=bool(args.get("include_content_profiles", True)),
                 max_profile_files=int(args.get("max_profile_files") or 100),
                 max_preview_rows=int(args.get("max_preview_rows") or 5),
@@ -573,7 +601,7 @@ class Gene2DiseaseHeadlessRunner:
                 max_profile_files=int(args.get("max_profile_files") or 100),
                 max_preview_rows=int(args.get("max_preview_rows") or 5),
                 user_request=state.get("last_user_request", ""),
-                **({} if exact_selected_files else {"max_files": int(args.get("max_files") or 300)}),
+                **({} if exact_selected_files else {"max_files": int(args.get("max_files") or 0)}),
             )
             state["last_task_dir"] = result.get("task_dir", "")
             state["last_question_file"] = result.get("question_file", "")
@@ -619,8 +647,8 @@ class Gene2DiseaseHeadlessRunner:
                 max_preview_rows=int(args.get("max_preview_rows") or 5),
                 user_request=state.get("last_user_request", ""),
                 **({} if exact_selected_files else {
-                    "max_tasks": int(args.get("max_tasks") or 300),
-                    "max_files_per_task": int(args.get("max_files_per_task") or 300),
+                    "max_tasks": int(args.get("max_tasks") or 0),
+                    "max_files_per_task": int(args.get("max_files_per_task") or 0),
                 }),
             )
             state["last_task_collection"] = result
@@ -692,7 +720,18 @@ class Gene2DiseaseHeadlessRunner:
         *,
         input_files: Optional[Iterable[str]] = None,
         user_request: str = "",
+        output_root: Optional[str] = None,
     ) -> Dict[str, Any]:
+        from .detailed_record import DetailedRecorder, resolve_detail_policy
+        from datetime import datetime
+        import uuid
+        policy = resolve_detail_policy(user_request, plan.get("detail_mode", self.detail_mode))
+        recorder = None
+        if policy["enabled"]:
+            destination = Path(output_root or project_root() / "outputs/ai_tasks") / (datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])
+            self._ensure_under_allowed_roots(destination, [project_root(), Path(output_root)] if output_root else [project_root()], "detailed output")
+            recorder = DetailedRecorder(destination, user_request, policy=policy)
+            recorder.plan(plan)
         state: Dict[str, Any] = {
             "last_user_request": user_request or plan.get("summary", ""),
             "last_input_files": self._normalize_file_list(input_files or []),
@@ -718,7 +757,18 @@ class Gene2DiseaseHeadlessRunner:
                 }
             args = self._resolve_read_only_value(raw_args, state, input_files or [])
             progress.append(f"[{index}/{len(plan.get('steps') or [])}] {tool}")
-            result = self._execute_read_only_step(tool, args, state)
+            recorded_step = recorder.start_step(tool, goal=str(step.get("goal") or tool), requested=raw_args, planned_id=str(step.get("id") or index)) if recorder else None
+            try:
+                result = self._execute_read_only_step(tool, args, state)
+            except BaseException as exc:
+                if recorder:
+                    recorder.finish_step(recorded_step, "failed", error=str(exc))
+                    recorder.finalize(status="failed")
+                raise
+            if recorder:
+                recorder.parameters(recorded_step, args, source="resolved_runtime")
+                recorder.tool_result(recorded_step, result, args)
+                recorder.finish_step(recorded_step, result.get("status", "completed"), result)
             result.setdefault("status", "completed")
             state.update(result.get("state_updates", {}))
             progress.append(result.get("message", f"{tool} completed."))
@@ -734,6 +784,7 @@ class Gene2DiseaseHeadlessRunner:
         completion = build_completion_summary(plan, results)
         summary = {
             "status": completion.get("status", "completed"),
+            "cache_policy": cache_policy_record(),
             "completion": completion,
             "plan": plan,
             "results": results,
@@ -741,12 +792,18 @@ class Gene2DiseaseHeadlessRunner:
             "task_dir": state.get("last_task_dir", ""),
             "read_only": True,
         }
+        detail = recorder.finalize(summary) if recorder else {}
+        if recorder:
+            summary.update(detail)
+            summary["task_dir"] = str(recorder.root)
+            summary["output_files"] = detail["detail_output_files"]
         return {
+            **detail,
             "status": summary["status"],
             "completion": completion,
-            "task_dir": state.get("last_task_dir", ""),
-            "output_files": [],
-            "visible_output_files": [],
+            "task_dir": summary["task_dir"],
+            "output_files": summary["output_files"],
+            "visible_output_files": [path for path in summary["output_files"] if not path.endswith(".json")],
             "results": results,
             "progress": progress,
             "summary": summary,

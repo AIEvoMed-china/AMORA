@@ -24,6 +24,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
+from .cache_policy import cache_controlled, cache_reads_allowed, cache_writes_allowed
+
 
 TABULAR_EXTENSIONS = {".csv", ".tsv", ".txt", ".xlsx", ".xls", ".xlsm", ".xlxs", ".gmt"}
 DEFAULT_PREVIEW_ROWS = 8
@@ -65,7 +67,8 @@ def _profile_cache_file(cache_key: Tuple[Any, ...]) -> Path:
         json.dumps(cache_key, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
     root = Path(tempfile.gettempdir()) / "Gene2DiseaseTools" / "table_profile_cache"
-    root.mkdir(parents=True, exist_ok=True)
+    if cache_writes_allowed('table_profile_directory'):
+        root.mkdir(parents=True, exist_ok=True)
     return root / f"{digest}.json"
 
 
@@ -791,6 +794,7 @@ def profile_tabular_tables(
     }
 
 
+@cache_controlled
 def inspect_tabular_file(
     file_path: Any,
     *,
@@ -811,7 +815,7 @@ def inspect_tabular_file(
         int(max_preview_rows or DEFAULT_PREVIEW_ROWS),
         int(max_profile_columns or DEFAULT_PROFILE_COLUMNS),
     )
-    cached = _TABULAR_PROFILE_CACHE.get(cache_key)
+    cached = _TABULAR_PROFILE_CACHE.get(cache_key) if cache_reads_allowed("table_profile") else None
     if cached is not None:
         _TABULAR_PROFILE_CACHE.move_to_end(cache_key)
         result = copy.deepcopy(cached)
@@ -820,7 +824,7 @@ def inspect_tabular_file(
         result["profile_cache"] = "hit"
         return result
     disk_cache = _profile_cache_file(cache_key)
-    if disk_cache.exists():
+    if cache_reads_allowed("table_profile_disk") and disk_cache.exists():
         try:
             result = json.loads(disk_cache.read_text(encoding="utf-8"))
             result["file_path"] = str(path)
@@ -848,16 +852,17 @@ def inspect_tabular_file(
     result["profile_cache"] = "miss"
     result["profile_cache_schema"] = TABULAR_PROFILE_CACHE_SCHEMA
     result["pandas_version"] = str(pd.__version__)
-    try:
-        temporary = disk_cache.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, disk_cache)
-    except (OSError, TypeError, ValueError):
-        pass
-    _TABULAR_PROFILE_CACHE[cache_key] = copy.deepcopy(result)
-    _TABULAR_PROFILE_CACHE.move_to_end(cache_key)
-    while len(_TABULAR_PROFILE_CACHE) > PROFILE_CACHE_MAX_ENTRIES:
-        _TABULAR_PROFILE_CACHE.popitem(last=False)
+    if cache_writes_allowed("table_profile"):
+        try:
+            temporary = disk_cache.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, disk_cache)
+        except (OSError, TypeError, ValueError):
+            pass
+        _TABULAR_PROFILE_CACHE[cache_key] = copy.deepcopy(result)
+        _TABULAR_PROFILE_CACHE.move_to_end(cache_key)
+        while len(_TABULAR_PROFILE_CACHE) > PROFILE_CACHE_MAX_ENTRIES:
+            _TABULAR_PROFILE_CACHE.popitem(last=False)
     return result
 
 

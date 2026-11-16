@@ -322,6 +322,7 @@ def compute_pc1_variance_percent(
     denominator: str = "all",
     top_n: int = 5,
     sample_order: Optional[Iterable[str]] = None,
+    artifact_callback: Any = None,
 ) -> Dict[str, Any]:
     """Compute PC1 explained variance percentage from an expression matrix.
 
@@ -343,6 +344,8 @@ def compute_pc1_variance_percent(
         sample names consistently; PCA variance is otherwise order-invariant.
     """
     matrix = _prepare_pca_matrix(expression, transform=transform, sample_order=sample_order)
+    if artifact_callback is not None:
+        artifact_callback("pca_prepared_matrix", centered_matrix=matrix, transform=transform)
     singular_values = np.linalg.svd(matrix, full_matrices=False, compute_uv=False)
     eigen_values = (singular_values ** 2) / max(matrix.shape[0] - 1, 1)
     if not np.isfinite(eigen_values).any() or float(np.nansum(eigen_values)) <= 0:
@@ -367,6 +370,10 @@ def compute_pc1_variance_percent(
         float(value / all_total * 100.0) if all_total > 0 else np.nan
         for value in eigen_values[: min(10, len(eigen_values))]
     ]
+    if artifact_callback is not None:
+        artifact_callback("pca_variance", eigenvalues=eigen_values, singular_values=singular_values,
+                          denominator=denominator_label, denominator_value=total,
+                          pc1_variance_percent=pc1_percent)
     return {
         "pc1_variance_percent": pc1_percent,
         "pc1_variance_percent_all_components": all_pc1_percent,

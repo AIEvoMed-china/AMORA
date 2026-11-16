@@ -146,6 +146,12 @@ def load_reactome_catalog(
             details={"gmt_file": absolute_path},
         )
     stat = os.stat(absolute_path)
+    try:
+        from Connect.agent.cache_policy import cache_reads_allowed
+    except ImportError:
+        from agent.cache_policy import cache_reads_allowed
+    if not cache_reads_allowed('reactome_catalog'):
+        return _load_reactome_catalog_cached.__wrapped__(absolute_path, stat.st_mtime_ns, stat.st_size)
     return _load_reactome_catalog_cached(absolute_path, stat.st_mtime_ns, stat.st_size)
 
 
@@ -162,7 +168,7 @@ def _local_reactome_annotation(
     gmt_file: str,
     keywords: Sequence[str],
     min_hits: int,
-    max_results: int,
+    max_results: Optional[int],
 ) -> PathwayAnnotationResult:
     pathways, reverse_index = load_reactome_catalog(gmt_file)
     manifest = _read_manifest(gmt_file)
@@ -199,7 +205,8 @@ def _local_reactome_annotation(
 
     rows.sort(key=lambda row: (-int(row["hit_count"]), int(row["pathway_size"]), row["pathway_name"].casefold()))
     total_matches = len(rows)
-    rows = rows[:max_results]
+    if max_results is not None:
+        rows = rows[:max_results]
     membership_rows: List[Dict[str, Any]] = []
     pathway_genes_map: Dict[str, Dict[str, Any]] = {}
     for row in rows:
@@ -222,7 +229,7 @@ def _local_reactome_annotation(
             })
 
     warnings: List[str] = []
-    if total_matches > max_results:
+    if max_results is not None and total_matches > max_results:
         warnings.append(
             f"Reactome annotation matched {total_matches} pathways; only the first {max_results} are shown and exported."
         )
@@ -241,7 +248,7 @@ def _local_reactome_annotation(
             "genes_requested": len(genes),
             "pathways_matched": total_matches,
             "pathways_returned": len(rows),
-            "truncated": total_matches > max_results,
+            "truncated": max_results is not None and total_matches > max_results,
         },
     )
 
@@ -251,7 +258,7 @@ def _merge_online_statistics(
     online_rows: Sequence[Mapping[str, Any]],
     *,
     keywords: Sequence[str],
-    max_results: int,
+    max_results: Optional[int],
 ) -> None:
     local_by_id = {str(row.get("pathway_id") or "").upper(): row for row in local_result.pathway_rows}
     token = ""
@@ -305,7 +312,7 @@ def _merge_online_statistics(
         return (fdr_number, pvalue_number, -hit_count, str(row.get("pathway_name") or "").casefold())
 
     local_result.pathway_rows.sort(key=online_sort_key)
-    if len(local_result.pathway_rows) > max_results:
+    if max_results is not None and len(local_result.pathway_rows) > max_results:
         local_result.pathway_rows = local_result.pathway_rows[:max_results]
     local_result.provenance.update({
         "source": "bundled_reactome_gmt+reactome_official_api",
@@ -372,7 +379,7 @@ def query_reactome_annotations(
     species: str = "Human",
     keywords: Optional[Sequence[Any]] = None,
     min_hits: int = 1,
-    max_results: int = 500,
+    max_results: Optional[int] = None,
     mode: str = "bundled",
     client: Optional[ReactomeClient] = None,
     page_size: int = 500,
@@ -385,6 +392,8 @@ def query_reactome_annotations(
     ``mode='bundled'`` performs only local membership lookup.  ``mode='online'``
     keeps that membership result and augments it with Analysis Service values.
     Human projection must be explicitly requested for non-human identifiers.
+    ``max_results=None`` retains every matching pathway and requests the full
+    official response without pagination.
     """
 
     clean_genes = _clean_gene_values(genes)
@@ -398,7 +407,7 @@ def query_reactome_annotations(
             details={"mode": mode},
         )
     min_hits = max(1, int(min_hits))
-    max_results = min(5000, max(1, int(max_results)))
+    max_results = max(1, int(max_results)) if max_results is not None else None
     clean_keywords = _clean_keywords(keywords)
     species_key = str(species or "Human").strip().casefold()
     local_supported = species_key in SUPPORTED_LOCAL_SPECIES
@@ -463,7 +472,7 @@ def query_reactome_annotations(
             project_to_human=bool(project_to_human),
             include_disease=bool(include_disease),
             include_interactors=False,
-            page_size=min(500, max(1, int(page_size))),
+            page_size=None if max_results is None else min(500, max(1, int(page_size))),
             page=1,
             pvalue=1.0,
         )
@@ -540,7 +549,7 @@ def query_reactome_annotations_batched(
     species: str = "Human",
     keywords: Optional[Sequence[Any]] = None,
     batch_size: int = 5000,
-    max_results: int = 500,
+    max_results: Optional[int] = None,
     client: Optional[ReactomeClient] = None,
     page_size: int = 500,
     project_to_human: bool = False,
@@ -560,7 +569,7 @@ def query_reactome_annotations_batched(
             "Reactome batch annotation requires at least one gene identifier.",
         )
     batch_size = min(5000, max(1, int(batch_size)))
-    max_results = min(5000, max(1, int(max_results)))
+    max_results = max(1, int(max_results)) if max_results is not None else None
     api_client = client or ReactomeClient(timeout=30.0, retries=2)
     batches = [clean_genes[index:index + batch_size] for index in range(0, len(clean_genes), batch_size)]
 
@@ -667,7 +676,8 @@ def query_reactome_annotations_batched(
         )
     )
     total_pathways = len(pathway_rows)
-    pathway_rows = pathway_rows[:max_results]
+    if max_results is not None:
+        pathway_rows = pathway_rows[:max_results]
     retained_ids = {str(row.get("pathway_id") or "").upper() for row in pathway_rows}
     membership_rows = [
         row for row in membership_rows
@@ -678,10 +688,7 @@ def query_reactome_annotations_batched(
         pathway_id = str(row.get("pathway_id") or "")
         pathway_name = str(row.get("pathway_name") or "")
         label = str(row.get("pathway") or f"{pathway_id}|{pathway_name}")
-        genes_for_pathway = [
-            str(item.get("gene_name") or "") for item in membership_rows
-            if str(item.get("pathway_id") or "").upper() == pathway_id.upper()
-        ]
+        genes_for_pathway = hits_by_pathway.get(pathway_id.upper(), [])
         pathway_genes_map[label] = {
             "id": pathway_id,
             "name": pathway_name,
@@ -696,7 +703,7 @@ def query_reactome_annotations_batched(
         f"across {len(batches)} request(s). "
         "Global enrichment p-values and FDRs are intentionally unavailable.",
     )
-    if total_pathways > max_results:
+    if max_results is not None and total_pathways > max_results:
         warnings.append(
             f"Reactome batch annotation matched {total_pathways} pathways; only the first {max_results} are shown and exported."
         )

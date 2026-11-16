@@ -1,55 +1,51 @@
-import mygene
 import pandas as pd
 
-# 导入statis.py中的函数用于获取基因名称
-from statis import GeneCompInfo, GetName
+try:
+    from .resource_paths import get_resource_path
+except ImportError:
+    from resource_paths import get_resource_path
+
+try:
+    from .statis import GeneCompInfo, GetName
+except ImportError:
+    from statis import GeneCompInfo, GetName
+
 
 class gene_id_converter:
-    """
-    基因ID转换器类，提供各种基因ID之间的转换功能
-    """
-    
     @staticmethod
-    def convert_ensg_to_gene_names(ensg_ids):
-        """
-        将ENSG ID列表转换为基因名称
-        
-        参数:
-            ensg_ids: list - ENSG ID列表
-            
-        返回:
-            list - 对应的基因名称列表
-        """
-        return convert_ensg_to_gene_names(ensg_ids)
+    def convert_ensg_to_gene_names(ensg_ids, **kwargs):
+        return convert_ensg_to_gene_names(ensg_ids, **kwargs)
 
 
-def convert_ensg_to_gene_names(ensg_ids):
-    """
-    将ENSG ID列表转换为基因名称
-    
-    参数:
-        ensg_ids: list - ENSG ID列表
-        
-    返回:
-        list - 对应的基因名称列表
-    """
+def convert_ensg_to_gene_names(ensg_ids, *, use_mygene_fallback=True, cancel_check=None):
+    """Map identifiers in order, with an explicit offline bulk-analysis mode."""
+    if cancel_check:
+        cancel_check()
+    if not use_mygene_fallback:
+        # Automatic bulk workflows cannot launch an unbounded request per ID.
+        # Keep unresolved identifiers and export the mapping audit upstream.
+        import re
+        data = GeneCompInfo()
+        symbols = data['Gene name'].copy()
+        symbols.index = symbols.index.astype(str).str.replace(r'\.\d+$', '', regex=True)
+        symbols = symbols[~symbols.index.duplicated(keep='first')]
+        symbols = symbols.dropna().astype(str).str.strip()
+        symbols = symbols[~symbols.str.lower().isin(['', 'nan', 'none', 'unknown'])]
+        lookup = symbols.to_dict()
+        converted = []
+        for index, identifier in enumerate(ensg_ids):
+            if cancel_check and index % 1000 == 0:
+                cancel_check()
+            key = re.sub(r'\.\d+$', '', str(identifier).strip())
+            converted.append(lookup.get(key, identifier))
+        if cancel_check:
+            cancel_check()
+        return converted
     try:
-        # 获取GeneInfo数据
         gene_info = GeneCompInfo()
-        gene_names = []
-        
-        for ensg_id in ensg_ids:
-            gene_name = GetName(ensg_id, gene_info)
-            if gene_name:
-                gene_names.append(gene_name)
-            else:
-                # 如果找不到名称，返回原始ID
-                gene_names.append(ensg_id)
-        
-        return gene_names
-    except Exception as e:
-        print(f"转换ENSG ID到基因名称时出错: {str(e)}")
-        # 出错时返回原始ID列表
+        return [GetName(identifier, gene_info) or identifier for identifier in ensg_ids]
+    except Exception as exc:
+        print(f'Gene ID conversion failed: {exc}')
         return ensg_ids
 
 
@@ -68,7 +64,7 @@ def convert_gene_names_to_ensg(gene_names):
         import pandas as pd
         
         # 读取StatOutcome.csv文件
-        file_path = os.path.join(os.path.dirname(__file__), 'StatOutcome.csv')
+        file_path = get_resource_path('function/StatOutcome.csv')
         df = pd.read_csv(file_path)
         
         # 构建基因名到ENSG ID的映射

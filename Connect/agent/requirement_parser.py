@@ -985,6 +985,8 @@ def parse_requirement_spec(
     user_text = normalize_requirement_text(raw_request)
     text = normalize_requirement_text(raw_text)
     explicit = _deterministic_spec(text)
+    from .detailed_record import resolve_detail_policy
+    explicit.reporting = resolve_detail_policy(raw_request, task_text=task_text)
 
     # NFKC is useful for semantic matching, but it changes filesystem-significant
     # characters such as full-width parentheses. Re-parse source directives from
@@ -1094,6 +1096,7 @@ def parse_requirement_spec(
         aggregation=explicit.aggregation or proposed.aggregation,
         rounding_digits=explicit.rounding_digits if explicit.rounding_digits is not None else proposed.rounding_digits,
         requested_output=explicit.requested_output if explicit.requested_output != "unspecified" else proposed.requested_output,
+        reporting=explicit.reporting,
         explicit_source_hints=_dedupe_strings([*explicit.explicit_source_hints, *proposed.explicit_source_hints]),
         source_selection=dict(source_selection),
         source_bindings=source_bindings,

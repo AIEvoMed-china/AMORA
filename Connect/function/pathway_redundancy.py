@@ -213,7 +213,8 @@ def _validate_cutoff(value: Any, name: str) -> float:
 
 
 def _default_go_obo_path() -> Path:
-    bundled = Path(__file__).resolve().parents[1] / "resources" / "go" / "go-basic.obo"
+    from .resource_paths import resource_path
+    bundled = resource_path("resources/go/go-basic.obo")
     if bundled.exists() and bundled.stat().st_size > 1024:
         return bundled
     cached = Path(tempfile.gettempdir()) / "Gene2DiseaseTools" / "go_resources" / "go-basic.obo"

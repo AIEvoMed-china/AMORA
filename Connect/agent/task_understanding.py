@@ -93,16 +93,17 @@ ANSWER_KEY_HINTS = {
 }
 OUTPUT_DIR_NAMES = {
     "01_inputs", "02_results", "03_figures", "04_parameters",
-    "05_reports", "06_logs", "99_other", "__pycache__",
+    "05_reports", "06_logs", "07_tasks", "99_other", "__pycache__",
     ".git", ".idea", ".vscode", ".pytest_cache", ".mypy_cache",
     "node_modules", "_biomedagent_runs", "tests", "test", "__tests__",
 }
 DEFAULT_MAX_TEXT_CHARS = 20000
-DEFAULT_MAX_BUNDLE_FILES = 300
-DEFAULT_MAX_COLLECTION_TASKS = 300
+DEFAULT_MAX_BUNDLE_FILES = 0  # zero means inventory all selected files
+DEFAULT_MAX_COLLECTION_TASKS = 0  # zero means discover all selected tasks
 DEFAULT_MAX_PROFILE_FILES = 100
 GENE2DISEASE_EXECUTION_TOOLS = {
     "inspect_table_columns",
+    "query_result_table",
     "auto_analyze_dataset",
     "run_pvalue_analysis",
     "run_gene_cox_analysis",
@@ -668,7 +669,7 @@ def _find_answer_key_file(root: Path) -> Optional[Path]:
     return None
 
 
-def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
+def find_task_instruction_files(root: Any, *, max_files: int = 0) -> List[str]:
     """Find likely task/user-instruction files without assuming collection-specific names."""
 
     path = _as_path(root)
@@ -677,7 +678,7 @@ def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
     if not path.exists() or not path.is_dir():
         return []
 
-    max_files = max(1, min(int(max_files or 20), 2000))
+    max_files = max(0, int(max_files or 0))
     candidates: List[tuple[int, Path]] = []
     seen = set()
 
@@ -718,10 +719,10 @@ def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
         priority = 1 if _is_instruction_like_name(child.name) else 3
         add(child, priority)
 
-    if len(candidates) < max_files:
+    if not max_files or len(candidates) < max_files:
         try:
             for child in sorted(path.rglob("*"), key=lambda item: _natural_sort_key(item)):
-                if len(candidates) >= max_files:
+                if max_files and len(candidates) >= max_files:
                     break
                 if not child.is_file():
                     continue
@@ -735,7 +736,7 @@ def find_task_instruction_files(root: Any, *, max_files: int = 20) -> List[str]:
             pass
 
     candidates.sort(key=lambda pair: (pair[0], _natural_sort_key(_relative_to_root(pair[1], path))))
-    return [str(candidate) for _, candidate in candidates[:max_files]]
+    return [str(candidate) for _, candidate in candidates[:max_files or None]]
 
 
 def has_task_instruction_file(root: Any) -> bool:
@@ -763,7 +764,7 @@ def _iter_relevant_task_files(root: Path, *, max_files: int) -> tuple[List[Dict[
             continue
         if _is_answer_key_name(child.name):
             continue
-        if len(files) >= max_files:
+        if max_files and len(files) >= max_files:
             truncated = True
             break
         info = classify_input_file(child)
@@ -841,7 +842,7 @@ def _directory_has_supported_data(path: Path, *, max_scan_files: int = 80) -> bo
 def _find_task_directories(root: Path, max_tasks: int) -> tuple[List[Path], bool]:
     """Find task folders without reading answer keys or executing analysis."""
 
-    max_tasks = max(1, min(int(max_tasks or DEFAULT_MAX_COLLECTION_TASKS), 5000))
+    max_tasks = max(0, int(max_tasks or 0))
     task_dirs: List[Path] = []
     seen = set()
     truncated = False
@@ -851,7 +852,7 @@ def _find_task_directories(root: Path, max_tasks: int) -> tuple[List[Path], bool
         key = os.path.normcase(os.path.abspath(str(path)))
         if key in seen:
             return True
-        if len(task_dirs) >= max_tasks:
+        if max_tasks and len(task_dirs) >= max_tasks:
             truncated = True
             return False
         task_dirs.append(path)
@@ -944,7 +945,7 @@ def inspect_task_bundle(
     if not root.exists() or not root.is_dir():
         raise ValueError(f"Task directory does not exist: {root}")
 
-    max_files = max(1, min(int(max_files or DEFAULT_MAX_BUNDLE_FILES), 2000))
+    max_files = max(0, int(max_files or 0))
     instruction_file_paths = find_task_instruction_files(root, max_files=max_files)
     instruction_files = [Path(path) for path in instruction_file_paths]
     question_file = instruction_files[0] if instruction_files else None
@@ -1545,8 +1546,8 @@ def inspect_task_collection(
     if not root.exists() or not root.is_dir():
         raise ValueError(f"Task collection root does not exist: {root}")
 
-    max_tasks = max(1, min(int(max_tasks or DEFAULT_MAX_COLLECTION_TASKS), 5000))
-    max_files_per_task = max(1, min(int(max_files_per_task or DEFAULT_MAX_BUNDLE_FILES), 2000))
+    max_tasks = max(0, int(max_tasks or 0))
+    max_files_per_task = max(0, int(max_files_per_task or 0))
     task_dirs, task_scan_truncated = _find_task_directories(root, max_tasks=max_tasks)
 
     tasks: List[Dict[str, Any]] = []
@@ -1586,8 +1587,8 @@ def inspect_task_collection(
             user_request=user_request,
             max_text_chars=max_text_chars,
         )
-        remaining_task_slots = max(0, max_tasks - len(tasks))
-        if len(task_units) > remaining_task_slots:
+        remaining_task_slots = max(0, max_tasks - len(tasks)) if max_tasks else len(task_units)
+        if max_tasks and len(task_units) > remaining_task_slots:
             task_units = task_units[:remaining_task_slots]
             task_scan_truncated = True
         for unit in task_units:
@@ -1626,7 +1627,7 @@ def inspect_task_collection(
                 "table_profiles_truncated": bool(unit.get("table_profiles_truncated")),
             }
             tasks.append(task_info)
-        if len(tasks) >= max_tasks:
+        if max_tasks and len(tasks) >= max_tasks:
             break
 
     input_type = "task_collection" if len(tasks) > 1 else ("single_task" if tasks else "directory_without_tasks")
@@ -1714,6 +1715,17 @@ def _question_terms(text: str) -> Dict[str, bool]:
     explicit_combiner = bool(re.search(r"\bcombine_differential_pvalues\b", lower))
     raw_pvalue_terms = ("p值", "p 值", "p-value", "p value", "pvalue")
     pooling_terms = ("合并", "汇总", "combine", "pool")
+    # A prohibition is not an operation request. In particular, the drag-file
+    # UpSet instructions say "不合并原始矩阵" and mention a pvalue column.
+    # The old global substring pair silently replaced that task with Fisher.
+    positive_pooling = any(
+        not re.search(
+            r"(?:不|不要|禁止|不得|无需|不允许|do\s+not|don't|never|without)\s*"
+            r"(?:(?:进行|执行|使用|再|重新)\s*)?$",
+            lower[max(0, hit.start() - 40):hit.start()], flags=re.IGNORECASE,
+        )
+        for hit in re.finditer(r"合并|汇总|\bcombine\b|\bpool\b", lower)
+    )
     mentions_fisher_combination = bool(
         not mentions_meta_analysis
         and not fisher_disabled
@@ -1722,7 +1734,7 @@ def _question_terms(text: str) -> Dict[str, bool]:
             or explicit_combiner
             or (
                 any(term in lower for term in raw_pvalue_terms)
-                and any(term in lower for term in pooling_terms)
+                and positive_pooling
             )
         )
     )
@@ -2415,7 +2427,7 @@ def _collect_input_context(
                 try:
                     collection = inspect_task_collection(
                         path,
-                        max_files_per_task=2000,
+                        max_files_per_task=0,
                         include_text_preview=True,
                         include_table_profiles=include_content_profiles,
                         max_profile_files_per_task=max_profile_files,
@@ -2430,7 +2442,7 @@ def _collect_input_context(
                     else:
                         bundle = inspect_task_bundle(
                             path,
-                            max_files=2000,
+                            max_files=0,
                             include_text_preview=True,
                             include_table_profiles=include_content_profiles,
                             max_profile_files=max_profile_files,
@@ -2499,7 +2511,7 @@ def understand_user_request(
     requirement_spec: Optional[Dict[str, Any]] = None,
     authorized_roots: Optional[Iterable[Any]] = None,
     resolve_source_references: bool = True,
-    max_source_candidates: int = 1000,
+    max_source_candidates: int = 0,
     include_content_profiles: bool = True,
     max_profile_files: int = DEFAULT_MAX_PROFILE_FILES,
     max_preview_rows: int = 5,

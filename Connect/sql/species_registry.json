@@ -23,6 +23,12 @@
       "code": "pps",
       "kegg_file": "pps00001.keg",
       "builtin": false
+    },
+    {
+      "name": "Rattus norvegicus",
+      "code": "rno",
+      "kegg_file": "rno00001.keg",
+      "builtin": false
     }
   ]
 }

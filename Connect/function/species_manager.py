@@ -15,6 +15,11 @@ import json
 import re
 import shutil
 
+try:
+    from .resource_paths import resource_root
+except ImportError:
+    from resource_paths import resource_root
+
 
 _IS_FROZEN = getattr(sys, 'frozen', False)
 
@@ -29,11 +34,7 @@ def _get_user_data_dir():
 
 def _get_base_path():
     """获取项目基础路径，支持 PyInstaller 打包环境"""
-    if _IS_FROZEN:
-        return sys._MEIPASS
-    else:
-        # species_manager.py 位于 Connect/function/，向上两级到项目根目录
-        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return str(resource_root())
 
 
 def get_resource_path(relative_path):

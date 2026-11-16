@@ -13,6 +13,18 @@ core modules without changing the CLI or MCP surface.
 
 ## CLI
 
+Saved-result operations are exposed through `query_result_table` on GUI Agent,
+CLI and MCP alike. It supports explicit row filters, sorting, Top N, field
+selection, text lookup, counts and grouped summaries, without refitting any
+scientific model. For example, a plan step after differential analysis can use:
+
+```json
+{"tool":"query_result_table","args":{"file_path":"last_pvalue_result","sort_by":[{"column":"padj","ascending":true}],"top_n":10,"columns":["gene_name","log2fc","pvalue","padj"]}}
+```
+
+The full query is saved to CSV alongside readable rules and an answer preview;
+only the displayed preview is capped. Omit top_n to export all matching rows.
+
 List tools:
 
 ```powershell
@@ -146,3 +158,9 @@ External agents should prefer this order:
    `fdr_threshold`, `log2fc_threshold`, and `top_n`.
 4. Read `visible_output_files` and the manual reproduction guide before
    presenting results to users.
+
+## Detailed execution records
+
+Cache controls are available independently of reporting: pass `force_recompute: true` to skip old cache reads and refresh valid results, or `use_cache: false` to disable reads and writes for this execution. Both keys are accepted by registered tools, `run_agent_plan`, plan JSON and runtime parameter JSON. CLI execution commands also accept `--force-recompute` and `--no-cache`. Original requests such as “不要读取缓存，重新分析” or “禁用缓存” are enforced locally even if the model omits the parameter. Defaults on child steps cannot override an inherited bypass. `force_continue` is unrelated. Cache files are preserved; bundled scientific resources are still input files. Inspect `cache_policy` in returned summaries and `04_parameters/cache_policy.json` in native analysis runs for the actual policy and bypass counters.
+
+All CLI execution commands accept --detail-mode auto|detailed|standard. Every MCP tool accepts detail_mode and user_request. Python callers can configure Gene2DiseaseHeadlessRunner(detail_mode="detailed"). User reporting intent takes priority over an invocation setting; omitting the new argument keeps existing behavior. Reports are linked in detailed_report_path, with independent detail_record_status, detail_record_errors and detail_step_count. build_detailed_report(task_dir=...) reconstructs saved evidence without recomputation. See detailed_record_usage.md for folder layout, factual parameter provenance, full statistical tables and examples.
