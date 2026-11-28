@@ -1,4 +1,4 @@
-"""Deterministic publication-style renderers exposed through the G2D Agent.
+"""Deterministic publication-style renderers exposed through the AMORA Agent.
 
 These renderers consume plot-ready audit tables.  They intentionally keep the
 statistics already recorded in those tables and only perform deterministic
@@ -22,7 +22,7 @@ import pandas as pd
 try:
     from scipy.cluster.hierarchy import dendrogram, linkage
     from scipy.stats import spearmanr
-except Exception:  # pragma: no cover - G2D distributions normally include scipy
+except Exception:  # pragma: no cover - AMORA distributions normally include scipy
     dendrogram = linkage = spearmanr = None
 
 
@@ -36,6 +36,7 @@ SPECIALIZED_PLOT_NAMES = (
     "nad_nadh_ratio_timecourse",
     "common_direction_metabolome_transcriptome_scatter",
     "common_direction_proteome_acetylome_scatter",
+    "common_direction_pathway_scatter",
     "ptmsea_enrichment_bubble_matrix",
     "multi_tissue_differential_gene_upset",
     "assay_tissue_differential_analyte_matrix",
@@ -142,7 +143,7 @@ def _plot_pathway_state_marker_matrix(primary: pd.DataFrame, secondary: pd.DataF
                 edgecolors=colors[group_name], linewidths=0.8,
                 zorder=3 + int(row.draw_order),
             )
-    axis.set_title(title or "G2D NODE BH", fontsize=10, pad=7)
+    axis.set_title(title or "AMORA NODE BH", fontsize=10, pad=7)
     axis.set_xticks(range(3), ["TRNSCRPT", "PROT", "ACETYL"], rotation=90)
     axis.set_yticks(range(len(pathways)), pathways)
     axis.tick_params(axis="x", colors="black", labelsize=8, pad=1)
@@ -247,7 +248,7 @@ def _plot_multiomics_state_trajectory(primary: pd.DataFrame, title: str | None) 
     axis.set_yticks([y[state] for state in _VISIBLE_STATES], [_STATE_LABELS[state] for state in _VISIBLE_STATES])
     axis.tick_params(axis="y", length=0, labelsize=8, pad=6)
     for spine in axis.spines.values(): spine.set_visible(False)
-    axis.set_title(title or "Top 5 graphical clustering results in liver — current G2D", fontsize=12, pad=20)
+    axis.set_title(title or "Top 5 graphical clustering results in liver — current AMORA", fontsize=12, pad=20)
     assay_handles = [Line2D([0], [0], color=color, lw=5, label=assay)
                      for assay, color in _ASSAY_COLORS.items() if assay in set(frame["ome"])]
     axis.text(1.02, 1.02, "Analytes", transform=axis.transAxes, fontsize=8, ha="left", va="bottom", clip_on=False)
@@ -354,7 +355,7 @@ def _plot_sirt3_sirt4_timecourse(primary: pd.DataFrame, title: str | None) -> pl
     axis.set_title(title or "Sirt3 and Sirt4 protein abundance time course", fontsize=11, pad=8)
     axis.tick_params(axis="both", labelsize=8); axis.grid(True, axis="y", color="#E8EDF3", linewidth=0.8)
     axis.legend(frameon=False, ncol=2, fontsize=7.5, loc="upper left")
-    axis.text(0.99, 0.02, "* p<0.05, ** p<0.01, *** p<0.001 (G2D DA p-value)",
+    axis.text(0.99, 0.02, "* p<0.05, ** p<0.01, *** p<0.001 (AMORA DA p-value)",
               transform=axis.transAxes, ha="right", va="bottom", fontsize=7, color="#555555")
     starred = table.loc[table["significance"].fillna("").astype(str).str.strip().ne("")]
     if not starred.empty:
@@ -409,6 +410,16 @@ def _plot_common_scatter(primary: pd.DataFrame, mode: str, title: str | None) ->
     table["NES_x"] = pd.to_numeric(table["NES_x"], errors="coerce")
     table["NES_y"] = pd.to_numeric(table["NES_y"], errors="coerce")
     table = table.dropna(subset=["NES_x", "NES_y"]).copy()
+    general_pair = mode == "pathway_pair"
+    if general_pair:
+        _require_columns(table, ["omics_x", "omics_y"], "Common-direction pathway table")
+        labels = []
+        for column in ("omics_x", "omics_y"):
+            values = table[column].dropna().astype(str).str.strip()
+            values = values.loc[values.ne("")].unique()
+            if len(values) != 1:
+                raise ValueError(f"{column} must identify exactly one omics layer.")
+            labels.append(values[0])
     direction = table.get("direction_pair", pd.Series("", index=table.index)).astype(str).str.casefold()
     table["display_direction"] = np.select(
         [direction.isin({"same_up", "common up", "common_up"}),
@@ -419,27 +430,38 @@ def _plot_common_scatter(primary: pd.DataFrame, mode: str, title: str | None) ->
     )
     common = table.loc[table["display_direction"].isin(["Common up", "Common down"])].copy()
     rho, pvalue = _spearman(common)
-    figure, axis = plt.subplots(figsize=(5.8, 5.5 if mode == "metabolome_transcriptome" else 5.0), dpi=180)
+    large_points = general_pair or mode == "metabolome_transcriptome"
+    figure, axis = plt.subplots(figsize=(5.8, 5.5 if large_points else 5.0), dpi=180)
     for label, color in (("Common up", "#D95F5F"), ("Common down", "#4F81BD")):
         subset = common.loc[common["display_direction"].eq(label)]
-        axis.scatter(subset["NES_x"], subset["NES_y"], s=54 if mode == "metabolome_transcriptome" else 36,
+        axis.scatter(subset["NES_x"], subset["NES_y"], s=54 if large_points else 36,
                      color=color, alpha=0.86, edgecolors="white", linewidths=0.65, label=label, zorder=3)
     axis.axhline(0, color="#9AA5B1", linewidth=0.8, linestyle="--", zorder=1)
     axis.axvline(0, color="#9AA5B1", linewidth=0.8, linestyle="--", zorder=1)
-    axis.plot([-2, 2], [-2, 2], color="#52616B", linewidth=1.0, linestyle=":", zorder=2)
+    # The general pair view keeps the historical range calculated from all input
+    # pairs, while displaying and correlating only the common-direction subset.
+    limit = max(1.0, float(table[["NES_x", "NES_y"]].abs().to_numpy().max())) if general_pair else 2.0
+    axis.plot([-limit, limit], [-limit, limit], color="#52616B", linewidth=1.0, linestyle=":", zorder=2)
     if mode == "proteome_acetylome" and len(common) >= 2 and common["NES_x"].nunique() > 1:
         slope, intercept = np.polyfit(common["NES_x"], common["NES_y"], 1)
         xx = np.array([-2.0, 2.0]); axis.plot(xx, intercept + slope * xx, color="#6F8190", linewidth=1.3, zorder=2)
-    axis.set_xlim(-2, 2); axis.set_ylim(-2, 2); axis.set_xticks(np.arange(-2, 2.1, 1)); axis.set_yticks(np.arange(-2, 2.1, 1))
+    if general_pair:
+        axis.set_xlim(-limit * 1.08, limit * 1.08); axis.set_ylim(-limit * 1.08, limit * 1.08)
+    else:
+        axis.set_xlim(-2, 2); axis.set_ylim(-2, 2); axis.set_xticks(np.arange(-2, 2.1, 1)); axis.set_yticks(np.arange(-2, 2.1, 1))
     axis.set_aspect("equal", adjustable="box")
-    if mode == "metabolome_transcriptome":
+    if general_pair:
+        axis.set_xlabel(f"Pathway NES - {labels[0]}", fontsize=10)
+        axis.set_ylabel(f"Pathway NES - {labels[1]}", fontsize=10)
+        default_title = f"Common-direction {labels[0]} vs {labels[1]} pathway scores"
+    elif mode == "metabolome_transcriptome":
         axis.set_xlabel("Pathway NES - metabolome", fontsize=10); axis.set_ylabel("Pathway NES - transcriptome", fontsize=10)
         default_title = "Common-direction metabolome vs transcriptome pathway scores"
     else:
         axis.set_xlabel("Pathway NES - proteome", fontsize=10); axis.set_ylabel("Pathway NES - acetylome", fontsize=10)
-        default_title = "G2D liver 8w | Proteome vs acetylome"
-    axis.set_title(title or default_title, fontsize=13 if mode == "metabolome_transcriptome" else 11,
-                   fontweight="bold" if mode == "metabolome_transcriptome" else "normal", pad=10)
+        default_title = "AMORA liver 8w | Proteome vs acetylome"
+    axis.set_title(title or default_title, fontsize=13 if large_points else 11,
+                   fontweight="bold" if large_points else "normal", pad=10)
     axis.grid(True, color="#E8EDF3", linewidth=0.75, zorder=0)
     summary_text = f"common-direction n={len(common)}"
     if np.isfinite(rho): summary_text += f"\nρ={rho:.2f}  p={pvalue:.2g}"
@@ -454,6 +476,11 @@ def _plot_common_scatter(primary: pd.DataFrame, mode: str, title: str | None) ->
         "common_down_n": int(common["display_direction"].eq("Common down").sum()),
         "spearman_rho": rho, "spearman_pvalue": pvalue,
     }])
+    if general_pair:
+        summary["input_n"] = len(table)
+        summary["excluded_n"] = len(table) - len(common)
+        summary["omics_x"], summary["omics_y"] = labels
+        summary["axis_min"], summary["axis_max"] = -limit * 1.08, limit * 1.08
     return _attach_tables(
         figure,
         **{
@@ -723,7 +750,7 @@ def plot_g2d_publication_figure(
     """Render one registered publication figure from plot-ready table(s)."""
     canonical = publication_plot_name(plot_name)
     if canonical is None:
-        raise ValueError(f"Unknown G2D publication plot type: {plot_name}")
+        raise ValueError(f"Unknown AMORA publication plot type: {plot_name}")
     if primary is None or not isinstance(primary, pd.DataFrame):
         raise ValueError("A pandas DataFrame is required as the primary publication-plot input.")
     if publication_secondary_label(canonical) and secondary is None:
@@ -738,6 +765,7 @@ def plot_g2d_publication_figure(
         if canonical == "nad_nadh_ratio_timecourse": return _plot_nad_nadh_ratio_timecourse(primary, title)
         if canonical == "common_direction_metabolome_transcriptome_scatter": return _plot_common_scatter(primary, "metabolome_transcriptome", title)
         if canonical == "common_direction_proteome_acetylome_scatter": return _plot_common_scatter(primary, "proteome_acetylome", title)
+        if canonical == "common_direction_pathway_scatter": return _plot_common_scatter(primary, "pathway_pair", title)
         if canonical == "multi_tissue_differential_gene_upset": return _plot_multi_tissue_differential_gene_upset(primary, title)
         if canonical == "assay_tissue_differential_analyte_matrix": return _plot_assay_tissue_differential_analyte_matrix(primary)
         if canonical == "ptmsea_enrichment_bubble_matrix": return _plot_ptmsea_enrichment_bubble_matrix(primary)

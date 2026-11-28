@@ -202,7 +202,7 @@ def fetch_pdc_sex_metadata(study_ids, endpoint="https://pdc.cancer.gov/graphql",
         request = urllib.request.Request(
             endpoint,
             data=json.dumps({"query": query}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "Gene2DiseaseTools/sex-heatmap"},
+            headers={"Content-Type": "application/json", "User-Agent": "AMORA/sex-heatmap"},
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:

@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping
 
+from .resource_versioning import resource_version_warning_text
+
 
 STEP_COMPLETED = "completed"
 STEP_FAILED = "failed"
@@ -129,10 +131,8 @@ def build_completion_summary(plan: Mapping[str, Any], results: Iterable[Mapping[
             status = str(value.get("status") or "warning").strip().lower()
             if status == "matched":
                 return
-            message = str(
-                value.get("notice")
-                or value.get("warning")
-                or value.get("message")
+            message = resource_version_warning_text(value) or str(
+                value.get("message")
                 or value.get("reason")
                 or ""
             ).strip()
@@ -398,8 +398,8 @@ def build_completion_summary(plan: Mapping[str, Any], results: Iterable[Mapping[
 
 def format_completion_report(completion: Mapping[str, Any]) -> str:
     lines = [
-        "Gene2DiseaseTools Agent Completion Report",
-        "===========================================",
+        "AMORA Agent Completion Report",
+        "=============================",
         "",
         f"Overall status: {completion.get('status', RUN_BLOCKED)}",
         f"Requested deliverables: {completion.get('requested_item_count', 0)}",

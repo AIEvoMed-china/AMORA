@@ -62,7 +62,7 @@ def pick_numeric_rank_column(data: pd.DataFrame, aliases: Sequence[str]) -> str 
 
 
 def read_identifier_mapping(mapping_file: str, target: str = "gene") -> dict[str, str]:
-    """Read a mixed G2D mapping table into a case-insensitive source map."""
+    """Read a mixed AMORA mapping table into a case-insensitive source map."""
     if not mapping_file or not os.path.isfile(mapping_file):
         return {}
     extension = os.path.splitext(mapping_file)[1].casefold()

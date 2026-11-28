@@ -64,7 +64,7 @@ def _source_digest(paths: Iterable[Path]) -> list[dict[str, Any]]:
 
 
 def _cache_root() -> Path:
-    root = Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast" / "differential_analysis_cache"
+    root = Path(tempfile.gettempdir()) / "AMORA" / "differential_analysis_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
 

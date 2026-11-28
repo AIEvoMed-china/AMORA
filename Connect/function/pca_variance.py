@@ -1,8 +1,8 @@
-"""PCA explained-variance helpers for Gene2DiseaseTools.
+"""PCA explained-variance helpers for AMORA.
 
 The functions here are intentionally small and dependency-light so they can be
 used by the GUI analysis workflow and by the constrained Agent task solver.
-They calculate PCA variance as a Gene2DiseaseTools-owned operation rather than
+They calculate PCA variance as a AMORA-owned operation rather than
 letting the Agent run ad hoc PCA code.
 """
 

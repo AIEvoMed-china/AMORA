@@ -51,7 +51,7 @@ If a white-listed tool can perform the requested software operation, plan that t
 
 Execution tools must delegate to the same application functions/workers used by the GUI pages wherever those functions exist. Do not plan a parallel algorithm with different defaults for an existing software feature.
 
-PCA boundaries: PCA Plot can display PC coordinate columns and variance columns from software-generated PCA plot tables such as `pca_plot_data.csv` or `raw_analysis_pca_scores.csv`. The Agent may read `PC1_variance_percent`/`PC2_variance_percent` from those files. When a task explicitly asks for PCA explained variance and no plot table exists, the Agent may use the built-in Gene2DiseaseTools PCA variance utility only; record the transform, denominator, and sample/feature counts. Do not compute PCA variance with any separate ad hoc PCA/SVD path.
+PCA boundaries: PCA Plot can display PC coordinate columns and variance columns from software-generated PCA plot tables such as `pca_plot_data.csv` or `raw_analysis_pca_scores.csv`. The Agent may read `PC1_variance_percent`/`PC2_variance_percent` from those files. When a task explicitly asks for PCA explained variance and no plot table exists, the Agent may use the built-in AMORA PCA variance utility only; record the transform, denominator, and sample/feature counts. Do not compute PCA variance with any separate ad hoc PCA/SVD path.
 
 Log-transform preflight: for PCA, p-value, fold-change, and other numeric tasks that mention log/log2/log10/transformed/pseudocount, first decide whether the wording describes the current input state or requests a new transform. Then inspect the data scale when files are available. Record value range, q95/q99, integer-like fraction, inferred log state, requested transform, resolved transform, and any wording/data conflict. Do not silently apply a second log transform to data that already looks log-transformed. If the task says the matrix is already log-transformed, use the stored values directly while recording whether the numeric profile agrees or conflicts.
 
@@ -72,7 +72,7 @@ This read-only layer extracts:
 - requested outputs such as tables, figures, annotations, reports, or short answers
 - missing information that may affect downstream analysis, such as sample grouping, expression scale, contrast direction, enrichment gene sets, or output format
 - constraints and assumptions
-- which existing Gene2DiseaseTools Agent tools are allowed next
+- which existing AMORA Agent tools are allowed next
 
 Args:
 
@@ -91,7 +91,7 @@ Args:
 }
 ```
 
-This tool reads bounded content previews so requirement understanding is based on the actual files rather than filenames alone. Table profiles include every Excel worksheet and every detected logical delimited-table block, plus useful-column and likely-table-role analysis. Source resolution can follow relative paths declared in JSON/TOML/INI/YAML-like manifests or instruction text, but it stays inside roots derived from user-selected inputs, never downloads remote references, and never reads answer-key contents. At this stage formats such as RDS/RData/HDF5/archives are identified as sources only; they are not deserialized or extracted. The tool must not calculate downstream statistics, generate figures, execute arbitrary code, or read answer keys. Analysis and plotting after this step must stay inside the Gene2DiseaseTools tool space.
+This tool reads bounded content previews so requirement understanding is based on the actual files rather than filenames alone. Table profiles include every Excel worksheet and every detected logical delimited-table block, plus useful-column and likely-table-role analysis. Source resolution can follow relative paths declared in JSON/TOML/INI/YAML-like manifests or instruction text, but it stays inside roots derived from user-selected inputs, never downloads remote references, and never reads answer-key contents. At this stage formats such as RDS/RData/HDF5/archives are identified as sources only; they are not deserialized or extracted. The tool must not calculate downstream statistics, generate figures, execute arbitrary code, or read answer keys. Analysis and plotting after this step must stay inside the AMORA tool space.
 
 `source_selection` preserves cardinality before tool planning. Requests containing all/every/each, a glob such as `*.txt`, several explicit filenames, first N files, a one-based range, or a list of one-based file positions create an enforced source set. Candidate positions use natural filename order (`file2` before `file10`). An exact count without identities selects the first N candidates and records that assumption. `source_resolution.selection_manifest` reports selected, missing, ambiguous, excluded, and out-of-range sources. Use `SELECTED_SOURCES` in subsequent file arguments when the selected set is narrower than the attachments. A run must not claim full completion unless every enforced source was consumed.
 
@@ -174,7 +174,7 @@ Args:
 }
 ```
 
-This tool does not run calculations, generate figures, modify files, execute code, or read answer keys. After it returns the task inventory, any selected analysis or plotting must use only Gene2DiseaseTools white-listed tools.
+This tool does not run calculations, generate figures, modify files, execute code, or read answer keys. After it returns the task inventory, any selected analysis or plotting must use only AMORA white-listed tools.
 
 ### solve_task_collection
 
@@ -216,7 +216,7 @@ If `answers_file` is omitted, the GUI executor uses the latest `task_answers.csv
 
 ### assess_task_feasibility
 
-Purpose: match the task question and available data files to existing Gene2DiseaseTools Agent tools. This is an assessment step only.
+Purpose: match the task question and available data files to existing AMORA Agent tools. This is an assessment step only.
 
 Args:
 
@@ -429,7 +429,7 @@ the R package apeglm; their pvalues/padj remain from the unshrunk Wald fit.
 The installer includes R, DESeq2, apeglm and their required dependency packages.
 Source-only execution needs an available R runtime with these packages. The
 optional `rscript_path` argument chooses an Rscript executable; otherwise the
-bridge checks `G2D_RSCRIPT`, `R_HOME`, PATH, then Windows R installation folders.
+bridge checks `AMORA_RSCRIPT`, `R_HOME`, PATH, then Windows R installation folders.
 Use standard `R_LIBS_USER`/`R_LIBS` for custom libraries. Missing R/packages or an
 R execution error fail explicitly. Package installation is never automatic.
 R package version, R version, executable, alpha and independent-filtering policy
@@ -544,7 +544,7 @@ step-point table is exported for the leading `curve_top_n` genes.
 
 Purpose: fit censoring-aware gene-wise Cox proportional-hazards models from a
 normalized gene-by-sample expression matrix and aligned clinical metadata. The
-entry point is the AI Assistant page; the executor calls the registered G2D Cox
+entry point is the AI Assistant page; the executor calls the registered AMORA Cox
 core and writes both results and a readable parameter/audit record.
 
 Single-cohort example:
@@ -1304,7 +1304,7 @@ Outputs are `pathway_crosstalk_gene_scores.csv`,
 `pathway_crosstalk_dataset_evidence.csv`,
 `pathway_crosstalk_pathway_summary.csv`, and parameter JSON/TXT; optional Excel
 contains the same four sheets. A prebuilt evidence table can be supplied instead
-when the user intentionally performs intermediate assembly outside G2D.
+when the user intentionally performs intermediate assembly outside AMORA.
 
 ### run_metabolite_msea
 

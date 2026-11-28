@@ -4,7 +4,7 @@ The Agent may still produce useful work when an exact historical database
 release is unavailable.  This module keeps that fallback explicit: requested
 versions are parsed into a stable contract, actual resource provenance is
 normalized, and every mismatch or unverifiable release produces a user-facing
-notice that asks for the requested file when exact reproduction is required.
+warning that asks for the requested file when exact reproduction is required.
 """
 
 from __future__ import annotations
@@ -207,7 +207,7 @@ def parse_resource_requirements(text: Any) -> List[Dict[str, Any]]:
                 "fallback_policy": "require_exact" if strict else "continue_with_warning",
                 "allow_fallback": not strict,
                 "strict": strict,
-                "requires_user_notice": True,
+                "requires_user_warning": True,
                 "language": "zh" if _has_cjk(source) else "en",
             })
     return requirements
@@ -234,7 +234,8 @@ def merge_resource_requirements(*groups: Any) -> List[Dict[str, Any]]:
             normalized.setdefault("fallback_policy", "continue_with_warning")
             normalized.setdefault("allow_fallback", normalized["fallback_policy"] != "require_exact")
             normalized.setdefault("strict", not bool(normalized["allow_fallback"]))
-            normalized.setdefault("requires_user_notice", True)
+            legacy_requires_warning = normalized.pop("requires_user_notice", True)
+            normalized.setdefault("requires_user_warning", legacy_requires_warning)
             key = (
                 normalized["resource"].casefold(),
                 normalized["requested_version"].casefold(),
@@ -575,16 +576,16 @@ def audit_resource_requirement(
         actual_description_en = f"{actual_name_en} {actual_display_en}"
 
     if status == "matched":
-        notice_zh = f"已核实本次使用的 {requested_resource} 版本与用户指定版本 {requested_version} 一致。"
-        notice_en = f"The {requested_resource} resource used in this run matches requested version {requested_version}."
+        warning_zh = f"已核实本次使用的 {requested_resource} 版本与用户指定版本 {requested_version} 一致。"
+        warning_en = f"The {requested_resource} resource used in this run matches requested version {requested_version}."
         next_zh = "无需额外操作。"
         next_en = "No additional action is required."
     elif status == "version_unverified":
-        notice_zh = (
+        warning_zh = (
             f"无法核实本次实际使用的 {requested_resource} 文件是否为用户指定的 {requested_version} 版本；"
             f"实际来源为 {actual_description_zh}。版本变化可能影响注释、通路成员或排序结果。"
         )
-        notice_en = (
+        warning_en = (
             f"The Agent could not verify that the {requested_resource} file used for this result is the requested "
             f"version {requested_version}; the actual source was {actual_description_en}. Version differences may change "
             "annotations, pathway membership, or rankings."
@@ -592,11 +593,11 @@ def audit_resource_requirement(
         next_zh = f"如需严格按 {requested_resource} {requested_version} 版本复现，请上传对应版本的资源文件（例如 GMT/注释文件）后重跑。"
         next_en = f"For strict {requested_resource} {requested_version} reproduction, upload that release's resource file (for example GMT/annotation data) and rerun."
     else:
-        notice_zh = (
+        warning_zh = (
             f"本次结果并非由用户指定的 {requested_resource} {requested_version} 版本文件得出；"
             f"实际使用的是 {actual_description_zh}。版本变化可能影响注释、通路成员或排序结果。"
         )
-        notice_en = (
+        warning_en = (
             f"This result was not produced from the requested {requested_resource} {requested_version} file; "
             f"the actual source was {actual_description_en}. Version differences may change annotations, pathway "
             "membership, or rankings."
@@ -617,13 +618,13 @@ def audit_resource_requirement(
         "fallback_policy": str(requirement.get("fallback_policy") or "continue_with_warning"),
         "allow_fallback": bool(requirement.get("allow_fallback", True)),
         "strict": bool(requirement.get("strict", False)),
-        "notice": notice_zh if zh else notice_en,
-        "notice_zh": notice_zh,
-        "notice_en": notice_en,
+        "warning": warning_zh if zh else warning_en,
+        "warning_zh": warning_zh,
+        "warning_en": warning_en,
         "next_action": next_zh if zh else next_en,
         "next_action_zh": next_zh,
         "next_action_en": next_en,
-        "requires_user_notice": status != "matched",
+        "requires_user_warning": status != "matched",
     }
 
 
@@ -705,43 +706,64 @@ def resource_requirements_from_tool_args(tool: Any, args: Optional[Mapping[str, 
         "fallback_policy": "continue_with_warning" if allow else "require_exact",
         "allow_fallback": allow,
         "strict": not allow,
-        "requires_user_notice": True,
+        "requires_user_warning": True,
     }])
 
 
-def resource_version_warning_notices(audits: Any, *, language: str = "") -> List[str]:
-    notices: List[str] = []
+def resource_version_warning_text(audit: Mapping[str, Any], *, language: str = "") -> str:
+    """Get localized audit text, including details from saved older audits."""
+    suffixes = {
+        "zh": ("_zh", "", "_en"),
+        "en": ("_en", "", "_zh"),
+    }.get(language, ("", "_en", "_zh"))
+    for suffix in suffixes:
+        for key in (f"warning{suffix}", f"notice{suffix}"):
+            text = str(audit.get(key) or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def resource_version_warnings(audits: Any, *, language: str = "") -> List[str]:
+    warnings: List[str] = []
     seen = set()
+    language = "zh" if language == "zh" else "en"
     for audit in audits or []:
         if not isinstance(audit, Mapping) or audit.get("status") == "matched":
             continue
+        warning = resource_version_warning_text(audit, language=language)
         if language == "zh":
-            notice_value = audit.get("notice_zh") or audit.get("notice") or audit.get("notice_en")
             next_value = audit.get("next_action_zh") or audit.get("next_action") or audit.get("next_action_en")
         else:
-            notice_value = audit.get("notice_en") or audit.get("notice") or audit.get("notice_zh")
             next_value = audit.get("next_action_en") or audit.get("next_action") or audit.get("next_action_zh")
-        notice = str(notice_value or "").strip()
         next_action = str(next_value or "").strip()
-        combined = f"{notice} {next_action}".strip()
+        combined = f"{warning} {next_action}".strip()
         key = combined.casefold()
         if combined and key not in seen:
-            notices.append(combined)
+            warnings.append(combined)
             seen.add(key)
-    return notices
+    return warnings
 
 
 def format_resource_version_audit_report(audits: Any) -> str:
     rows = [dict(item) for item in audits or [] if isinstance(item, Mapping)]
     lines = [
-        "Gene2DiseaseTools Resource Version Audit",
-        "===========================================",
+        "AMORA Resource Version Audit",
+        "============================",
         "",
     ]
     if not rows:
         lines.append("No versioned resource requirement was audited.")
         return "\n".join(lines).rstrip() + "\n"
     for index, audit in enumerate(rows, 1):
+        matched = audit.get("status") == "matched"
+        label_en = "Version confirmation" if matched else "Warning"
+        label_zh = "版本确认" if matched else "中文警告"
+        text_en = resource_version_warning_text(audit, language="en")
+        text_zh = (
+            resource_version_warning_text(audit, language="zh")
+            if audit.get("warning_zh") or audit.get("notice_zh") else ""
+        )
         lines.extend([
             f"{index}. {audit.get('resource', '')} {audit.get('requested_version', '')}",
             f"   Status: {audit.get('status', '')}",
@@ -749,8 +771,8 @@ def format_resource_version_audit_report(audits: Any) -> str:
             f"   Actual version: {audit.get('actual_version', '') or 'unverified'}",
             f"   Source: {audit.get('source_label', '')}",
             f"   Resource file: {audit.get('resource_file', '')}",
-            f"   Notice: {audit.get('notice_en') or audit.get('notice', '')}",
-            f"   中文提示: {audit.get('notice_zh', '')}",
+            f"   {label_en}: {text_en}",
+            f"   {label_zh}: {text_zh}",
             f"   Next action: {audit.get('next_action_en') or audit.get('next_action', '')}",
             "",
         ])

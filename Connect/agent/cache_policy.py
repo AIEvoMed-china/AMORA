@@ -17,8 +17,8 @@ import sys
 sys.modules.setdefault('Connect.agent.cache_policy', sys.modules[__name__])
 sys.modules.setdefault('agent.cache_policy', sys.modules[__name__])
 
-_POLICY = ContextVar('g2d_cache_policy', default=None)
-_AUDIT = ContextVar('g2d_cache_audit', default=None)
+_POLICY = ContextVar('amora_cache_policy', default=None)
+_AUDIT = ContextVar('amora_cache_audit', default=None)
 
 
 def _bool(value, name):

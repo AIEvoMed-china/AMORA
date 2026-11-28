@@ -1,6 +1,6 @@
 """Predictive empirical-Bayes log-fold-change shrinkage for limma-style fits.
 
-The normalized-data path in G2D is a Python limma-style implementation rather
+The normalized-data path in AMORA is a Python limma-style implementation rather
 than an R ``MArrayLM`` object.  This module implements the default ``predFCm``
 idea for that path: estimate one zero-centred Gaussian prior variance for the
 feature effects, then return their posterior means.  The feature-specific
@@ -74,7 +74,7 @@ def apply_limma_predfcm_shrinkage(
     With ``V_g`` equal to the moderated coefficient variance, the method uses
     ``tau^2 = max(mean(beta_g^2 - V_g), variance_floor)`` and returns
     ``beta_g * tau^2 / (tau^2 + V_g)``.  This is the ``var.indep.of.fc=TRUE``,
-    ``all.de=TRUE`` predFCm-style branch, generalized to G2D's feature-specific
+    ``all.de=TRUE`` predFCm-style branch, generalized to AMORA's feature-specific
     design precision after finite-observation filtering.
 
     If too few finite, estimable features remain to estimate the effect prior,

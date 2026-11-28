@@ -21,8 +21,8 @@ from collections import OrderedDict
 # which may surface as resource_tracker FileNotFoundError warnings or crashes.
 def _choose_joblib_temp_dir():
     candidates = [
-        os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'Gene2DiseaseTools', 'joblib_tmp'),
-        os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools_joblib_tmp'),
+        os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'AMORA', 'joblib_tmp'),
+        os.path.join(tempfile.gettempdir(), 'AMORA_joblib_tmp'),
     ]
     for candidate in candidates:
         try:
@@ -347,7 +347,7 @@ def GetPValue(data, conditions=None, contrast=None, batch_info=None,
         pydeseq2（默认）或 r。r 通过 Rscript 调用 Bioconductor DESeq2，
         保留原生独立过滤后的 BH/BY padj，目前仅支持未收缩 Wald 结果。
     rscript_path : str, optional
-        Rscript 可执行文件；省略时按 G2D_RSCRIPT、R_HOME、PATH 自动查找。
+        Rscript 可执行文件；省略时按 AMORA_RSCRIPT、R_HOME、PATH 自动查找。
     deseq2_alpha : float, optional
         R DESeq2 独立过滤使用的 alpha，默认 0.05。
     """

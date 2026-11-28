@@ -163,7 +163,7 @@ def run_r_voom(counts, design, coefficient, *, normalization='TMM',
         'Install R and BiocManager::install(c("limma", "edgeR"))'))
     gene_ids = [f'g{i}' for i in range(len(counts))]
     sample_ids = [f's{i}' for i in range(len(counts.columns))]
-    with tempfile.TemporaryDirectory(prefix='g2d_voom_') as folder:
+    with tempfile.TemporaryDirectory(prefix='amora_voom_') as folder:
         work = Path(folder)
         pd.DataFrame(numeric, index=gene_ids, columns=sample_ids).to_csv(work / 'counts.csv', index_label='feature')
         pd.DataFrame(matrix, index=sample_ids, columns=[f'x{i}' for i in range(matrix.shape[1])]).to_csv(

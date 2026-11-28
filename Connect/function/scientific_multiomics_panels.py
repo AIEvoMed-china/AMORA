@@ -1644,7 +1644,7 @@ def _short(value, width=35):
 
 
 def _panel_label(axis, chart_name, show_panel_label):
-    # Standalone G2D chart modules do not expose paper panel numbering.
+    # Standalone AMORA chart modules do not expose paper panel numbering.
     return None
 
 

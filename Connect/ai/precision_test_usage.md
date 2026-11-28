@@ -1,14 +1,14 @@
-# G2D 精度提速测试版
+# AMORA 精度提速测试版
 
 2026-10-19 后续版本在最新版 R 修复版基础上，将 Agent 默认优先引擎切回 PyDESeq2，沿用下面的 Python 精度实现。内置 R、DESeq2、apeglm 及其依赖继续保留，用户明确指定 R DESeq2 时调用 R 原生流程，不经过这层 Python 数值复核。详细任务记录、完整来源发现及此前修复继续保留。本次切换默认引擎不代表前次审查发现的 Python 边界验收、缓存等问题已经修复。
 
-这是独立测试副本，默认安装在 `%LOCALAPPDATA%/Programs/Gene2DiseaseTools_PrecisionFast`，快捷方式与窗口标注 Precision Test / 精度测试版。
+AMORA 默认安装在 `%LOCALAPPDATA%/Programs/AMORA`，快捷方式和窗口均显示 AMORA。
 
 先验方差仍由各模型的数据估计，未固定为全局常数。离散度主优化异常或未达到梯度验收条件时，测试版用60位小数精度复核同一个负二项、Cox-Reid和先验目标；必要时进行有界的驻点搜索。它不会改用无先验目标。
 
 Wald检验、BH校正、独立过滤候选选择、题目阈值与既有收缩方法保持原定义。这是数值实现测试，不宣称与R DESeq2、apeglm、clusterProfiler完全相同，也不承诺全部参数达到60位可靠精度。
 
-测试版使用独立的模型/任务缓存，不读取原版的历史拟合。每个模型的记录保存在 `%LOCALAPPDATA%/Gene2DiseaseTools_PrecisionFast/precision_logs/时间_标识/`：
+测试版使用独立的模型/任务缓存，不读取原版的历史拟合。每个模型的记录保存在 `%LOCALAPPDATA%/AMORA/precision_logs/时间_标识/`：
 
 - `precision_summary.json`：先验方差、算法版本、数值环境、复核数量。
 - `dispersion_solver_diagnostics.csv.gz`：逐基因主优化状态、原始候选离散度、是否高精度复核、最终离散度及梯度验收。

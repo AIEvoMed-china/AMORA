@@ -61,6 +61,7 @@ Connect/sql/gene2gene.txt
 
 # Local scratch scripts and generated manuscripts/reports
 _*.py
+!scripts/__init__.py
 _*.txt
 check_*.py
 chk*.py
@@ -109,7 +110,6 @@ Connect/sql/*.r
 Connect/sql/*.R
 Connect/sql/*.csv
 Connect/sql/*.pdf
-Connect/sql/hsa00001.json
 Connect/sql/extracted_pathway_genes.txt
 Connect/sql/go_section.txt
 Connect/sql/pathway_sample*.txt
@@ -121,3 +121,22 @@ Connect/function/convert_gene_ids.py
 Connect/function/txthandle.py
 PACKAGING_INNO_GUIDE.md
 THIRD_PARTY_DEPENDENCIES.md
+
+# Release checks and development tests are not part of the public runtime set.
+Connect/**/*_tests.py
+Connect/**/*_smoke.py
+Connect/agent/release_self_check.py
+Connect/agent/detailed_acceptance.py
+Connect/resources/precision_test/
+
+# Full runtime bundles and private release working directories.
+release_build_*/
+release_audit_*/
+releases/
+tmp/
+Connect/resources/r-runtime/
+Connect/resources/go/
+
+# Local AI credentials and conversation history.
+ai_assistant_config.json
+ai_conversations.json

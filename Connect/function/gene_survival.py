@@ -1,4 +1,4 @@
-"""Gene-wise overall-survival analysis used by Gene2DiseaseTools.
+"""Gene-wise overall-survival analysis used by AMORA.
 
 The module intentionally has no optional survival-library dependency.  It
 implements the standard two-sample log-rank score test and Kaplan-Meier product

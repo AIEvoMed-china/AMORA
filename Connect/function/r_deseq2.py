@@ -48,7 +48,7 @@ def requests_r_deseq2(question):
 
 
 def _bundled_r_home():
-    override = os.environ.get('G2D_BUNDLED_R_HOME')
+    override = os.environ.get('AMORA_BUNDLED_R_HOME') or os.environ.get('G2D_BUNDLED_R_HOME')
     if override:
         return Path(override).resolve()
     try:
@@ -61,11 +61,11 @@ def _bundled_r_home():
 
 def resolve_rscript(path=None, *, requirement='R DESeq2 requires Rscript and the R package DESeq2. Install R and BiocManager::install("DESeq2")'):
     """Explicit override, bundled R, R_HOME, PATH, then Windows installations."""
-    explicit = path or os.environ.get('G2D_RSCRIPT')
+    explicit = path or os.environ.get('AMORA_RSCRIPT') or os.environ.get('G2D_RSCRIPT')
     if explicit:
         resolved = shutil.which(str(explicit))
         if not resolved:
-            raise RuntimeError(f'Rscript was not found at {explicit!r}. Set G2D_RSCRIPT to Rscript.exe.')
+            raise RuntimeError(f'Rscript was not found at {explicit!r}. Set AMORA_RSCRIPT to Rscript.exe.')
         return str(Path(resolved).resolve())
     candidates = []
     bundled = _bundled_r_home()
@@ -83,7 +83,7 @@ def resolve_rscript(path=None, *, requirement='R DESeq2 requires Rscript and the
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())
-    raise RuntimeError(requirement + ', or set G2D_RSCRIPT to Rscript.exe.')
+    raise RuntimeError(requirement + ', or set AMORA_RSCRIPT to Rscript.exe.')
 
 
 def _run_r(executable, args, timeout, *, label='R DESeq2'):
@@ -133,7 +133,7 @@ fit_with_capacity <- function(dds) {
       }
       if (!grepl("out of vertex space", conditionMessage(fitted), ignore.case=TRUE)) stop(fitted)
       audit$errors <- c(audit$errors, conditionMessage(fitted))
-      message("G2D: locfit vertex capacity exhausted at maxk=", capacity,
+      message("AMORA: locfit vertex capacity exhausted at maxk=", capacity,
               "; retrying the native local fit with more vertex space.")
       next_capacity <- as.double(capacity) * 10
       if (next_capacity > .Machine$integer.max) {
@@ -172,7 +172,7 @@ args <- commandArgs(trailingOnly=TRUE)
 work <- args[1]
 if (.Platform$OS.type == "windows") suppressWarnings(try(Sys.setlocale("LC_CTYPE", ".UTF-8"), silent=TRUE))
 if (!requireNamespace("DESeq2", quietly=TRUE)) {
-  stop('The R package DESeq2 is missing in this R installation. Run install.packages("BiocManager"); BiocManager::install("DESeq2") in R. Set R_LIBS_USER for a custom library, or G2D_RSCRIPT for another R installation.')
+  stop('The R package DESeq2 is missing in this R installation. Run install.packages("BiocManager"); BiocManager::install("DESeq2") in R. Set R_LIBS_USER for a custom library, or AMORA_RSCRIPT for another R installation.')
 }
 suppressPackageStartupMessages(library(DESeq2))
 options(warn=1)
@@ -288,7 +288,7 @@ def run_r_deseq2(counts, metadata, design, contrast, *, p_adjust_method='BH',
            executable, os.environ.get('R_LIBS_USER'), os.environ.get('R_LIBS'))
     with _FIT_LOCK:
         cached = _FIT_CACHE.get(key) if cache_key and cache_reads_allowed("r_deseq_fit") else None
-        folder = cached or tempfile.TemporaryDirectory(prefix='g2d_r_deseq2_')
+        folder = cached or tempfile.TemporaryDirectory(prefix='amora_r_deseq2_')
         if cached:
             _FIT_CACHE.move_to_end(key)
         retained_in_cache = bool(cached)

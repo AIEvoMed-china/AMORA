@@ -22,11 +22,13 @@
     "typical_source": "Data Matrix Analysis Visualization_Plotting/Expression_QC/Volcano_Plot/volcano_plot_data.csv or p-value result export"
   },
   "Heatmap": {
-    "purpose": "Show expression matrix values after normalization or filtering.",
+    "purpose": "Show row-wise Z-scores across selected samples, with feature selection and clustering.",
     "required_structure": "First column is gene name or gene ID; remaining columns are numeric sample expression values.",
-    "optional_inputs": ["p-value result file for top-N differential gene filtering", "group config file", "Data Matrix Analysis Visualization_Plotting/Expression_QC/Heatmap/heatmap_matrix.csv", "Data Matrix Analysis Visualization_Plotting/Expression_QC/Volcano_Plot/volcano_plot_data.csv"],
+    "optional_inputs": ["group config file"],
+    "accepted_inputs": ["Feature-by-sample expression matrix", "Agent differential result table retaining sample expression columns and differential statistics"],
     "common_settings": ["display method", "specific genes", "top N differential genes", "row clustering", "column clustering", "within-group/all-sample column clustering", "group configuration", "color scale", "Z-score range"],
-    "typical_source": "Raw expression matrix or Data Matrix Analysis Visualization_Plotting/Expression_QC/Heatmap/heatmap_matrix.csv"
+    "typical_source": "Raw expression matrix or Data Matrix Analysis Visualization_Plotting/Expression_QC/Heatmap/heatmap_matrix.csv",
+    "notes": "The single-data GUI computes Top N rankings from the loaded matrix and the selected two sample groups. Its Log2FC rank uses the group-mean difference on the input scale. Its pvalue and padj ranks use Welch-test p-values and BH correction. Z-score Range controls color limits for row-wise Z-scores. The Agent can also use a differential result table that retains sample expression columns, applying that table's differential statistics to feature selection before rendering the sample matrix."
   },
   "PCA Plot": {
     "purpose": "Show sample-level principal component coordinates for group separation, outlier, and batch-structure review.",
@@ -47,20 +49,20 @@
   "Multi-Omics Evidence Heatmap": {
     "purpose": "Summarize candidate-level evidence across transcriptome, proteome, metabolome, or mapped target layers in one matrix.",
     "accepted_inputs": ["AI multiomics_evidence_matrix.csv", "AI multiomics_pathway_evidence_matrix.csv"],
-    "required_columns": "Feature mode: representative_feature or feature_key plus per-layer *_log2fc columns. Pathway mode: mechanism_name or mechanism_id plus per-layer *_mean_log2fc columns; *_evidence_score remains available as an explicit non-directional mode.",
+    "required_columns": "Provide a feature identifier such as representative_feature or feature_key and per-layer *_log2fc or *_evidence_score columns. For pathway mode, provide mechanism_name or mechanism_id and per-layer *_NES, *_mean_log2fc, or *_evidence_score columns.",
     "optional_columns": ["*_significant", "*_candidate", "candidate_omics_count", "significant_omics_count", "priority_class", "direction_consistency", "combined_rank_score"],
     "common_settings": ["feature_col", "label_col", "top_n", "show_values", "cluster_rows", "value_suffix", "title_fontsize", "label_fontsize", "tick_fontsize"],
     "typical_source": "AI multiomics_evidence_matrix.csv or multiomics_pathway_evidence_matrix.csv from integrate_multiomics_results",
-    "notes": "Feature mode uses per-feature log2FC. Pathway mode defaults to the mean log2FC of unique mapped candidates within each omics layer, with red positive, blue negative, and white zero. Explicit value_suffix=_evidence_score displays the retained 0-100 evidence percentiles instead; those percentiles are not log2FC or enrichment FDR."
+    "notes": "The GUI maps feature and label columns and detects the value family automatically. With mechanism_id or mechanism_name present, detection prefers *_NES, then *_mean_log2fc, then *_evidence_score. Feature tables prefer *_log2fc, then *_evidence_score. Renderer or Agent calls can select a supported family explicitly with value_suffix, including _NES, _mean_log2fc, _log2fc, or _evidence_score. Read the color-scale title to identify the displayed measure. NES and log2FC have signed directions. Evidence scores describe evidence strength, and percentile evidence scores describe relative evidence rankings."
   },
   "Multi-Omics Priority Plot": {
     "purpose": "Rank integrated multi-omics candidates by cross-omics support, significant support, score, priority class, and direction consistency.",
     "accepted_inputs": ["AI multiomics_integrated_candidates.csv", "AI multiomics_pathway_priority.csv"],
-    "required_columns": "Feature mode: representative_feature or feature_key plus combined_rank_score. Pathway mode: mechanism_name or representative_feature plus mechanism_score/combined_rank_score and omics support counts.",
-    "optional_columns": ["candidate_omics_count", "significant_omics_count", "priority_class", "direction_consistency", "max_abs_log2fc", "mean_abs_log2fc", "best_padj"],
+    "required_columns": "Provide a candidate or pathway identifier such as representative_feature, feature_key, mechanism_name, or mechanism_id. The renderer can derive a score when a score column is absent.",
+    "optional_columns": ["candidate_priority_score", "combined_rank_score", "mechanism_score", "candidate_omics_count", "significant_omics_count", "priority_class", "direction_consistency", "max_abs_log2fc", "mean_abs_log2fc", "best_padj"],
     "common_settings": ["feature_col", "score_col", "candidate_count_col", "significant_count_col", "priority_col", "direction_col", "top_n", "sort_by", "color_by", "show_counts", "show_score_labels"],
     "typical_source": "AI multiomics_integrated_candidates.csv or multiomics_pathway_priority.csv from integrate_multiomics_results",
-    "notes": "Feature mode ranks candidates. Pathway mode ranks one row per mechanism; bubble size is supporting omics count, ring width is significant-layer count, and O/S labels show omics/significant-layer support."
+    "notes": "Feature tables rank primarily by the selected score. Tables containing mechanism_id or mechanism_name rank first by detected candidate support counts, then significant support counts, then the selected score. Top N is applied after ranking. Automatic score detection can also use mean_abs_log2fc or max_abs_log2fc. If no recognized score source is present, an auxiliary score is derived from candidate support and significant support, weighted by 100 and 25 respectively. The GUI maps score and count columns. Renderer or Agent calls can also supply sort_by as the score-level sorting field while retaining pathway support-count precedence. In pathway mode, bubble size shows supporting omics count, ring width shows significant-layer count, and O/S labels show omics/significant-layer support."
   },
   "Network Chart": {
     "purpose": "Visualize gene-disease associations as a network.",
@@ -109,9 +111,11 @@
   "Bubble Plot": {
     "purpose": "Visualize pathway enrichment results with bubble size and significance color.",
     "required_columns": ["Term", "NES", "FDR"],
-    "optional_columns": ["pval", "gene_count", "Genes"],
+    "accepted_aliases": {"FDR": ["FDR q-val", "FDR", "fdr", "FDR q-value"]},
+    "optional_columns": ["pval", "Genes", "Lead_genes", "genes", "lead_genes"],
     "common_settings": ["target pathway name filter", "contains or exact pathway matching", "top N", "NES threshold", "FDR threshold", "up/down colors", "p-value color scale", "bubble size", "title", "grid lines"],
-    "typical_source": "Gene Set Enrichment plotting data export"
+    "typical_source": "Gene Set Enrichment plotting data export",
+    "notes": "Bubble size counts members in the first available column among Genes, Lead_genes, genes, and lead_genes, in that order. Cells contain member lists, commonly separated by semicolons. With no recognized member-list column, the size legend uses zero counts. Sizes use discrete count levels or ranges shown in the legend. With the pathway-name filter empty, FDR and absolute NES cutoffs are applied before Top N. By default, an explicit pathway-name filter keeps all matching terms, including those below the cutoffs, and Top N leaves those matches intact. Assess significance using the original FDR. Renderer or Agent calls can set include_nonsignificant_targets=false to apply the cutoffs to named targets."
   },
   "Pathway Chart": {
     "purpose": "Show pathway gene counts or pathway categories.",
@@ -165,25 +169,29 @@
     "purpose": "Show category proportions from a table.",
     "accepted_inputs": ["CSV", "Excel", "TSV"],
     "common_settings": ["category column", "value column", "colors", "title", "label font"],
-    "typical_source": "User-provided summary table or exported analysis table"
+    "typical_source": "User-provided summary table or exported analysis table",
+    "notes": "The GUI detects category or group for labels and value or count for values, including capitalized aliases. It falls back to the first and second columns. Prepare one nonnegative value per category with at least one positive value. Percentages use the sum of the supplied values."
   },
   "Line Chart": {
     "purpose": "Show trends across x/y values with optional grouping.",
     "accepted_inputs": ["CSV", "Excel", "TSV"],
     "common_settings": ["x column", "y column", "group column", "line colors", "markers", "title", "axis labels"],
-    "typical_source": "User-provided summary table, Data Matrix Analysis PCA_Plot/pca_sample_qc.csv, or General/group_summary_for_bar_line_plots.csv"
+    "typical_source": "User-provided summary table, Data Matrix Analysis PCA_Plot/pca_sample_qc.csv, or General/group_summary_for_bar_line_plots.csv",
+    "notes": "The single-data GUI uses the first column for x and the second for numeric values, then sorts by x. Prepare summaries and a sortable x variable before loading. In GUI multi-group mode, load each series as a separate input and set its name and color. Renderer calls can supply x_col, y_col, and group_col explicitly."
   },
   "Bar Chart": {
     "purpose": "Compare numeric values across categories.",
     "accepted_inputs": ["CSV", "Excel", "TSV"],
     "common_settings": ["x column", "y column", "group column", "orientation", "bar colors", "title", "axis labels"],
-    "typical_source": "User-provided summary table, Data Matrix Analysis PCA_Plot/pca_sample_qc.csv, General/group_summary_for_bar_line_plots.csv, or exported analysis table"
+    "typical_source": "User-provided summary table, Data Matrix Analysis PCA_Plot/pca_sample_qc.csv, General/group_summary_for_bar_line_plots.csv, or exported analysis table",
+    "notes": "The single-data GUI uses the first column for category and the second for numeric values. Prepare one intended value per category before loading. In GUI multi-group mode, load each series separately and check category alignment. Renderer calls can supply x_col, y_col, and group_col explicitly. The GUI offers orientation, colors, value labels, grid, widths, and fonts."
   },
   "Figure Composer": {
     "purpose": "Combine multiple saved figures into a composed panel figure.",
-    "accepted_inputs": ["PNG files", "PDF files"],
+    "accepted_inputs": ["MPLFIG files", "PDF files", "PNG files", "JPG/JPEG files", "Current plot", "Cached figures"],
     "common_settings": ["rows", "columns", "panel labels", "panel titles", "figure title", "footer note", "spacing", "grid helpers", "panel borders", "snap to grid", "fit to canvas"],
-    "typical_source": "Saved charts from Scientific Visualization"
+    "typical_source": "Saved charts from Scientific Visualization",
+    "notes": "Application-saved .mplfig files contain native Matplotlib objects. Keep a PDF with its .mplfig companion in the same folder and with the same filename stem so import can associate them automatically. Release Group can use the companion to expose native components. Raster images retain their pixel resolution."
   }
 }
 

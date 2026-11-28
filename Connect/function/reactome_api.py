@@ -21,7 +21,7 @@ from urllib3.util.retry import Retry
 CONTENT_SERVICE_URL = "https://reactome.org/ContentService"
 ANALYSIS_SERVICE_URL = "https://reactome.org/AnalysisService"
 DEFAULT_TIMEOUT_SECONDS = 30.0
-DEFAULT_USER_AGENT = "Gene2DiseaseTools/ReactomeAPI"
+DEFAULT_USER_AGENT = "AMORA/ReactomeAPI"
 
 
 class ReactomeAPIError(RuntimeError):

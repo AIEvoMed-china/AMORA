@@ -1,0 +1,411 @@
+from html import escape
+
+
+CHART_GUIDE_LABELS = {"zh": "各绘图模块详解", "en": "Guide to each plot module"}
+
+
+def _expression_charts(file_name):
+    volcano = file_name("volcano_plot_data.csv")
+    matrix = file_name("heatmap_matrix.csv")
+    groups = file_name("heatmap_group_config.csv")
+    pca = file_name("pca_plot_data.csv")
+    box = file_name("box_plot_matrix.csv")
+    box_groups = file_name("box_plot_group_config.csv")
+    violin = file_name("violin_plot_matrix.csv")
+    violin_groups = file_name("violin_plot_group_config.csv")
+    return (
+        ("Volcano Plot",
+         ("同时展示差异效应的大小、方向和显著性，便于定位需要复查的特征。",
+          "Shows effect size, direction, and significance together so that features of interest can be reviewed."),
+         (f"加载差异结果或 {volcano}。需要特征标识、log2FC 和用于绘图的原始或校正 p 值。基因名可用作点标签。",
+          f"Load a differential result or {volcano}. Supply a feature identifier, log2FC, and the raw or adjusted p value to plot. Gene names can serve as point labels."),
+         ("逐行加载数据并核对列。选择显著性指标、p 值和绝对 log2FC 阈值，再选全部、重点特征或 Top N 的显示方式。按需要配置上下调颜色、标签和零值处理。",
+          "Load the input and map its columns. Choose the significance metric and cutoffs for p value and absolute log2FC. Set the display scope, highlighted features, colors, labels, and treatment of zero values."),
+         ("横轴是带符号的 log2FC，方向由实验组相对对照组决定。纵轴为所选 p 值的负对数。若分区与预期不同，回查对比方向、显著性列和阈值。",
+          "Read the signed log2FC on x and the negative logarithm of the selected p value on y. If the groups of points differ from expectations, check contrast orientation, the significance column, and both cutoffs.")),
+        ("Heatmap",
+         ("以颜色展示多个特征在各样本中的数值模式，可配合分组注释和聚类阅读。",
+          "Displays feature-by-sample patterns, with optional group annotations and clustering."),
+         (f"加载特征×样本数值矩阵或 {matrix}，首列为特征 ID。需要分组配置时加载对应的 {groups}，并核对样本名与矩阵列一致。",
+          f"Load a numeric feature-by-sample matrix or {matrix}, with feature IDs in the first column. Load the matching {groups} when needed and match sample names to matrix columns."),
+         ("选择两组样本和全部、指定特征或 Top N 显示方式。单数据模式的 Top N 按当前矩阵和两组样本计算排名，Log2FC 排名使用输入尺度上的组均值差，pvalue 与 padj 排名分别使用 Welch 检验 p 值及其 BH 校正值。再设置 Z-score Range 和行列聚类，列聚类可选组内或全样本处理。",
+          "Select the two sample groups and show all, selected, or top features. In single-data mode, Top N is ranked from the current matrix and groups. Log2FC ranking uses the group-mean difference on the input scale, while pvalue and padj use Welch-test p-values and their BH-adjusted values. Then set Z-score Range and row or column clustering, choosing within-group or all-sample column clustering as needed."),
+         ("颜色显示所选样本范围内逐行计算的 Z-score，色标正负表示相对该行均值的高低。Z-score Range 控制颜色范围。聚类重排行列，分组条或特征缺失时先核对样本分配和特征 ID。",
+          "Colors show row-wise Z-scores across the selected samples, with positive and negative values relative to each row's mean. Z-score Range controls the color range. Clustering reorders rows and columns. Check sample assignments and feature IDs when annotations or features are missing.")),
+        ("PCA Plot",
+         ("查看样本在主成分空间的分离、组内变异和潜在离群点。",
+          "Shows sample separation, within-group variation, and potential outliers in principal-component space."),
+         (f"加载样本坐标，例如 {pca}。需要 sample、group、PC1 和 PC2。可同时保留 PC3 和各主成分的解释方差比例。",
+          f"Load sample coordinates, such as {pca}, with sample, group, PC1, and PC2. PC3 and explained-variance columns are optional."),
+         ("核对样本与组别列，选取可用且不同的横纵主成分。按需设置组色、样本名、组椭圆、点大小和网格。",
+          "Check the sample and group columns and select distinct, available components for x and y. Configure group colors, sample labels, ellipses, point size, and grid as needed."),
+         ("每个点对应一个样本，轴旁的百分比来自输入表。椭圆和分离模式用于探索样本结构。轴或组别显示异常时，检查坐标列与分组是否匹配。",
+          "Each point represents a sample. Axis percentages come from the input. Use ellipses and separation patterns to explore structure. If axes or groups look wrong, check the coordinate and group columns.")),
+        ("Omics Correlation Plot",
+         ("比较同一特征在两层组学中的效应，或比较两层组学的通路证据得分。",
+          "Compares matched feature effects or pathway evidence scores between two omics layers."),
+         ("可用含 log2fc_x、log2fc_y、omics_pair 的特征配对表，或含 feature_key、omics_type、log2fc 的长表。通路模式使用配对证据得分和通路标识，可附标签和方向列。",
+          "Provide a feature-pair table with log2fc_x, log2fc_y, and omics_pair, or long data with feature_key, omics_type, and log2fc. Pathway mode uses paired evidence scores and pathway identifiers. Labels and direction fields are optional."),
+         ("按输入结构设置配对、横纵数值或长表的特征与组学层。核对匹配 ID，再选择显示的组学组合、回归线、颜色和标签数量。",
+          "Map pair and x/y fields, or feature and layer fields for long data. Check matching IDs, then choose visible layer pairs, trend line, colors, and label count."),
+         ("点代表配对特征或通路。特征效应图可检查正负方向的一致性，通路图反映证据得分的一致性。结合有效配对数阅读相关统计。",
+          "A point is a matched feature or pathway. Feature-effect plots show direction agreement, and pathway plots show evidence-score agreement. Interpret any correlation statistic alongside the number of valid pairs.")),
+        ("Multi-Omics Evidence Heatmap",
+         ("把同一候选特征或通路在不同组学层的证据并列呈现，便于核对方向与覆盖。",
+          "Places evidence for the same candidate feature or pathway across layers side by side."),
+         ("输入一行一个对齐的特征或通路。特征表使用各层的 *_log2fc 列。通路表以 mechanism_id 或 mechanism_name 标识通路，可提供各层的 *_NES、*_mean_log2fc 或 *_evidence_score 列。可附显著性、支持层数等注释。",
+          "Supply one row per aligned feature or pathway. Feature tables use per-layer *_log2fc columns. Identify pathways with mechanism_id or mechanism_name and supply per-layer *_NES, *_mean_log2fc, or *_evidence_score columns. Significance and layer support are optional annotations."),
+         ("选择 Feature Column 和 Label Column，再设置 Top Candidates、Cluster Rows 和 Show Cell Values。界面自动识别数值指标，通路表依次优先采用 *_NES、*_mean_log2fc、*_evidence_score；特征表优先采用 *_log2fc，其次为 *_evidence_score。",
+          "Set Feature Column and Label Column, then Top Candidates, Cluster Rows, and Show Cell Values. The GUI detects values automatically. Pathway tables prefer *_NES, then *_mean_log2fc, then *_evidence_score. Feature tables prefer *_log2fc, then *_evidence_score."),
+         ("先读色标标题确认当前指标。NES 与 log2FC 的正负用于读方向，证据得分用于比较证据强弱。空白格可回查该层是否有对应数据。",
+          "Read the color-scale title to identify the displayed measure. Use the signs of NES or log2FC for direction and evidence scores for evidence strength. Check the corresponding layer data for blank cells.")),
+        ("Multi-Omics Priority Plot",
+         ("用于复查多组学整合后的候选排序，并查看每项由多少组学层支持。",
+          "Reviews the priority ranking after multi-omics integration and shows layer support."),
+         ("需要候选或通路标识。可提供 combined_rank_score、mechanism_score 等评分列，以及候选支持层数、显著支持层数、方向一致性和优先级类别。mean_abs_log2fc 或 max_abs_log2fc 也可被识别为评分来源。缺少可识别的评分来源时，软件根据支持层数和显著支持层数生成辅助分数。",
+          "Supply a candidate or pathway identifier. Optional fields include a score such as combined_rank_score or mechanism_score, candidate and significant layer counts, direction agreement, and priority class. The plot can also recognize mean_abs_log2fc or max_abs_log2fc as scores. When no recognized score source is present, it derives an auxiliary score from layer support and significant support."),
+         ("选择特征标签、评分及支持计数对应列，再设置 Top Candidates、Color By、Show C/S Labels 和 Show Score Labels。特征模式优先按评分降序排列；带 mechanism_id 或 mechanism_name 的通路表优先按已识别的候选支持层数、显著支持层数排序，再比较评分。",
+          "Map the feature label, score, and support-count columns, then set Top Candidates, Color By, Show C/S Labels, and Show Score Labels. Feature tables rank primarily by descending score. Pathway tables identified by mechanism_id or mechanism_name prioritize detected candidate support counts, then significant support counts, then score."),
+         ("结合支持层数、方向和原始统计阅读名次。通路图中分数较高但支持层数较少的条目可能排在后面。使用辅助分数时，可结合原始整合表复核依据。",
+          "Read ranks alongside layer support, direction, and the source statistics. A higher-scoring pathway can appear lower when it has less layer support. For derived scores, review the underlying evidence in the integration table.")),
+        ("Box Plot",
+         ("比较所选特征在各样本组中的中位数、四分位范围及单个样本值。",
+          "Compares medians, quartiles, and individual measurements for selected features across groups."),
+         (f"加载 {box} 或特征×样本数值矩阵。按组绘制时，配对加载 {box_groups} 或同结构的分组文件。样本名须与矩阵列匹配。",
+          f"Load {box} or a numeric feature-by-sample matrix. For grouped plots, pair it with {box_groups} or an equivalent grouping file. Match sample names to matrix columns."),
+         ("选特征和需要比较的组，核对样本分配后设置组色、点显示、轴标签及标题。多个特征一起画时，检查各面板使用的数值尺度。",
+          "Select features and groups, verify assignments, and set colors, individual points, axes, and title. When drawing several features, check each panel's scale."),
+         ("中线为中位数，箱体展示中间一半数据。观察离散程度时可同时打开样本点，并结合各组样本数。",
+          "The center line is the median and the box contains the middle half of the values. Show individual points and consider group sizes when comparing spread.")),
+        ("Violin Plot",
+         ("查看分组数值的分布形状、集中区域和组间差异。",
+          "Shows distribution shape, concentration, and differences between groups."),
+         (f"加载 {violin} 或特征×样本矩阵。按组绘制时配对加载 {violin_groups} 或同结构的分组文件，样本名须与矩阵列匹配。",
+          f"Load {violin} or a feature-by-sample matrix. For grouped plots, pair it with {violin_groups} or an equivalent grouping file. Match sample names to matrix columns."),
+         ("选择要展示的特征和组别，设置组色、样本点和标签。核对同组数据是否来自同一预处理流程。",
+          "Choose features and groups and configure colors, sample points, and labels. Check that grouped values use the same preprocessing."),
+         ("琴形宽度对应估计密度。小样本时配合实际点和样本数阅读。某组未显示时，核对分组标签和可用数值。",
+          "Violin width represents estimated density. For small groups, review individual points and sample counts. If a group is missing, check its assignment and available numeric values.")),
+    )
+
+
+def _set_charts(file_name):
+    venn = file_name("venn_plot_data.csv")
+    upset = file_name("upset_plot_data.csv")
+    return (
+        ("Venn Plot",
+         ("查看哪些成员为各集合独有，哪些出现在多个集合中。",
+          "Shows which members are unique to a set and which occur in multiple sets."),
+         (f"加载 {venn}、每列一个集合的宽表，或每行一条成员归属的长表（item、set）。也可用 Manual Text Lists 直接填写集合成员。",
+          f"Load {venn}, a wide table with one set per column, or a long table with one membership per row (item, set). Use Manual Text Lists to enter members directly."),
+         ("核对识别的集合及名称，按需处理大小写并设置颜色和计数显示。同一集合内重复的成员按一个成员计算。",
+          "Review detected sets and names, then configure case handling, colors, and counts. Repeated entries within a set count as one member."),
+         ("看各区域或交集矩阵的计数。集合较多或交集结构复杂时，模块会用矩阵展示精确的交集组合。核对成员 ID 的拼写和类型。",
+          "Read the counts in the regions or intersection matrix. For more sets or complex overlaps, the module uses a matrix to show exact combinations. Check member identifiers and identifier types.")),
+        ("UpSet Plot",
+         ("比较多个集合的规模和精确交集，更容易找出成员最多的交集组合。",
+          "Compares set sizes and exact intersections so the largest combinations are easy to find."),
+         (f"加载 {upset}、宽格式成员列、含 item 和 set 的长表，或含 set_signature 和 intersection_size 的预计算交集表。成员明细可随预计算结果一起提供。",
+          f"Load {upset}, wide member columns, a long item/set table, or a precomputed set_signature/intersection_size table. Precomputed results can include member details."),
+         ("确认数据模式与列的用途，设置最多显示的集合和交集数、排序方式及标注。交集过多时可先限制显示数量。",
+          "Confirm the input mode and field roles, then set limits for visible sets and intersections, ordering, and labels. Reduce the displayed intersection count if the plot is crowded."),
+         ("上方柱子表示下方实心点所标明的精确组合，侧方柱子表示各集合大小。缺少某个组合时，先检查排序和显示上限。",
+          "The upper bars count the exact combinations identified by filled dots below. Side bars show set sizes. Check sorting and display limits when a combination is missing.")),
+        ("Bubble Plot",
+         ("用点图展示 GSEA 通路的富集方向、强度和显著性。",
+          "Displays GSEA pathway direction, strength, and significance as a dot plot."),
+         ("加载富集分析导出的绘图数据，须有 Term、NES 和可识别的 FDR 列。气泡大小从 Genes、Lead_genes、genes 或 lead_genes 中读取成员列表并计数，单元格可用分号分隔成员。按此顺序采用首个存在的成员列。",
+          "Load the enrichment plotting export with Term, NES, and a recognized FDR column. Bubble size counts members in the first available column among Genes, Lead_genes, genes, and lead_genes, in that order. Separate members within a cell with semicolons."),
+         ("未填写通路名称时，按 FDR 和绝对 NES 阈值筛选，再取 Top N。填写通路名称后，保留匹配的条目供指定通路展示，包含未达到阈值的条目，Top N 也不截断这些匹配项。按方向或显著性配置颜色。",
+          "With the pathway-name filter empty, apply FDR and absolute NES cutoffs and retain Top N. Entering pathway names retains matching terms for targeted display, including terms below the cutoffs, and Top N leaves those matches intact. Configure direction or significance colors."),
+         ("横轴给出 NES 的正负和大小，气泡大小按成员数分档，具体数值或区间见大小图例。显著性须结合原始 FDR 判断。缺少可识别的成员列表时，大小图例按零计数显示，可回查成员列。",
+          "The horizontal axis gives the sign and magnitude of NES. Bubble size follows discrete member-count levels shown in the legend. Assess significance using the source FDR. If a recognized member-list column is absent, the size legend uses zero counts, so check the membership fields.")),
+        ("Pathway Chart",
+         ("按通路统计输入中包含的基因数量，可用于对照 GO 类别或查看所选通路的成员规模。",
+          "Counts input genes by pathway for comparing GO categories or checking membership sizes for selected pathways."),
+         ("加载 GMT 或含 gene_name、pathway 的成员映射。若需按显著性着色，再加载通路统计表并选对数值列，通路名称应与成员表匹配。",
+          "Load a GMT or a membership table with gene_name and pathway. For significance coloring, also load pathway statistics, choose the value column, and match pathway names to the membership data."),
+         ("先确定通路范围，再调整 Top N 和最少基因数。绘制 GO 条目时可启用分类显示，并检查输入保留的分类信息。",
+          "Choose the pathway scope, then set Top N and minimum gene count. For GO terms, enable classification if needed and check that the input retained the classification information."),
+         ("条长表示纳入的成员数，显著性按独立的色标解读。条目或颜色缺失时分别核对成员过滤和通路名匹配。",
+          "Bar length shows membership count. Read significance from its color scale. Check membership filters for missing terms and pathway-name matching for missing colors.")),
+        ("Ridge Plot",
+         ("将每条通路的 NES 画成沿同一横轴排列的曲线，便于比较富集方向和强度。",
+          "Shows pathway NES as curves on a shared axis to compare enrichment direction and strength."),
+         ("加载含 Term 和 NES 的 GSEA 表。需要显著性配色或多组显著性筛选时，保留对应的 FDR 列。多组比较时分别加载各组的 GSEA 结果。",
+          "Load GSEA results with Term and NES. Retain FDR for significance coloring or multi-group significance filtering. Supply each group's GSEA results separately for comparison."),
+         ("设置 Top N、通路名称过滤和配色。多组绘制时保持通路命名和对照方向一致，再设置组别标签、颜色和重叠显示。",
+          "Set Top N, pathway-name filters, and colors. In multi-group mode, align pathway names and contrast directions, then set group labels, colors, and overlap styling."),
+         ("曲线按 NES 定位，宽度由绘图程序生成。用峰的位置读取方向和强度，并用原始结果中的 FDR 判断显著性。",
+          "The plot places each curve at its NES and generates its width. Read direction and strength from peak position, and use the source FDR to assess significance.")),
+        ("Up-Down Pathway Chart",
+         ("在零线两侧展示正向和负向富集的通路。",
+          "Displays positively and negatively enriched pathways on opposite sides of zero."),
+         ("加载含 Term 和 NES 的 GSEA 结果。启用显著性配色时，从结果中选 FDR 或 p 值列，也可另选含相同通路名称的统计表。",
+          "Load GSEA results with Term and NES. For significance coloring, select an FDR or p-value column from the results, or supply a statistics table with matching pathway names."),
+         ("按通路名筛选，调整 Top N、两侧颜色、零线和条宽。多组比较时核对各结果的对照方向和通路来源。",
+          "Filter by pathway name and set Top N, direction colors, center line, and bar width. When comparing groups, check the contrast orientation and pathway source in each export."),
+         ("条形所在一侧表示 NES 的符号，条长表示 NES 的绝对值。显著性按所选统计列和色标解读。",
+          "The side of zero gives the NES sign and bar length gives its absolute value. Read significance from the selected statistics column and color scale.")),
+        ("Chord Diagram",
+         ("把基因和所属通路连在一张弦图上，并可叠加基因效应及通路富集方向。",
+          "Connects genes to their pathways and can overlay gene effects and pathway enrichment direction."),
+         ("需要含 gene_name、pathway 的成员关联数据。可另加载含 Term、NES 的 GSEA 结果，以及含 gene_name、log2fc 的基因表达效应数据。",
+          "Requires membership data with gene_name and pathway. Optionally add GSEA results with Term and NES, and gene effect data with gene_name and log2fc."),
+         ("先用通路筛选和显示数量控制图的范围，再设置基因上调、下调及通路正向、负向的颜色。启用显著性着色时核对富集表。",
+          "Use pathway filters and display limits to control scope, then choose colors for gene effects and pathway directions. Check the enrichment table when enabling significance colors."),
+         ("弦表示输入中记录的成员归属。基因变化方向和通路 NES 分别按图例读取。若缺少预期的颜色，检查三份表适用的连接键。",
+          "Each chord records a membership in the input. Read gene effects and pathway NES using their respective legends. Check the appropriate join keys across supplied tables if colors are missing.")),
+        ("Network Pathway Chart",
+         ("用网络展示通路之间共享了哪些成员关系，适合查看重叠较多的通路簇。",
+          "Displays pathways connected by shared members and helps identify heavily overlapping clusters."),
+         ("加载 GMT 或含 gene_name、pathway 的成员映射。需要显著性配色时，再加载按通路匹配的统计表。",
+          "Load a GMT or a membership table with gene_name and pathway. Add matching pathway statistics if using significance colors."),
+         ("设置通路或基因筛选、最少成员数、最少共享基因数以及通路显示范围。网络太密时，可收紧范围或提高共享数下限。",
+          "Set pathway or gene filters, minimum membership, minimum shared-gene count, and the display limit. Narrow the scope or raise the overlap threshold to simplify a dense network."),
+         ("节点是通路，连边表示两条通路的共享基因数达到设置。通路孤立时，检查成员表以及过滤后剩余的共享数。",
+          "Nodes are pathways and edges indicate shared-gene counts that meet the threshold. For isolated pathways, check the membership table and the overlap remaining after filtering.")),
+        ("Chord Chart",
+         ("按通路和基因分区展示成员归属，便于追踪同一基因分属哪些通路。",
+          "Separates pathway and gene sectors so membership in multiple pathways is easy to trace."),
+         ("加载 GMT 或含 gene_name、pathway 的成员表。需要按通路显著性着色时，可另加载对应统计表。",
+          "Load a GMT or a membership table with gene_name and pathway. Optionally add matching pathway statistics for significance coloring."),
+         ("选定通路，并按需缩小基因范围。设置通路颜色、弦的透明度和标签大小，优先保留要追踪的成员。",
+          "Select pathways and narrow the gene scope as needed. Set pathway colors, chord opacity, and label size to keep the target memberships readable."),
+         ("从基因扇区沿弦查看它连接的通路。扇区宽度对应纳入的连接数，未显示的成员可回查筛选条件。",
+          "Follow chords from a gene sector to the pathways it joins. Sector width reflects the displayed connections. Review filters for omitted members.")),
+    )
+
+
+def _network_charts():
+    return (
+        ("Network Chart",
+         ("显示基因与疾病之间的注释关联，用于浏览某个节点连接的其他条目。",
+          "Shows gene–disease annotations for reviewing the entries connected to a particular node."),
+         ("加载基因集注释页面导出的网络关系表，或有 gene、disease、score 的同类表。使用一致的标识和打分尺度。",
+          "Load the network export from Gene Set Annotation or an equivalent table with gene, disease, and score. Use consistent identifiers and score scales."),
+         ("按关联分数和节点数控制展示范围，再选布局、节点配色和标签。先留少量条目检查节点类型，之后扩大范围。",
+          "Set the display scope using association scores and node limits, then choose layout, colors, and labels. Start with a small view to verify node types before expanding it."),
+         ("连线表示注释表中的关联，回到源表核对分数和证据。节点连线多时，可检查它是否只是注释覆盖较广。",
+          "Edges represent associations from the source table. Check the original scores and evidence, particularly for nodes that may have many links because of broad annotation coverage.")),
+        ("Functional Evidence Network",
+         ("把多种功能证据合并到网络中，用节点和连边查看证据类别。",
+          "Combines multiple functional evidence sources into a network for inspecting node and relationship types."),
+         ("至少提供含 source 和 target 的边表。可保留 relationship 或 edge_type 等关系字段、weight 等权重，以及用于区分节点类型的注释。",
+          "Provide an edge table with at least source and target. Keep relationship fields such as edge_type, weights such as weight, and node annotations if available."),
+         ("确认边的两端使用一致的 ID，检查边类型和布局，按需选择高亮和标签。使用 Cytoscape API 时，先打开 Cytoscape 并核对连接地址。",
+          "Use consistent endpoint identifiers, check edge types and layout, and select highlights and labels as needed. To use Cytoscape API, start Cytoscape and verify its connection address."),
+         ("先读节点类型和边图例，再沿边回查原始关系。共享注释、共现或互作连线各按其证据字段解读。",
+          "Read the node and edge legends before tracing relationships back to the source. Interpret shared annotation, co-occurrence, and interaction according to their evidence fields.")),
+        ("Four-Method Hub Network",
+         ("用 Degree、EPC、MCC、MNC 评估网络中的中心节点，并比较各方法选中的节点。",
+          "Ranks network hubs using Degree, EPC, MCC, and MNC and compares the nodes selected by each method."),
+         ("加载蛋白互作边表，可带置信度分数。使用 STRING 查询时，可从基因或蛋白 ID 列表取互作，需选择物种并确保网络可用。",
+          "Load protein interaction edges, optionally with confidence scores. For STRING lookup from a gene or protein ID list, select the species and ensure network access."),
+         ("核对 STRING 的物种、置信度和网络类型，再设置各方法的 Top N、共识筛选和标签显示范围。结合排名表检查方法与近似计算说明。",
+          "Check STRING species, confidence, and network type, then set per-method Top N, consensus selection, and labels. Review method and approximation notes in the ranking table."),
+         ("结合按方法列出的分数、排名及入选次数阅读网络。结果取决于输入边和筛选范围，节点较少时先核对映射及置信度设置。",
+          "Read the network alongside the per-method scores, ranks, and selection counts. Results depend on the input edges and filters. Check mapping and confidence settings if few nodes remain.")),
+    )
+
+
+def _multiomics_charts():
+    return (
+        ("Feature Signal Burden",
+         ("按组学层和比较显示达到预设筛选条件的特征比例，便于查看信号集中在哪些比较中。",
+          "Shows the fraction of features meeting an upstream criterion by omics layer and comparison."),
+         ("用 Primary plotting data 加载含 omics_type、comparison、proportion 的汇总表。可加 count 列来显示对应计数。每个层与比较保留一行。",
+          "Load a summary with omics_type, comparison, and proportion as Primary plotting data. Add count to show the corresponding counts. Use one row per layer and comparison."),
+         ("核对各比例的分母、筛选口径和分组名称，再调整低值到高值的配色及标注大小。",
+          "Check the denominators, upstream criteria, and comparison names, then configure the sequential color scale and annotation size."),
+         ("用色标比较比例，格内计数帮助区分比例相近但检测规模不同的比较。空格可回查表中是否有对应层和比较。",
+          "Compare proportions on the color scale. In-cell counts distinguish comparisons with similar proportions but different detection totals. Check for the corresponding input rows when a cell is blank.")),
+        ("Pathway Overlap UpSet",
+         ("查看各组学层通路集合中的独有和共有部分，同时比较集合总量。",
+          "Shows unique and shared parts of pathway sets across omics layers alongside total set sizes."),
+         ("两份表都必填。Primary plotting data 加载含 signature、intersection_size 的交集表。Secondary plotting data 加载含 omics_type、set_size 的集合大小表。",
+          "Both tables are required. Set Primary plotting data to the intersection table with signature and intersection_size. Set Secondary plotting data to the set-size table with omics_type and set_size."),
+         ("让交集签名使用与集合大小表一致的层名，核对各层的通路库和筛选口径，再设 Top N 交集数。",
+          "Match layer names in intersection signatures to those in the set-size table. Check the pathway library and selection criteria for each layer, then set Top N intersections."),
+         ("上方柱子读精确交集，点阵读涉及哪些组学层，侧方柱子读整套通路数。Top N 控制显示的交集范围。",
+          "Read exact intersections in the top bars, participating layers in the dot matrix, and complete set sizes in the side bars. Top N limits the displayed intersections.")),
+        ("Pathway-Omics Enrichment Matrix",
+         ("把同一通路排在同一行，横向对照各组学层的富集方向和显著性。",
+          "Aligns each pathway in a row for comparing enrichment direction and significance across layers."),
+         ("主表用长格式，包含 pathway_name、layer、NES、fdr。可加 combined_fdr 用于通路排序。",
+          "Supply a long primary table with pathway_name, layer, NES, and fdr. Include combined_fdr to rank pathways by combined FDR."),
+         ("用同一命名规则对齐通路。Top N 按每条通路最小的 combined_fdr 排名，缺少该列时使用最小 fdr。FDR 阈值控制单元的描边和透明度，入选通路中各层的可用数值都会展示。若某一层缺失，检查 layer、NES 和 fdr。",
+          "Align pathway names consistently. Top N ranks pathways by their minimum combined_fdr, or minimum fdr when combined_fdr is absent. The FDR threshold controls outlines and opacity while retaining available values for the selected pathways. Check layer, NES, and fdr when a layer is missing."),
+         ("三角方向表示 NES 正负，点大小随显著性增强而增大，达到阈值的单元更清晰且带描边。低透明度单元仍可用于对照各层。空单元表示该层缺少可绘制的数值。",
+          "Triangle direction gives the sign of NES and marker size increases with significance. Cells meeting the cutoff are more opaque and outlined. Faint cells retain cross-layer context. Blank cells lack usable values for that layer.")),
+        ("Group State Comparison",
+         ("比较不同组的响应状态，或沿时间追踪特征状态如何转换。",
+          "Compares response states between groups or follows state transitions over time."),
+         ("两组对照加载含组学层、group、feature_id、state 的表。时间模式再提供 timepoint，按所选状态来源提供 state 或效应和显著性列。Graphical trajectory clustering 还需要指定区分两组的分层字段，如 stratum 或 sex，并按顺序选择恰好两个分层值。",
+          "For two-group comparison, provide layer, group, feature_id, and state. Time modes also need timepoint and either state or the effect and significance columns used to derive it. Graphical trajectory clustering also requires a stratification field such as stratum or sex and exactly two strata selected in the intended order."),
+         ("先选择 Pairwise groups（两组对照）、Time-course trajectory（时间轨迹）、Graphical trajectory clustering（完整轨迹聚类）或 Cyclic / phase trajectory（循环或阶段轨迹），再指定组别或时间顺序。完整轨迹聚类将两组在各时间点的联合状态序列相同的特征归为一簇。按模式配置状态来源、缺失处理、转换度量及显示数量。",
+          "Choose Pairwise groups, Time-course trajectory, Graphical trajectory clustering, or Cyclic / phase trajectory, then specify groups or time order. Graphical trajectory clustering groups features with identical joint two-group state sequences across the selected time points. Configure the state source, missing-value handling, transition metric, and display limits as available for the selected mode."),
+         ("两组图按起止状态查看共享及特有响应，轨迹图按时间读保留或转换。出现断点时，检查是否确有缺测以及当前缺失处理方式。",
+          "In pairwise views, follow source and destination states to review shared and group-specific responses. In trajectories, read persistence and transitions in time order. Check missing observations and their handling when paths break.")),
+        ("Group Effect Correlation",
+         ("用散点比较同一特征在两个组中的效应，在各组学面板观察方向是否一致。",
+          "Compares effects for the same feature across two groups in a scatter plot for each omics layer."),
+         ("主表可用含组学层、group、feature_id、effect 或 log2fc 的长表，或使用含 effect_group_a、effect_group_b 的宽表。每个点需要成对数据。",
+          "Use long input with layer, group, feature_id, and effect or log2fc, or wide input with effect_group_a and effect_group_b. Each point needs a pair of values."),
+         ("选择两组，核对两个效应使用同一尺度及对照方向。画图前，按组学层和特征 ID 检查能成功配对的范围。",
+          "Select the two groups and check that the effects use the same scale and contrast orientation. Check paired coverage by omics layer and feature ID before drawing."),
+         ("两轴分别是两组效应，靠近对角线表示两组效应接近，零线两侧用于识别方向。按图例看同向、特有或反向响应。",
+          "The axes show the two group effects. Points near the diagonal have similar effects, and the zero lines distinguish directions. Use the legend for concordant, group-specific, and discordant responses.")),
+        ("Top Group-Divergent Features",
+         ("用成对点和连线突出两组效应差距大的特征。",
+          "Highlights features with divergent group effects using paired points and connecting lines."),
+         ("加载含组学层、特征 ID 及两组效应的配对长表或宽表。可提供 priority 作为排序依据。",
+          "Load paired long or wide data with omics layer, feature ID, and the two group effects. Supply priority to use a custom ranking."),
+         ("选择两组和 Top N。提供 priority 时按该列排序，否则按两组效应的绝对差值排序。确认两组使用相同效应定义。",
+          "Select the groups and Top N. The plot ranks by priority when supplied, or by the absolute effect difference otherwise. Confirm the two groups use the same effect definition."),
+         ("每行是一项特征，两点的位置显示正负和大小，连线长度反映效应差距。组间差值的显著性需结合相应统计结果判断。",
+          "Each row is one feature. Point positions give effect sign and magnitude, and segment length shows the group difference. Use the relevant statistical result to judge its significance.")),
+        ("Group-Response Composition",
+         ("用堆叠条比较各组学层中共享、特有和反向等响应类型所占的比例。",
+          "Uses stacked bars to compare shares of shared, group-specific, and discordant responses by layer."),
+         ("可加载带组学层、response_pattern 和 proportion 或 count 的汇总表。也可加载按组和特征配对的状态或效应数据，由模块计算构成。",
+          "Load a summary with layer, response_pattern, and proportion or count. Alternatively, supply group-paired feature states or effects to derive the composition."),
+         ("选定两组并核对分类规则。由状态或效应表自动汇总时，分母是每层纳入的配对记录总量，包含 neither 类别；已有 count 的汇总表按每层计数合计归一化。直接提供 proportion 时沿用输入比例。",
+          "Select the groups and check the classification rules. For composition derived from states or effects, the denominator is all included paired records within each layer, including the neither category. Count summaries are normalized by the layer total. Supplied proportion values are used directly."),
+         ("用条内各段读取类别占比，包括输入中提供的未响应类别。比较各层前，核对纳入范围、分类规则和比例分母，确保汇总口径一致。",
+          "Read category shares from the stack segments, including the neither category when present. Check feature scope, classification rules, and denominators before comparing layers.")),
+        ("Pathway Significance Map",
+         ("在一张图上对照组合通路富集的方向、显著性和组学支持。",
+          "Compares direction, significance, and layer support for combined pathway enrichment."),
+         ("加载组合通路结果表，需要 NES（组合富集得分）和 fdr 列，并提供 pathway_id 或 pathway_name。可带 supporting_omics 和 direction_consistency，为点大小和配色提供数据。",
+          "Load the combined pathway result table with columns named NES (combined enrichment score) and fdr, plus pathway_id or pathway_name. Include supporting_omics and direction_consistency to supply point sizing and coloring."),
+         ("设置按组合 FDR 排序后保留的 Top N。FDR 阈值用于绘制参考线并标注达到阈值的通路。",
+          "Set Top N for pathways ranked by combined FDR. The FDR threshold sets the reference line and labels pathways that meet the cutoff."),
+         ("横轴是组合 NES，纵轴是 −log₁₀(FDR)。横向读方向，纵向读显著性，点大小表示支持层数。",
+          "The horizontal axis shows combined NES and the vertical axis shows −log₁₀(FDR). Read direction horizontally, significance vertically, and layer support from point size.")),
+        ("Cross-Omics Evidence Flow",
+         ("从组学层沿连线追踪到通路，再查看通路在各层的方向一致性。",
+          "Traces layer contributions to pathways and shows their direction consistency across layers."),
+         ("主表需含通路 ID 或名称、组合 fdr，以及至少一个组学层的 p 值列，如 transcriptome_pval。可加 direction_consistency 提供方向分类。",
+          "Provide pathway ID or name, combined fdr, and at least one layer p-value column such as transcriptome_pval. Include direction_consistency to supply direction categories."),
+         ("用组合 FDR 阈值和 Top N 确定通路范围。检查层名及 p 值列，确保方向类别与同一对照方向相符。",
+          "Set the pathway scope with combined FDR and Top N. Check layer names and p-value columns, and verify that directions use a consistent contrast orientation."),
+         ("左侧连线粗细随层内显著性变化，中间节点大小按组合 FDR 变化，右侧表示方向分类。某层无连线时，可检查该通路在这一层是否有可用 p 值。",
+          "Left-hand line widths vary with within-layer significance, middle node sizes with combined FDR, and the right-hand categories show direction. Check for a usable layer p-value if a connection is missing.")),
+        ("Pathway Similarity Network",
+         ("用前缘成员重叠生成的边查看相似通路聚在一起的情况。",
+          "Shows clusters of similar pathways using edges prepared from leading-edge overlap."),
+         ("两份表都必填。Primary plotting data 加载含 pathway_id、fdr 的通路节点表，可加主题等注释。Secondary plotting data 加载含 source、target 的边表，可带 jaccard、shared_count。",
+          "Both tables are required. Set Primary plotting data to the node table with pathway_id and fdr, optionally with theme annotations. Set Secondary plotting data to the edge table with source and target, optionally with jaccard and shared_count."),
+         ("核对边端点与 pathway_id 完全一致，再设置 FDR、Top N 和布局随机种子。节点筛选会同步移除未保留节点的边。",
+          "Match edge endpoints exactly to pathway_id, then set FDR, Top N, and the layout seed. Filtering nodes also removes their incident edges."),
+         ("节点颜色表示主题，边宽随边表中的 Jaccard 相似度变化。孤立节点可回查原始边表及 FDR 或 Top N 设置。",
+          "Node fill indicates theme and edge width varies with Jaccard similarity from the edge table. For isolated nodes, check the source edges, FDR, and Top N.")),
+        ("Leading-Edge Group Heatmap",
+         ("比较前缘成员在两个组中的效应，查看哪些成员同时出现在多条通路中。",
+          "Compares group effects for leading-edge features and shows which recur across pathways."),
+         ("主表直接提供前缘特征的组学层、特征标识和两组效应，可用长表或宽表。可加 priority 和 pathway_occurrence，无需另加载原始分组表。",
+          "Use a long or wide primary table with layer, leading-edge feature identifiers, and both group effects. Add priority and pathway_occurrence if available. A separate raw group assignment table is unnecessary."),
+         ("选择两个组并设置 Top N。模块优先按 priority 排序，其次可用 pathway_occurrence。确认前缘成员和两组效应已在主表内对齐。",
+          "Select the groups and Top N. The plot sorts by priority when available, or by pathway_occurrence if supplied. Check that leading-edge features and group effects already align in the primary table."),
+         ("行是特征，列是两组，颜色按零中心色标显示有符号效应。若输入提供通路出现次数，则可结合行旁计数查看复现程度。",
+          "Rows are features, columns are groups, and the zero-centered scale shows signed effect. Read the annotations beside the rows for recurrence counts when supplied.")),
+        ("Cross-Layer NES Profiles",
+         ("沿组学层比较同一通路的 NES，查找方向一致或反转的通路。",
+          "Compares the NES of each pathway across omics layers to find agreement or reversals."),
+         ("主表需要通路 ID 或名称、组合 fdr，以及 transcriptome_NES、proteome_NES、metabolome_NES 三列。",
+          "Provide pathway ID or name, combined fdr, and all three columns transcriptome_NES, proteome_NES, and metabolome_NES in the primary table."),
+         ("设置 FDR 和 Top N，核对各层 NES 的对照方向和通路定义。保留真实缺失，便于区分缺测与零效应。",
+          "Set FDR and Top N, and confirm that NES uses the same contrast orientation and pathway definitions across layers. Retain missing values to distinguish them from zero effects."),
+         ("每条线对应一条通路，横轴是组学层。看点在零线的哪一侧，以及同一条线在层与层之间有无反转。",
+          "Each line represents one pathway and the horizontal axis lists omics layers. Look for each point's position relative to zero and for sign changes between layers.")),
+    )
+
+
+def _general_charts():
+    return (
+        ("Pie Chart",
+         ("展示互斥类别占同一总量的份额。",
+          "Shows shares of a single total across mutually exclusive categories."),
+         ("输入类别与非负数值，每个类别一行且至少有一个正值。可使用 category、value 或 group、count；否则把类别和数值依次放在前两列。",
+          "Use one row per category with a nonnegative value and at least one positive value. Use category/value or group/count, or put the labels and values in the first two columns."),
+         ("加载前先合并重复类别，再设置扇区颜色、边线和百分比字号。检查图例是否能清楚区分各类别。",
+          "Combine duplicate categories before loading, then set wedge colors, borders, and percentage label size. Check that the legend distinguishes the categories."),
+         ("扇区和百分比以输入数值的合计为分母。如果比例与原汇总表不一致，核对是否遗漏或重复纳入类别。",
+          "Wedges and percentages use the sum of the supplied values as the denominator. If shares differ from the source summary, check for omitted or repeated categories.")),
+        ("Line Chart",
+         ("展示数值随时间或其他有序变量的变化。",
+          "Shows how a measurement changes over time or another ordered variable."),
+         ("单组输入的第一列为横轴，第二列为数值。比较多个系列时，可分别提供同一结构的数据，并统一横轴单位和每个观测位置的定义。",
+          "For a single series, use the first column for x and the second for numeric values. For several series, supply comparable inputs with the same x units and observation definitions."),
+         ("使用可正确排序的横轴列，检查同一位置是否有重复记录。按需添加组、显示观测点或网格，再调整线宽、颜色和标记。",
+          "Use a sortable x column and check for repeated observations at the same position. Add series as needed, enable points or gridlines, and adjust line width, colors, and markers."),
+         ("点表示观测位置，线段连接排好序的相邻点。阅读多条线时先确认横轴对齐。连线顺序异常时，检查横轴是否被读成文本。",
+          "Points show observation positions and segments connect consecutive sorted points. Check x alignment before comparing lines. If the order is unexpected, check whether x was read as text.")),
+        ("Bar Chart",
+         ("比较离散类别的计数、汇总值或其他采用统一尺度的指标。",
+          "Compares counts, summaries, or measurements on a common scale across discrete categories."),
+         ("单组数据的第一列为类别，第二列为数值。多组对照应使用相同的类别标签和单位。提前确定每个类别与组的汇总方式。",
+          "For a single series, use the first column for category and the second for the value. Use the same category labels and units across series. Decide how to summarize each category within its group before loading."),
+         ("选择横向或纵向，设置柱宽、颜色、网格和数值标签。多组绘制时核对各输入的类别对齐及缺失类别。",
+          "Choose horizontal or vertical bars, then set width, colors, grid, and value labels. In multi-group mode, check category alignment and missing categories across inputs."),
+         ("柱长表示数值大小。比较零值或空白类别前，回查输入表，区分实际为零和没有记录。",
+          "Bar length represents value. Before interpreting a zero or missing category, check the input to distinguish a measured zero from an absent record.")),
+    )
+
+
+def _assembly_charts(file_name):
+    native = file_name(".mplfig")
+    return (
+        ("Figure Composer",
+         ("把现有图表编排成一张多面板图，统一面板大小、顺序、标签和留白。",
+          "Arranges existing plots into one multi-panel figure with consistent sizing, order, labels, and spacing."),
+         (f"用 Add Current Plot 加入当前图，用 Add Figures 选择已保存的图，或用 From Cache 选取缓存图。软件保存的 {native} 文件包含原生绘图对象。保留 PDF 时，将同目录、同文件名主体的 {native} 配套文件一起保留，导入时会自动关联。光栅图片按像素放置。",
+          f"Use Add Current Plot, Add Figures for saved figures, or From Cache for cached figures. Application-saved {native} files contain native plot objects. Keep a PDF alongside its {native} companion in the same folder with the same filename stem so import can associate them automatically. Raster images are placed as pixels."),
+         ("用 Move Up、Move Down 或 Remove 调整面板列表。设置整体行列、标题和页脚，以及各面板标题和标签。拖动面板调整位置，拖边或角调整大小。支持的 PDF 内容可用 Release Group 拆开调整。",
+          "Use Move Up, Move Down, or Remove to edit the panel list. Set rows, columns, overall title and footer, and each panel's title and label. Drag panels to move them or drag edges and corners to resize them. Use Release Group to edit supported PDF components."),
+         ("点击 Compose Figure 后检查面板顺序、标签、边界及图例有无遮挡或裁切。需要放大阅读或后续编辑时，按源图和用途选输出格式。",
+          "After Compose Figure, check panel order, labels, boundaries, and legends for overlap or clipping. Choose an export format suited to the source figures and your needs for scaling or further editing.")),
+    )
+
+
+def render_chart_guide(zh, file_name):
+    lang = 0 if zh else 1
+    title = CHART_GUIDE_LABELS["zh" if zh else "en"]
+    intro = (
+        "按 Plot Modules 中的分类查找图表。每项说明需要加载的数据、绘制时要核对的设置，以及如何读图。"
+        if zh else
+        "Find each chart under its Plot Modules category. Each description covers inputs, settings to check before drawing, and how to read the result."
+    )
+    labels = ("用途", "输入", "设置", "读图与核对") if zh else (
+        "Purpose", "Inputs", "Settings", "Read and check"
+    )
+    groups = (
+        ("expression-qc", "Expression & QC", _expression_charts(file_name)),
+        ("set-enrichment", "Set & Enrichment", _set_charts(file_name)),
+        ("network", "Network", _network_charts()),
+        ("multiomics", "Multi-Omics Figures", _multiomics_charts()),
+        ("general", "General Charts", _general_charts()),
+        ("assembly", "Figure Assembly", _assembly_charts(file_name)),
+    )
+    category_links = " · ".join(
+        f'<a href="amora://help/vis#help-example-vis-charts-{key}">{escape(category)}</a>'
+        for key, category, _ in groups
+    )
+    guide = [
+        '<h2 style="color:#1f6fab; margin-top:24px;">'
+        f'<a name="help-example-vis-chart-guide"></a>{title}</h2><p>{intro}</p>'
+        f'<p>{category_links}</p>'
+    ]
+    for key, category, charts in groups:
+        guide.append(
+            '<h3 style="color:#146d63; margin-top:20px;">'
+            f'<a name="help-example-vis-charts-{key}"></a>{escape(category)}</h3>'
+        )
+        for name, *sections in charts:
+            guide.append(f'<h4 style="color:#314d68; margin:14px 0 4px;">{escape(name)}</h4>')
+            guide.extend(
+                f'<p style="margin:0 0 4px;"><b>{label}</b>　{section[lang]}</p>'
+                for label, section in zip(labels, sections)
+            )
+    return "".join(guide)

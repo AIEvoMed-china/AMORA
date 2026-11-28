@@ -1,4 +1,4 @@
-"""Cross-dataset pathway crosstalk scoring for Gene2DiseaseTools.
+"""Cross-dataset pathway crosstalk scoring for AMORA.
 
 The workflow operates on GSEA leading-edge membership.  A gene-pathway pair is
 eligible when it is supported by a configurable number of independent
@@ -70,7 +70,7 @@ def _pathway_key(name: object, pathway_id: object = "") -> str:
     if identifier and identifier.casefold() not in {"nan", "none", "null"}:
         return re.sub(r"[^a-z0-9]+", "", identifier.casefold())
     text = _display_pathway(name)
-    # G2D KEGG terms often start with a five-digit identifier.  Remove it so
+    # AMORA KEGG terms often start with a five-digit identifier.  Remove it so
     # an ID-prefixed term and a plain pathway name still align.
     text = re.sub(r"^(?:kegg:|hsa|mmu|rno)?\d{5}\s*[:_\-]?\s*", "", text, flags=re.I)
     return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()

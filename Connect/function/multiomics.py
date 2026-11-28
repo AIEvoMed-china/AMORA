@@ -2028,7 +2028,7 @@ def _common_mechanism_search_roots(standardized_df, output_dir=None):
 def _candidate_metabolite_pathway_files(roots, max_files=200):
     files = []
     tokens = (
-        'auto_metabolite_pathway', 'metabolite_pathway', 'g2d_auto_metabolite',
+        'auto_metabolite_pathway', 'metabolite_pathway', 'amora_auto_metabolite', 'g2d_auto_metabolite',
         'pathway_mapping', 'msea', 'metabolome_annotations'
     )
     for root in roots:
@@ -2132,7 +2132,7 @@ def _kegg_rest_text(endpoint, timeout=12):
         time.sleep(0.36 - elapsed)
     request = Request(
         f'https://rest.kegg.jp/{endpoint}',
-        headers={'User-Agent': 'Gene2DiseaseTools/1.0 (academic research)'},
+        headers={'User-Agent': 'AMORA/1.0 (academic research)'},
     )
     with urlopen(request, timeout=timeout) as response:
         text = response.read().decode('utf-8', errors='replace')

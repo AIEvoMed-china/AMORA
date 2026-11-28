@@ -1,9 +1,9 @@
-"""Question- and schema-driven task solving helpers for Gene2DiseaseTools Agent.
+"""Question- and schema-driven task solving helpers for AMORA Agent.
 
 This module sits after the read-only understanding layer. It does not execute
 arbitrary code, read answer keys, or assume a collection-specific layout. It solves
 small deterministic tasks when the answer can be derived from local files with
-Gene2DiseaseTools-supported table operations, and marks the rest explicitly as
+AMORA-supported table operations, and marks the rest explicitly as
 unsupported with the missing requirement.
 """
 
@@ -119,13 +119,17 @@ _LOADED_TABLE_CACHE: "OrderedDict[Tuple[Any, ...], pd.DataFrame]" = OrderedDict(
 _LOADED_TABLE_CACHE_CELLS = 0
 _LOADED_TABLE_CACHE_MAX_CELLS = max(
     0,
-    int(os.environ.get("GENE2DISEASE_TABLE_CACHE_MAX_CELLS", "8000000") or 8000000),
+    int(os.environ.get("AMORA_TABLE_CACHE_MAX_CELLS")
+        or os.environ.get("GENE2DISEASE_TABLE_CACHE_MAX_CELLS")
+        or 8000000),
 )
 _GROUP_EXPRESSION_SUMMARY_CACHE: "OrderedDict[Tuple[Any, ...], pd.DataFrame]" = OrderedDict()
 _GROUP_EXPRESSION_SUMMARY_CACHE_CELLS = 0
 _GROUP_EXPRESSION_SUMMARY_CACHE_MAX_CELLS = max(
     0,
-    int(os.environ.get("GENE2DISEASE_SUMMARY_CACHE_MAX_CELLS", "4000000") or 4000000),
+    int(os.environ.get("AMORA_SUMMARY_CACHE_MAX_CELLS")
+        or os.environ.get("GENE2DISEASE_SUMMARY_CACHE_MAX_CELLS")
+        or 4000000),
 )
 
 
@@ -181,10 +185,15 @@ def _solver_code_fingerprint() -> str:
 _SOLVER_CODE_FINGERPRINT = _solver_code_fingerprint()
 
 
+def _cache_base() -> Path:
+    configured = os.environ.get("AMORA_CACHE_DIR", "").strip()
+    if not configured:
+        configured = os.environ.get("GENE2DISEASE_CACHE_DIR", "").strip()
+    return Path(configured) if configured else Path(tempfile.gettempdir()) / "AMORA"
+
+
 def _file_signature_cache_root() -> Path:
-    configured = os.environ.get("GENE2DISEASE_CACHE_DIR", "").strip()
-    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast"
-    root = base / "file_signature_cache"
+    root = _cache_base() / "file_signature_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -268,9 +277,7 @@ def _dataset_signature(
 
 
 def _analysis_cache_root() -> Path:
-    configured = os.environ.get("GENE2DISEASE_CACHE_DIR", "").strip()
-    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast"
-    root = base / "solver_analysis_cache"
+    root = _cache_base() / "solver_analysis_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -370,9 +377,7 @@ def _analysis_cache_set(signature: Tuple[Any, ...], result: Dict[str, Any], *, a
 
 
 def _task_result_cache_root() -> Path:
-    configured = os.environ.get("GENE2DISEASE_CACHE_DIR", "").strip()
-    base = Path(configured) if configured else Path(tempfile.gettempdir()) / "Gene2DiseaseTools_PrecisionFast"
-    root = base / "task_result_cache"
+    root = _cache_base() / "task_result_cache"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -6876,7 +6881,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
             artifact_callback=(lambda name, **values: record_stage(bundle, name, **values)) if bundle.get("_artifact_context") is not None else None,
         )
         details["pca_variance"] = selected
-        method = "pca_pc1_variance_gene2disease_builtin"
+        method = "pca_pc1_variance_amora_builtin"
         evidence_suffix = (
             f"input_state={preprocessing.get('input_state', 'as_provided')}; "
             f"applied_transform={selected.get('transform')}; denominator={selected.get('denominator')}; "
@@ -6895,7 +6900,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
             answer=answer,
             method=method,
             evidence=(
-                f"Gene2DiseaseTools built-in PCA variance utility used {expression_path.name}"
+                f"AMORA built-in PCA variance utility used {expression_path.name}"
                 + (f" / sheet {sheet}" if sheet else "")
                 + f"; {evidence_suffix}"
             ),
@@ -6905,7 +6910,7 @@ def _solve_pca_pc1(question: str, bundle: Dict[str, Any]) -> Optional[Dict[str, 
     except Exception as exc:
         capture_scope(bundle, '_solve_pca_pc1', locals())
         return _unsupported(
-            reason=f"PCA variance calculation failed in the Gene2DiseaseTools PCA utility: {exc}",
+            reason=f"PCA variance calculation failed in the AMORA PCA utility: {exc}",
             method="pca_variance_calculation_failed",
             evidence=f"Expression matrix candidate was {expression_path}.",
             files=[str(expression_path)],
@@ -8433,7 +8438,7 @@ def _unsupported(*, reason: str, method: str = "", evidence: str = "", files: Op
     return {
         "status": UNSUPPORTED_STATUS,
         "answer": "",
-        "method": method or "unsupported_in_current_gene2disease_tool_space",
+        "method": method or "unsupported_in_current_amora_tool_space",
         "evidence": evidence,
         "files_used": files or [],
         "details": details or {},
@@ -8874,8 +8879,8 @@ def _write_outputs(result: Dict[str, Any], output_dir: Any) -> List[str]:
 
     txt_path = out / "task_answers.txt"
     lines = [
-        "Gene2DiseaseTools Agent Task Answers",
-        "====================================",
+        "AMORA Agent Task Answers",
+        "========================",
         "",
         f"Task root: {result.get('task_root', '')}",
         f"Task count: {result.get('task_count', 0)}",

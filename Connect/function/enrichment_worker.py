@@ -324,7 +324,7 @@ def run_job(job_path: str) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Gene2DiseaseTools isolated enrichment worker")
+    parser = argparse.ArgumentParser(description="AMORA isolated enrichment worker")
     parser.add_argument("--job", required=True, help="Trusted pickle job written by the parent process")
     args = parser.parse_args(argv)
     # stderr is redirected by the parent to a persistent per-collection log;

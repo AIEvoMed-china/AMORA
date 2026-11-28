@@ -343,7 +343,7 @@ def write_readable_reports(root, record, *, standalone_steps=True):
     md, page = render_sections(sections, directory)
     children = unique_children(record)
     md = '# ' + TITLE + '\n\n' + md
-    heading = '<header><p class="eyebrow">Gene2DiseaseTools · 逐题过程说明</p><h1>' + TITLE + '</h1><p>问题：' + html.escape(str(record['question_id'])) + '。本说明根据已保存的执行记录与参数编写。</p></header>'
+    heading = '<header><p class="eyebrow">AMORA · 逐题过程说明</p><h1>' + TITLE + '</h1><p>问题：' + html.escape(str(record['question_id'])) + '。本说明根据已保存的执行记录与参数编写。</p></header>'
     nav = []
     child_pages = []
     for index, child in enumerate(children, 1):

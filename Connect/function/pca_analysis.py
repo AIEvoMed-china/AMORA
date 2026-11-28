@@ -1,4 +1,4 @@
-"""Headless PCA preparation shared by the G2D GUI and Agent workflows.
+"""Headless PCA preparation shared by the AMORA GUI and Agent workflows.
 
 The Agent must calculate PCA from sample-level expression matrices, never from
 differential-result p-value tables.  This module keeps matrix preparation,
@@ -99,7 +99,7 @@ def prepare_pca_feature_matrix(
     """Return a finite feature-by-sample matrix suitable for PCA.
 
     Duplicate feature identifiers are averaged.  Missing values use ``-1`` as
-    a recognized G2D sentinel, genes above ``max_missing_fraction`` are
+    a recognized AMORA sentinel, genes above ``max_missing_fraction`` are
     removed, and remaining gaps are filled by the within-gene mean.
     """
     if expression is None or expression.empty:

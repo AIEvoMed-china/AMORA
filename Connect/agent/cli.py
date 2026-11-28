@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
-from .headless import Gene2DiseaseHeadlessRunner, to_json
+from .headless import AmoraHeadlessRunner, to_json
 from .schemas import list_tool_schemas
 from .cache_policy import cache_scope
 
@@ -51,11 +51,11 @@ def _print(data: Dict[str, Any], pretty: bool) -> None:
         sys.stdout.write(safe_text)
 
 
-def _runner_from_args(args: argparse.Namespace) -> Gene2DiseaseHeadlessRunner:
+def _runner_from_args(args: argparse.Namespace) -> AmoraHeadlessRunner:
     progress = None
     if getattr(args, "show_progress", False):
-        progress = lambda message: print(f"[gene2disease] {message}", file=sys.stderr)
-    return Gene2DiseaseHeadlessRunner(
+        progress = lambda message: print(f"[amora] {message}", file=sys.stderr)
+    return AmoraHeadlessRunner(
         output_root=getattr(args, "output_root", "") or "",
         allow_external_paths=getattr(args, "allow_external_paths", False),
         progress_callback=progress,
@@ -269,7 +269,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-external-paths",
         action="store_true",
-        help="Allow input/output paths outside the Gene2DiseaseTools workspace.",
+        help="Allow input/output paths outside the AMORA workspace.",
     )
     parser.add_argument("--detail-mode", choices=["auto", "detailed", "standard"], default="auto", help="Save detailed steps, parameters and intermediate results; auto follows the request.")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
@@ -279,8 +279,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="gene2disease-agent",
-        description="External-agent CLI harness for Gene2DiseaseTools.",
+        prog="amora-agent",
+        description="External-agent CLI for AMORA (Agent-Mediated Omic Research and Analysis).",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

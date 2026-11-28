@@ -71,7 +71,7 @@ def _resource_manifest(paths: Sequence[Path]) -> list[dict[str, Any]]:
 
 
 def _resource_root() -> Path:
-    root = Path(tempfile.gettempdir()) / "Gene2DiseaseTools" / "go_resources"
+    root = Path(tempfile.gettempdir()) / "AMORA" / "go_resources"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -84,8 +84,9 @@ def _download_resource(name: str) -> Path:
     bundled = resource_path('resources/go/' + name)
     if bundled.is_file() and bundled.stat().st_size > 1024:
         return bundled
-    if not getattr(sys, 'frozen', False) and os.environ.get('G2D_GO_RESOURCE_DIR'):
-        staged = Path(os.environ['G2D_GO_RESOURCE_DIR']) / name
+    resource_dir = os.environ.get('AMORA_GO_RESOURCE_DIR') or os.environ.get('G2D_GO_RESOURCE_DIR')
+    if not getattr(sys, 'frozen', False) and resource_dir:
+        staged = Path(resource_dir) / name
         if name == 'go-basic.obo' and not staged.is_file():
             staged = staged.with_name('go-basic.current.obo')
         if staged.is_file() and staged.stat().st_size > 1024:
@@ -93,13 +94,16 @@ def _download_resource(name: str) -> Path:
     path = _resource_root() / name
     if path.exists() and path.stat().st_size > 1024:
         return path
+    legacy_path = Path(tempfile.gettempdir()) / "Gene2DiseaseTools" / "go_resources" / name
+    if legacy_path.is_file() and legacy_path.stat().st_size > 1024:
+        return legacy_path
     temporary = path.with_suffix(path.suffix + ".download")
     # httpx shares the same proxy/certificate handling already used by the
     # bundled MyGene client.  urllib can fail on frozen Windows builds when its
     # default CA path is not discoverable.
     import httpx
 
-    headers = {"User-Agent": "Gene2DiseaseTools/GO-ORA"}
+    headers = {"User-Agent": "AMORA/GO-ORA"}
     with httpx.stream("GET", RESOURCE_URLS[name], headers=headers, timeout=120.0, follow_redirects=True) as response:
         response.raise_for_status()
         with temporary.open("wb") as handle:

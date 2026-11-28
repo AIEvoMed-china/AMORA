@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Re-render the validated pathway-gene network with seven dataset-signature colors.
 
-The layout and annotation hierarchy follow the original G2D network figure. Gene
+The layout and annotation hierarchy follow the original AMORA network figure. Gene
 nodes and gene-pathway edges are recolored by the exact dataset support signature:
 three single datasets, three pairwise intersections, and the three-way intersection.
 """
@@ -33,7 +33,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 try:
-    # Package import used by the frozen G2D executable.
+    # Package import used by the frozen AMORA executable.
     from .build_gene_pathway_interaction_network import _network_layout
 except ImportError:  # Direct ``python scripts/recolor_*.py`` execution.
     from build_gene_pathway_interaction_network import _network_layout

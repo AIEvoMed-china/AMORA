@@ -1,1 +1,1 @@
-"""Runtime helper modules used by Gene2DiseaseTools built-in renderers."""
+"""Runtime helper modules used by AMORA built-in renderers."""

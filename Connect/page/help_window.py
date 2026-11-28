@@ -1,10 +1,10 @@
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextBrowser, QPushButton
 from PyQt5.QtCore import Qt
-from page.help_content import build_help_html
+from page.help_content import HELP_PAGE_ORDER, build_help_html
 
 
 class HelpWindow(QWidget):
-    """Help window for page tutorials stored in translations.py."""
+    """Display a localized Help topic in a separate window."""
 
     def __init__(self, page_name, parent=None):
         super().__init__(parent)
@@ -18,6 +18,9 @@ class HelpWindow(QWidget):
         return key
 
     def _page_key(self, page_name):
+        for name_key, _ in HELP_PAGE_ORDER:
+            if page_name == self._tr(name_key):
+                return name_key.removeprefix('help_')
         return {
             'Complete Workflow': 'workflow',
             '完整分析流程': 'workflow',
@@ -124,7 +127,7 @@ class HelpWindow(QWidget):
             self.close()
 
     def get_help_content(self, page_name):
-        """Get localized help HTML from translations.py."""
+        """Render the same localized topic as the embedded Help view."""
         key = self._page_key(page_name)
         if key:
             parent = self.parent()
@@ -132,10 +135,6 @@ class HelpWindow(QWidget):
             if resource_path_func is None:
                 resource_path_func = lambda relative: relative
             lang = getattr(parent, '_current_lang', 'en') if parent is not None else 'en'
-            if key == 'workflow':
-                return build_help_html('help_workflow_html', '', resource_path_func, lang)
-            translated = self._tr(f'help_{key}_html')
-            if translated != f'help_{key}_html':
-                return build_help_html(f'help_{key}_html', translated, resource_path_func, lang)
+            return build_help_html(f'help_{key}_html', resource_path_func, lang)
         page_label = self._localized_page_name()
         return f'<h3>{page_label}</h3><p>{self._tr("help_content_missing")}</p>'

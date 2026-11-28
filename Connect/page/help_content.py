@@ -1,5 +1,11 @@
-import os
-from pathlib import Path
+from html import escape
+
+from page.translations import APP_FULL_NAME, APP_NAME
+
+from .help_charts import CHART_GUIDE_LABELS
+from .help_guidance import build_guidance
+from .help_matrix_controls import matrix_reference_sections
+from .help_tutorials import render_tutorial, zh_control_label
 
 
 HELP_PAGE_ORDER = [
@@ -9,6 +15,7 @@ HELP_PAGE_ORDER = [
     ("help_single_gene", "help_single_gene_html"),
     ("help_pathway", "help_pathway_html"),
     ("help_vis", "help_vis_html"),
+    ("help_ai_assistant", "help_ai_assistant_html"),
 ]
 
 HELP_PAGE_TARGETS = {
@@ -20,760 +27,416 @@ HELP_PAGE_TARGETS = {
     "vis": 4,
 }
 
-_LINK_STYLE = "color:#d71920; font-weight:700; text-decoration:none;"
+_LINK_STYLE = "color:#b9252d; font-weight:700; text-decoration:none;"
 
 
-def _asset_uri(resource_path_func, filename):
-    raw_path = resource_path_func(os.path.join("assets", "help", filename))
-    normalized = str(raw_path).replace("\\", "/")
-    if "://" in normalized:
-        return normalized
-    return Path(raw_path).resolve().as_uri()
+def _file(name):
+    return f'<span style="font-family:Arial;">&quot;{escape(name)}&quot;</span>'
 
 
-def _link(target, text):
-    return f'<a href="g2d://page/{target}" style="{_LINK_STYLE}">{text}</a>'
+def _link(page, text):
+    return f'<a href="amora://page/{page}" style="{_LINK_STYLE}">{escape(text)}</a>'
 
 
-def _target(page, target, text):
-    return f'<a href="g2d://target/{page}/{target}" style="{_LINK_STYLE}">{text}</a>'
+def _target(page, control, text):
+    return f'<a href="amora://target/{page}/{control}" style="{_LINK_STYLE}">{escape(text)}</a>'
 
 
-def _anchor_id(page, anchor):
-    return f"help-example-{page}-{anchor}"
+def _help_section(page, anchor, text):
+    return f'<a href="amora://help/{page}#help-example-{page}-{anchor}" style="{_LINK_STYLE}">{escape(text)}</a>'
 
 
-def _control_examples(page, examples):
-    blocks = []
-    for anchor, title, controls, example in examples:
-        anchor_name = _anchor_id(page, anchor)
-        rows = "".join(
-            "<tr>"
-            f"<td style='padding:7px 8px; border:1px solid #d6e1ec; font-weight:700; color:#24435f;'>{name}</td>"
-            f"<td style='padding:7px 8px; border:1px solid #d6e1ec;'>{purpose}</td>"
-            f"<td style='padding:7px 8px; border:1px solid #d6e1ec;'>{usage}</td>"
-            "</tr>"
-            for name, purpose, usage in controls
-        )
-        blocks.append(f"""
-<a name="{anchor_name}"></a>
-<div id="{anchor_name}" style="margin:18px 0; padding:14px; border:1px solid #cfd9e6; border-left:5px solid #2f86e9; background:#fbfdff;">
-  <h4 style="margin:0 0 8px 0; color:#12365c;">{title}</h4>
-  <table style="border-collapse:collapse; width:100%; margin:8px 0;">
-    <tr>
-      <th style="padding:7px 8px; border:1px solid #d6e1ec; background:#eef6ff; text-align:left;">Control</th>
-      <th style="padding:7px 8px; border:1px solid #d6e1ec; background:#eef6ff; text-align:left;">Function</th>
-      <th style="padding:7px 8px; border:1px solid #d6e1ec; background:#eef6ff; text-align:left;">How to use</th>
-    </tr>
-    {rows}
-  </table>
-  <p style="margin:8px 0 0 0;"><b>Example:</b> {example}</p>
-</div>
-""")
-    return f"""
-<div style="margin-top:22px; padding-top:14px; border-top:2px solid #d8e6f3;">
-<h3 style="color:#14856f;">Control Functions and Usage Examples</h3>
-{''.join(blocks)}
-</div>
-"""
-
-
-def _figure(resource_path_func, filename, caption, width=760):
-    src = _asset_uri(resource_path_func, filename)
-    return f"""
-<div style="margin: 14px 0 22px 0;">
-  <img src="{src}" width="{width}" style="border:1px solid #cfd9e6; border-radius:6px;" />
-  <p style="margin:6px 0 0 0; color:#5f6f82; font-size:12px;">{caption}</p>
-</div>
-"""
-
-
-def _steps_block(heading, steps):
-    items = "".join(f"<li style='margin:8px 0;'>{step}</li>" for step in steps)
-    return f"""
-<div style="margin-top:18px;">
-  <h3 style="color:#14856f;">{heading}</h3>
-  <ol style="margin-top:8px; padding-left:24px;">{items}</ol>
-</div>
-"""
-
-
-def _workflow_html(resource_path_func, lang):
+def _workflow(lang):
     if lang == "zh":
-        title = "Gene2DiseaseTools 完整分析流程"
-        intro = (
-            "这一页把参考说明中的多条流程浓缩成一条主线：先导入数据，完成差异分析，"
-            "再把差异分析结果用于通路查询和疾病查询，随后进入富集分析，最后绘制图像。"
-            "红色文字可以跳转到对应页面；红色按钮名会直接跳到该页面的具体控件位置。"
+        return (
+            f"{APP_NAME} 完整分析流程",
+            f"{APP_NAME} 的全称是 {APP_FULL_NAME}。按手头的数据进入对应页面。红色页面名打开功能页，红色控件名定位到相应控件。",
+            [
+                ("start", "从矩阵开始", (
+                    f"在 {_link('raw_data', '数据矩阵分析')} 导入表达量或丰度矩阵。确认样本列、输入尺度、分组和对比方向后，运行差异分析。",
+                    f"在页面顶部展开“Setting”，设置“{zh_control_label('storage_import_folder')}”和“{zh_control_label('storage_output_folder')}”。通过“{zh_control_label('btn_from_cache')}”可选择本次会话生成的中间文件。",
+                )),
+                ("annotation", "从基因列表或单个基因开始", (
+                    f"将候选基因列表交给 {_link('gene_list', '基因集注释')}，查询疾病关联或 GO、KEGG、Reactome 注释。",
+                    f"使用 {_link('single_gene', '单基因关联')} 复核某个基因的疾病证据、相关基因和可用通路注释。",
+                )),
+                ("enrichment", "从差异结果开始", (
+                    f"进入 {_link('pathway', '基因集富集分析')}。预排序 GSEA 使用完整的排序特征表。ORA 使用定义清楚的前景与背景。ssGSEA 接受单个样本或单个数值剖面。",
+                )),
+                ("visualize", "从结果表开始作图", (
+                    f"在 {_link('vis', '科学可视化')} 选择图形模块，通过“{zh_control_label('btn_from_cache')}”或本地路径选文件，再点击该行的加载按钮。",
+                    f"火山图可使用 {_file('volcano_plot_data.csv')}。有分组的热图可使用 {_file('heatmap_matrix.csv')} 和 {_file('heatmap_group_config.csv')}。",
+                )),
+                ("agent", "通过对话运行分析", (
+                    f"在 {_link('ai_assistant', 'AI Assistant')} 中附上数据，并说明对比、阈值和需要的结果。可在“{zh_control_label('sidebar_help')}”中打开 AI Assistant 主题查看任务目录与复现记录。",
+                )),
+            ],
         )
-        steps = [
-            ("raw_data", "导入数据", "在 Data Matrix Analysis 载入表达量、丰度或其他 feature-by-sample 矩阵。"),
-            ("raw_data", "差异分析", "设置分析模式、样本分组、对比方向和统计方法，生成差异结果。"),
-            ("gene_list", "通路查询", "把显著基因列表送入 Gene Set Annotation，查询 GO/KEGG 等通路注释。"),
-            ("gene_list", "疾病查询", "用同一批差异基因查询疾病关联，并可进入单基因页复核重点基因。"),
-            ("pathway", "富集分析", "用差异分析结果表和 GMT 基因集运行 GSEA、GSVA 或 ssGSEA。"),
-            ("vis", "图像绘制", "从缓存或结果文件加载数据，绘制火山图、热图、气泡图、网络图和组合图。"),
-        ]
-        details = [
-            ("输入数据", "CSV、TXT、TSV 或 Excel 矩阵；第一列通常是 gene/protein/metabolite ID，后续列是样本。"),
-            ("差异结果", "包含 gene ID、log2FC、p value、adjusted p value 等列，是后续注释、富集和绘图的核心文件。"),
-            ("基因列表", "从差异结果中筛选显著上调、下调或全部显著基因，保存成一列 gene symbol 文件。"),
-            ("通路/疾病结果", "通路注释可导出 mapping 或 GMT；疾病关联可导出表格和网络绘图数据。"),
-            ("富集结果", "导出 enrichment result 和 plot-ready table，直接进入 Scientific Visualization 绘制气泡图等。"),
-        ]
-        operation_heading = "4. 详细操作主线"
-        operation_steps = [
-            (
-                f"进入 {_link('raw_data', 'Data Matrix Analysis')}，先在 "
-                f"{_target('raw_data', 'analysis_mode', 'Analysis Mode')} 选择分析类型。"
-                "普通数值矩阵选 General Numerical Analysis；转录组、蛋白组或代谢组数据选 Omics Feature Analysis。"
-            ),
-            (
-                f"点击 {_target('raw_data', 'add_file', 'Add File')} 选择输入矩阵；"
-                f"如果文件来自本软件缓存，也可以用 From Cache。选好后点击 "
-                f"{_target('raw_data', 'load_data', 'Load Data')} 读取数据，并检查样本列是否识别正确。"
-            ),
-            (
-                f"在 {_target('raw_data', 'sample_grouping', 'Sample Grouping')} 设置 control、treat 或其他组别。"
-                "可手动分组、自动识别分组名，或导入分组文件；随后设置 Contrast Setting，确认比较方向。"
-            ),
-            (
-                f"确认统计方法和阈值后点击 {_target('raw_data', 'run_analysis', 'Run Differential Analysis')}。"
-                "分析结束后保存完整差异表和筛选结果；这些文件会继续作为通路查询、疾病查询、富集分析和绘图输入。"
-            ),
-            (
-                f"把显著基因列表载入 {_link('gene_list', 'Gene Set Annotation')}。"
-                f"点击 {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} 查询 GO/KEGG 通路；"
-                f"点击 {_target('gene_list', 'query_diseases', 'Query Disease Associations')} 查询疾病关联。"
-            ),
-            (
-                f"对关键基因进入 {_link('single_gene', 'Single-Gene Association')}，输入 gene symbol 后检索，"
-                "用疾病证据、相关基因、GO 和 KEGG 信息辅助解释候选基因。"
-            ),
-            (
-                f"进入 {_link('pathway', 'Gene Set Enrichment Analysis')}，在 "
-                f"{_target('pathway', 'ranked_gene_table', 'Ranked Gene Table')} 放入差异结果表，"
-                "在 Gene Set GMT File 放入 Gene Set Annotation 导出的 GMT 或公共基因集，"
-                f"最后点击 {_target('pathway', 'run_enrichment', 'Run Enrichment Analysis')}。"
-            ),
-            (
-                f"进入 {_link('vis', 'Scientific Visualization')}，先在 "
-                f"{_target('vis', 'plot_modules', 'Plot Modules')} 选择图类型，再加载对应 plot-ready 文件。"
-                f"调整参数并预览后，点击 {_target('vis', 'save_image', 'Save Image')} 导出图片。"
-            ),
-        ]
-        next_title = "推荐点击顺序"
-        figure_caption = "主线截图示例：差异分析输入、分组设置、富集输入和可视化配置都来自参考文档。"
-        stage_title = "1. 一条完整分析线"
-        output_title = "2. 每一步产出什么"
-    else:
-        title = "Gene2DiseaseTools Complete Analysis Workflow"
-        intro = (
-            "This page condenses the reference manual into one route: import data, run differential analysis, "
-            "use the differential result for pathway and disease queries, run enrichment, then draw figures. "
-            "Red page names jump to pages; red control names jump to the matching control on that page."
-        )
-        steps = [
-            ("raw_data", "Import Data", "Load an expression, abundance, or feature-by-sample matrix."),
-            ("raw_data", "Differential Analysis", "Set analysis mode, groups, contrasts, and statistical method."),
-            ("gene_list", "Pathway Query", "Query GO/KEGG pathway annotations from significant genes."),
-            ("gene_list", "Disease Query", "Query disease associations and inspect important genes individually."),
-            ("pathway", "Enrichment", "Run GSEA, GSVA, or ssGSEA from differential results and GMT gene sets."),
-            ("vis", "Figure Drawing", "Draw volcano, heatmap, bubble, network, and composed figures."),
-        ]
-        details = [
-            ("Input data", "CSV, TXT, TSV, or Excel matrix; first column is the feature ID, remaining columns are samples."),
-            ("Differential result", "Contains gene ID, log2FC, p value, adjusted p value, and other fields used downstream."),
-            ("Gene list", "Significant up, down, or all differential genes saved as a one-column gene symbol file."),
-            ("Annotation result", "Pathway mappings/GMT files and disease association/network-ready tables."),
-            ("Enrichment result", "Enrichment tables and plot-ready exports for Scientific Visualization."),
-        ]
-        operation_heading = "4. Detailed Operating Route"
-        operation_steps = [
-            (
-                f"Open {_link('raw_data', 'Data Matrix Analysis')} and choose the data type in "
-                f"{_target('raw_data', 'analysis_mode', 'Analysis Mode')}. Use General Numerical Analysis for generic "
-                "numeric matrices and Omics Feature Analysis for transcriptomics, proteomics, or metabolomics data."
-            ),
-            (
-                f"Click {_target('raw_data', 'add_file', 'Add File')} to select the matrix. If it is already in cache, "
-                f"use From Cache. Then click {_target('raw_data', 'load_data', 'Load Data')} and check detected sample columns."
-            ),
-            (
-                f"Set control/treatment groups in {_target('raw_data', 'sample_grouping', 'Sample Grouping')}. "
-                "Use manual grouping, auto-detection, or a grouping file, then define the contrast direction."
-            ),
-            (
-                f"Confirm the statistical method and thresholds, then click "
-                f"{_target('raw_data', 'run_analysis', 'Run Differential Analysis')}. Save the full and filtered results."
-            ),
-            (
-                f"Load the significant gene list in {_link('gene_list', 'Gene Set Annotation')}. Click "
-                f"{_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} for pathway mapping and "
-                f"{_target('gene_list', 'query_diseases', 'Query Disease Associations')} for disease evidence."
-            ),
-            (
-                f"For a key gene, open {_link('single_gene', 'Single-Gene Association')}, enter a gene symbol, and review "
-                "disease evidence, related genes, GO, and KEGG information."
-            ),
-            (
-                f"Open {_link('pathway', 'Gene Set Enrichment Analysis')}. Put the differential result into "
-                f"{_target('pathway', 'ranked_gene_table', 'Ranked Gene Table')}, add a GMT file, then click "
-                f"{_target('pathway', 'run_enrichment', 'Run Enrichment Analysis')}."
-            ),
-            (
-                f"Open {_link('vis', 'Scientific Visualization')}. Choose a chart in "
-                f"{_target('vis', 'plot_modules', 'Plot Modules')}, load the matching plot-ready file, tune parameters, "
-                f"then click {_target('vis', 'save_image', 'Save Image')}."
-            ),
-        ]
-        next_title = "Recommended Click Order"
-        figure_caption = "Workflow screenshots from the reference document: differential input, grouping, enrichment input, and visualization setup."
-        stage_title = "1. One Complete Analysis Line"
-        output_title = "2. What Each Stage Produces"
-
-    step_cells = ""
-    for idx, (target, label, desc) in enumerate(steps, start=1):
-        arrow = "" if idx == len(steps) else '<td style="color:#8aa0b6; font-size:22px; padding:0 6px;">-&gt;</td>'
-        step_cells += f"""
-<td style="vertical-align:top; border:1px solid #cfd9e6; background:#ffffff; padding:10px; min-width:118px;">
-  <div style="color:#6d7f90; font-size:12px;">Step {idx}</div>
-  <div style="font-size:16px; margin:4px 0;">{_link(target, label)}</div>
-  <div style="font-size:12px; color:#40546a;">{desc}</div>
-</td>{arrow}
-"""
-
-    detail_rows = "".join(
-        f"<tr><td style='padding:8px; border:1px solid #d6e1ec; font-weight:700; color:#24435f;'>{k}</td>"
-        f"<td style='padding:8px; border:1px solid #d6e1ec;'>{v}</td></tr>"
-        for k, v in details
-    )
-
-    next_text = (
-        f"{_link('raw_data', 'Data Matrix Analysis')} -> "
-        f"{_link('gene_list', 'Gene Set Annotation')} / {_link('single_gene', 'Single-Gene Association')} -> "
-        f"{_link('pathway', 'Gene Set Enrichment Analysis')} -> "
-        f"{_link('vis', 'Scientific Visualization')}"
-    )
-
-    return f"""
-<div style="font-family:'Segoe UI','Microsoft YaHei',Arial,sans-serif; padding:20px; color:#263b50; line-height:1.75;">
-<h2 style="color:#1f6fab; border-bottom:2px solid #1f6fab; padding-bottom:8px;">{title}</h2>
-<p>{intro}</p>
-
-<h3 style="color:#14856f;">{stage_title}</h3>
-<table cellspacing="0" cellpadding="0" style="border-collapse:separate; border-spacing:0; margin:10px 0 16px 0;">
-<tr>{step_cells}</tr>
-</table>
-
-<h3 style="color:#14856f;">{output_title}</h3>
-<table style="border-collapse:collapse; width:100%; margin:10px 0;">{detail_rows}</table>
-
-<h3 style="color:#14856f;">3. {next_title}</h3>
-<p style="background:#fff7f7; border-left:4px solid #d71920; padding:10px 12px;">{next_text}</p>
-
-{_steps_block(operation_heading, operation_steps)}
-
-{_figure(resource_path_func, "data_matrix_analysis.png", figure_caption)}
-{_figure(resource_path_func, "data_matrix_grouping.png", "Sample Grouping / Group Editor example for statistical design.", 680)}
-{_figure(resource_path_func, "gene_set_enrichment.png", "Gene Set Enrichment Analysis input area: load ranked gene table and GMT gene sets.", 680)}
-{_figure(resource_path_func, "scientific_visualization.png", "Scientific Visualization configuration panel and plot module controls.", 520)}
-</div>
-"""
-
-
-def _raw_data_supplement(resource_path_func, lang):
-    if lang == "zh":
-        heading = "详细使用流程：Data Matrix Analysis"
-        bullets = [
-            f"准备输入矩阵：第一列为 feature ID，后续列为样本；样本名建议包含清晰分组信息，例如 control_1、treat_1。",
-            f"在 {_target('raw_data', 'analysis_mode', 'Analysis Mode')} 选择模式。普通数值数据用 General Numerical Analysis；组学数据用 Omics Feature Analysis，并按需要设置 ENSG ID 转基因名 或 omics type；只有第一列是 ENSG/ENSMUSG 时才勾选“将 ENSG ID 转换为基因名”。",
-            f"点击 {_target('raw_data', 'add_file', 'Add File')} 选择 CSV、TXT、TSV 或 Excel；从历史输出继续分析时用 From Cache。",
-            f"点击 {_target('raw_data', 'load_data', 'Load Data')} 后检查 Data Column Settings：确认 ID 列、样本列、数值列和缺失值处理是否正确。",
-            f"在 {_target('raw_data', 'sample_grouping', 'Sample Grouping')} 内建立分组。可手动分配样本，也可导入分组文件；分组完成后检查组名和样本数。",
-            "在 Contrast Setting 中选择比较方向，例如 treat vs control；方向会影响 log2FC 的正负号。",
-            "在 Differential Expression/Abundance Test 中选择统计方法。原有 ANOVA、Welch、Kruskal 保留；多组总体 p 值可以选择 BH 或更保守的 BY 校正。原始整数 count 的两组比较继续使用 PyDESeq2。",
-            f"点击 {_target('raw_data', 'run_analysis', 'Run Differential Analysis')} 运行。完成后导出完整差异结果、筛选结果和 plot-ready 文件。",
-            "把导出的显著基因列表送到 Gene Set Annotation，把完整差异表送到 Gene Set Enrichment Analysis 或 Scientific Visualization。",
-        ]
-        caption1 = "Data Matrix Analysis 的输入与列识别区域。"
-        caption2 = "Sample Grouping / Group Editor 示例，用于建立统计比较所需的分组设计。"
-    else:
-        heading = "Detailed Workflow: Data Matrix Analysis"
-        bullets = [
-            "Prepare a matrix with feature IDs in the first column and samples in subsequent columns; sample names should carry clear group labels.",
-            f"Choose the mode in {_target('raw_data', 'analysis_mode', 'Analysis Mode')}. Use General Numerical Analysis for generic numeric data and Omics Feature Analysis for omics data.",
-            f"Click {_target('raw_data', 'add_file', 'Add File')} for CSV, TXT, TSV, or Excel; use From Cache for previous tool outputs.",
-            f"Click {_target('raw_data', 'load_data', 'Load Data')} and verify ID columns, sample columns, numeric columns, and missing-value handling.",
-            f"Create groups in {_target('raw_data', 'sample_grouping', 'Sample Grouping')} by manual assignment, auto-detection, or a group file.",
-            "Set the contrast direction, such as treat vs control; this direction controls the sign of log2FC.",
-            "Choose a statistical method. ANOVA, Welch, and Kruskal remain available, with BH or the more conservative BY adjustment for omnibus p values. Two-group raw integer counts continue to use PyDESeq2. For independent strata, load a group design with Sample, Group, and Stratum columns, enable Stratified Fisher Combination, and select the stratum column.",
-            f"Click {_target('raw_data', 'run_analysis', 'Run Differential Analysis')}, then export full, filtered, and plot-ready results.",
-            "Send significant genes to Gene Set Annotation and the full ranked table to enrichment or visualization.",
-        ]
-        caption1 = "Data Matrix Analysis input and detected-column area."
-        caption2 = "Sample Grouping / Group Editor example for statistical design."
-    examples = [
-        (
-            "input_data_files",
-            "Input Data Files",
-            [
-                ("Analysis Mode", "Chooses whether the input is a general numeric matrix or an omics feature matrix.", "Select this first so downstream column checks and statistics use the right assumptions."),
-                ("General Numerical Analysis", "Uses generic numeric tests for tables such as scores, abundances, or measurements.", "Choose it when the rows are features and columns are samples but the data is not raw omics counts."),
-                ("Omics Feature Analysis", "Enables omics-oriented preprocessing, ENSG ID -> Gene Symbol conversion, and differential-expression style output.", "Choose it for transcriptome, proteome, metabolome, or other feature-by-sample omics matrices."),
-                ("ENSG ID -> Gene Symbol", "Converts transcriptome ENSG/ENSMUSG IDs to readable gene names.", "Enable Convert ENSG IDs to gene names only when the first column contains ENSG-style IDs and choose the matching ID Species."),
-                ("Add File", "Selects a local CSV, TSV, TXT, XLS, or XLSX matrix.", "Click it, choose the matrix file, then confirm the file path appears in the input row."),
-                ("From Cache", "Reuses files generated by this software.", "Use it when continuing from an earlier export instead of browsing the whole disk."),
-                ("Load Data", "Reads the selected file and populates column detection, preview, and grouping controls.", "Click it after Add File or From Cache; do not configure contrasts before the file is loaded."),
-            ],
-            "For a table with rows as genes and columns as control_1/control_2/treat_1/treat_2, choose Omics Feature Analysis, click Add File, select the CSV, then click Load Data.",
-        ),
-        (
-            "data_column_settings",
-            "Data Column Settings",
-            [
-                ("ID column", "Defines which column contains gene, protein, metabolite, or feature names.", "Use the first feature column unless your file has a separate annotation column."),
-                ("Sample columns", "Defines which columns enter differential analysis.", "Include only numeric sample columns; exclude notes, descriptions, or pathway columns."),
-                ("Custom Input", "Lets you manually define sample-to-group assignments.", "Use it when sample names do not contain clear group prefixes."),
-                ("Quick Generation", "Creates groups from sample-name prefixes or simple patterns.", "Use it when sample names already look like control_1 and treat_1."),
-                ("Group File Configuration", "Loads an external sample/group design file.", "Use it for complex studies, batches, or many groups."),
-            ],
-            "If the first column is GeneSymbol and the remaining columns are samples, set GeneSymbol as the ID column and assign sample columns to control and treatment groups.",
-        ),
-        (
-            "contrast_setting",
-            "Contrast Setting",
-            [
-                ("Test Group", "The experimental group used as the numerator of the comparison.", "Choose the disease, treated, high-risk, or case group."),
-                ("Control Group", "The baseline group used as the denominator of the comparison.", "Choose the healthy, untreated, low-risk, or reference group."),
-                ("Multi-group test groups", "Allows multiple groups to be compared against one reference.", "Use it for A/B/C vs Control workflows."),
-            ],
-            "For tumor vs normal analysis, choose tumor as Test Group and normal as Control Group so positive log2FC means higher in tumor.",
-        ),
-        (
-            "statistical_test_method",
-            "Statistical Test Method",
-            [
-                ("Test method", "Selects the statistical engine used for p values.", "Use t-test for simple two-group normalized data, ANOVA for multiple groups, and PyDESeq2 for raw integer RNA-seq counts."),
-                ("BH / BY", "Chooses how omnibus p values are corrected across features.", "BH is the default; select BY for a more conservative correction under arbitrary dependence."),
-                ("Stratified Fisher Combination", "Runs the selected test independently in each stratum and Fisher-combines gene-aligned raw p values.", "Use only for independent strata such as sex or cohort. Provide at least 2 strata and at least 2 samples per selected group within every stratum."),
-                ("p value / adjusted p value", "Controls significance filtering and downstream exports.", "Use adjusted p value for final biological interpretation when available."),
-                ("log2FC threshold", "Controls effect-size filtering.", "Use a larger threshold for stricter candidate lists."),
-            ],
-            "For two groups with normalized expression values, choose t-test, set adjusted p value <= 0.05 and |log2FC| >= 1 for a common first-pass screen.",
-        ),
-        (
-            "batch_correction",
-            "Batch Correction (Optional)",
-            [
-                ("Batch column", "Identifies sample batch labels used for correction.", "Use it only when the batch information is known and reliable."),
-                ("Correction method", "Applies the selected batch adjustment before testing.", "Enable it for multi-batch datasets; leave it off for single-batch data."),
-            ],
-            "If samples come from two sequencing runs, provide a group file with batch labels and enable batch correction before running differential analysis.",
-        ),
-        (
-            "run_and_export",
-            "Run and Export",
-            [
-                ("Run Differential Analysis", "Starts the selected statistical workflow.", "Click it after loading data, checking groups, selecting contrast, and choosing the method."),
-                ("Save results", "Exports the full and filtered differential results.", "Save both the complete table and the significant table so later modules have enough columns."),
-                ("Plot-ready cache", "Creates files formatted for visualization modules.", "Use these files from Scientific Visualization -> From Cache."),
-            ],
-            "Run the analysis once, inspect the result count, then save a full result table for GSEA and a filtered gene list for annotation.",
-        ),
-        (
-            "statistical_results",
-            "Statistical Results",
-            [
-                ("Result table", "Displays gene-level statistics such as log2FC, p value, adjusted p value, and direction.", "Sort or filter the table to inspect top candidates before export."),
-                ("Export buttons", "Save results for downstream pages.", "Use the full result for enrichment and the filtered result for gene-list annotation."),
-            ],
-            "After differential analysis, export the full result as ranked_gene_table.csv and use it in Gene Set Enrichment Analysis.",
-        ),
-    ]
     return (
-        _supplement_block(heading, bullets)
-        + _control_examples("raw_data", examples)
-        + _figure(resource_path_func, "data_matrix_analysis.png", caption1)
-        + _figure(resource_path_func, "data_matrix_grouping.png", caption2)
+        f"{APP_NAME} analysis workflow",
+        f"In {APP_NAME} ({APP_FULL_NAME}), start with the page that matches your input. Red page links open a tool and red control links locate the corresponding control.",
+        [
+            ("start", "Start with a matrix", (
+                f"Load an expression or abundance matrix in {_link('raw_data', 'Data Matrix Analysis')}. Check the sample columns, input scale, groups, and contrast direction before running differential analysis.",
+                "Expand <b>Setting</b> at the top of the page to set the Default Import Folder and Output Folder. Use From Cache to select intermediate files from the current session.",
+            )),
+            ("annotation", "Start with a gene list or an individual gene", (
+                f"Send candidate genes to {_link('gene_list', 'Gene Set Annotation')} for disease associations or GO, KEGG, and Reactome annotations.",
+                f"Open {_link('single_gene', 'Single-Gene Association')} to review a gene's disease evidence, related genes, and available pathway annotations.",
+            )),
+            ("enrichment", "Start with differential results", (
+                f"Open {_link('pathway', 'Gene Set Enrichment Analysis')}. Use a complete ranked feature table for preranked GSEA. Define a foreground and background for ORA. Use one sample or one numeric profile for ssGSEA.",
+            )),
+            ("visualize", "Plot an existing result", (
+                f"Choose a module in {_link('vis', 'Scientific Visualization')}. Select a local file or use From Cache, then click Load Data on that input row.",
+                f"Use {_file('volcano_plot_data.csv')} for a volcano plot, or pair {_file('heatmap_matrix.csv')} with {_file('heatmap_group_config.csv')} for a grouped heatmap.",
+            )),
+            ("agent", "Run an analysis from chat", (
+                f"Attach data in {_link('ai_assistant', 'AI Assistant')} and specify the contrast, thresholds, and deliverables. The AI Assistant Help topic explains the task folder and reproduction records.",
+            )),
+        ],
     )
 
 
-def _gene_list_supplement(resource_path_func, lang):
+def _raw_data(lang):
+    title = "数据矩阵分析" if lang == "zh" else "Data Matrix Analysis"
+    intro = (
+        "按页面区域逐项说明导入、分组、对比、统计方法和导出控件，并提供输入模板与结果衔接。"
+        if lang == "zh" else
+        "Use the control-by-control guide for import, groups, contrasts, statistics, and export, with input templates and downstream file guidance."
+    )
+    return title, intro, matrix_reference_sections(lang, _target)
+
+
+def _gene_list(lang):
     if lang == "zh":
-        heading = "详细使用流程：Gene Set Annotation"
-        bullets = [
-            "从差异分析结果中筛选显著基因，整理为一列 gene symbol、Entrez ID 或软件支持的基因 ID。",
-            f"在 {_target('gene_list', 'add_gene_file', 'Browse...')} 或 From Cache 选择基因列表，然后点击 {_target('gene_list', 'load_gene_list', 'Load Data')}。",
-            "检查加载日志，确认基因数量、重复项和空值；必要时回到差异结果中重新筛选。",
-            f"点击 {_target('gene_list', 'query_diseases', 'Query Disease Associations')} 获得疾病关联、证据来源和网络绘图数据。",
-            f"点击 {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} 获得 GO、KEGG 和 Reactome 通路映射；Reactome 可选择内置 V97 注释或官方在线富集。",
-            "保存 pathway mapping、Reactome 摘要、GMT、疾病关联表和 network-ready 数据。Reactome overlap GMT 仅表示本次输入的交集，正式富集应使用完整基因集。",
-        ]
-        caption = "Gene Set Annotation 输入区：加载基因列表后可分别执行疾病关联和通路注释。"
-    else:
-        heading = "Detailed Workflow: Gene Set Annotation"
-        bullets = [
-            "Filter significant genes from the differential result and save one supported gene ID column.",
-            f"Select the gene list with {_target('gene_list', 'add_gene_file', 'Browse...')} or From Cache, then click {_target('gene_list', 'load_gene_list', 'Load Data')}.",
-            "Check the loading log for gene count, duplicates, and empty values.",
-            f"Click {_target('gene_list', 'query_diseases', 'Query Disease Associations')} for disease evidence and network-ready data.",
-            f"Click {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')} for GO, KEGG, and Reactome mappings; Reactome can use bundled V97 annotations, official online enrichment, or annotation-only official batches without global P-values/FDR for more than 5,000 identifiers.",
-            "Save pathway mappings, Reactome summaries, GMT files, disease tables, and network-ready data. The Reactome overlap GMT contains only submitted genes; use the full collection for enrichment.",
-        ]
-        caption = "Gene Set Annotation input area for disease and pathway annotation."
-    examples = [
-        (
-            "upload_gene_list_file",
-            "Upload Gene List File",
+        return (
+            "基因集注释",
+            "用一批基因查询疾病关联或通路注释，并导出后续可视化或富集分析所需的表格。",
             [
-                ("Browse...", "Selects a local gene-list file.", "Use a one-column gene symbol file exported from differential analysis."),
-                ("From Cache", "Selects a gene list generated by this application.", "Use it when continuing directly from Data Matrix Analysis output."),
-                ("Load Data", "Reads the selected gene list and checks its content.", "Click it before running disease or pathway queries."),
+                ("upload_gene_list_file", "导入基因列表", (
+                    f"通过 {_target('gene_list', 'add_gene_file', zh_control_label('btn_browse_ellipsis'))} 或“{zh_control_label('btn_from_cache')}”选择列表，再点击 {_target('gene_list', 'load_gene_list', zh_control_label('btn_load_data'))}。列表可用一列基因符号，保留列标题。",
+                    "核对标识符类型和物种。用源自差异分析的列表时，先确认其筛选指标、阈值和表达方向。",
+                )),
+                ("disease_association_query", "查询疾病关联", (
+                    f"如需缩小范围，先填写“{zh_control_label('page3_label_disease_filter')}”输入框，再点击 {_target('gene_list', 'query_diseases', zh_control_label('page3_btn_query_diseases'))}。查询后结合关联分数和数据库证据阅读结果。",
+                )),
+                ("disease_selection", "选择疾病", (
+                    "在疾病选择区勾选要查看的疾病，再检查对应的基因及关联分数。需要比较多个疾病时，可保留多个选项。",
+                )),
+                ("query_results", "导出疾病结果", (
+                    "“保存结果”用于留存查询表。“保存网络图数据”导出 Network Chart 的输入。作图前核对基因、疾病和关联分数字段。",
+                )),
+                ("pathway_annotation_query", "查询通路和管理物种", (
+                    f"选择 GO、KEGG 或 Reactome，再点击 {_target('gene_list', 'query_pathways', zh_control_label('page3_btn_query_pathways'))}。可用“{zh_control_label('page3_checkbox_pathway_input_filter')}”限制输入行。导出前检查使用的物种与资源。",
+                    "KEGG 物种管理提供在线物种列表、下载和本地导入。可搜索物种代码或名称，再选择要使用的 KEGG 层级资源。",
+                )),
+                ("pathway_gene_mapping", "导出映射和基因集", (
+                    "“保存通路查询结果”可导出通路与命中基因的映射及相应 GMT。运行标准预排序 GSEA 时，使用与研究物种匹配的完整基因集库。",
+                    "GMT 每行一个基因集，先写名称和描述或稳定 ID，之后列出成员基因，各字段用制表符分隔。",
+                )),
+                ("go_annotation_information", "查看 GO 和 Reactome 注释", (
+                    "可按 GO 的 Biological Process、Molecular Function、Cellular Component 阅读归类。检查 Reactome 的通路名称和稳定 ID。解释富集显著性时，使用基因集富集分析的统计结果。",
+                )),
             ],
-            "Save significant genes as significant_genes.csv, click Browse..., select the file, then click Load Data.",
-        ),
-        (
-            "disease_association_query",
-            "Disease Association Query",
-            [
-                ("Query Disease Associations", "Searches disease evidence for every loaded gene.", "Click it after the gene list is loaded and the target disease filters are set."),
-                ("Disease filter", "Limits output to relevant disease names or categories.", "Use keywords such as cancer, diabetes, or inflammation when the list is broad."),
-                ("Save network data", "Exports gene-disease relationships for network plotting.", "Use this output in Scientific Visualization -> Network charts."),
-            ],
-            "Load a list of 120 significant genes, set disease keyword to cancer, then click Query Disease Associations and export network data.",
-        ),
-        (
-            "disease_selection",
-            "Disease Selection (after query)",
-            [
-                ("Disease checkboxes", "Selects which returned disease terms remain in the result.", "Keep terms relevant to the biological question and uncheck unrelated broad categories."),
-                ("Select all / clear", "Quickly changes the disease selection.", "Use clear when the result has many weakly related disease terms."),
-            ],
-            "After querying, keep cardiovascular disease and myocardial infarction terms, then export only the selected relationships.",
-        ),
-        (
-            "query_results",
-            "Query Results",
-            [
-                ("Disease result table", "Shows gene-disease evidence and related metadata.", "Sort by evidence or gene name to find high-priority candidates."),
-                ("Save gene list", "Exports the loaded or filtered gene set.", "Use it to preserve the exact list used for annotation."),
-            ],
-            "Use the result table to identify high-degree disease genes, then inspect one of them in Single-Gene Association.",
-        ),
-        (
-            "pathway_annotation_query",
-            "Pathway Annotation Query",
-            [
-                ("Pathway keyword filter", "Restricts pathway output to a topic.", "Use apoptosis, immune, metabolism, or other pathway keywords when needed."),
-                ("Reactome mode", "Selects reproducible bundled annotation or optional official online enrichment.", "Use bundled V97 for offline mapping; online mode adds p-value/FDR and falls back locally if the service is unavailable."),
-                ("Query Pathway Annotations", "Maps loaded genes to GO/KEGG/Reactome records.", "Click it after the gene list is loaded; leave the keyword empty for a full scan."),
-                ("Save pathway results", "Exports pathway mappings, Reactome summary/metadata, and overlap GMT files.", "Use the bundled full Reactome GMT—not the query-overlap GMT—for formal enrichment."),
-            ],
-            "Load upregulated genes, leave the filter blank, click Query Pathway Annotations, then save the GMT for enrichment.",
-        ),
-        (
-            "pathway_gene_mapping",
-            "Pathway-Gene Mapping",
-            [
-                ("Mapping table", "Shows which loaded genes belong to each pathway.", "Use it to explain why a pathway appears in downstream figures."),
-                ("Export mapping", "Saves pathway-to-gene relationships.", "Use it for pathway network or chord plots."),
-            ],
-            "Export the mapping table and use it to draw a gene-pathway chord chart.",
-        ),
-        (
-            "go_annotation_information",
-            "GO Annotation Information",
-            [
-                ("GO result table", "Shows biological process, molecular function, and cellular component annotations.", "Use it to add functional interpretation to candidate genes."),
-                ("GO export", "Saves GO annotations for reports or figures.", "Use exported GO data for classification plots or supplementary tables."),
-            ],
-            "Use GO Biological Process terms to summarize whether the gene list is enriched for immune activation or cell-cycle regulation.",
-        ),
-    ]
-    return _supplement_block(heading, bullets) + _control_examples("gene_list", examples) + _figure(resource_path_func, "gene_set_annotation.png", caption)
-
-
-def _single_gene_supplement(resource_path_func, lang):
-    if lang == "zh":
-        heading = "详细使用流程：Single-Gene Association"
-        bullets = [
-            "当差异结果、疾病网络或通路结果提示某个关键基因时，进入单基因页面复核。",
-            f"在 {_target('single_gene', 'gene_name', 'Gene Name')} 输入标准 gene symbol，例如 TP53、APP 或 EGFR。",
-            f"点击 {_target('single_gene', 'search_disease', 'Search Disease Associations')} 检索疾病证据、相关基因、GO 和 KEGG 信息。",
-            "优先查看疾病证据来源和关联强度，再结合差异分析方向判断基因是否适合作为候选标志物。",
-            "单基因页用于解释重点基因，不替代 Data Matrix Analysis 的矩阵级统计。"
-        ]
-        caption = "Single-Gene Association 输入区，适合复核一个候选基因。"
-    else:
-        heading = "Detailed Workflow: Single-Gene Association"
-        bullets = [
-            "Use this page when a key gene appears in differential, network, or pathway results.",
-            f"Enter a standard gene symbol in {_target('single_gene', 'gene_name', 'Gene Name')}, such as TP53, APP, or EGFR.",
-            f"Click {_target('single_gene', 'search_disease', 'Search Disease Associations')} to retrieve disease evidence, related genes, GO, and KEGG information.",
-            "Review evidence sources and association strength, then interpret them together with differential direction.",
-            "This page explains candidate genes; it does not replace matrix-level statistics.",
-        ]
-        caption = "Single-Gene Association input area for one candidate gene."
-    examples = [
-        (
-            "gene_query",
-            "Gene Query",
-            [
-                ("Gene Name", "Accepts one standard gene symbol.", "Enter symbols such as TP53, APP, EGFR, or IL6; avoid aliases when possible."),
-                ("Search Disease Associations", "Queries disease links, related genes, GO, and KEGG information for the entered gene.", "Click it after entering one gene symbol."),
-            ],
-            "Enter TP53 in Gene Name, click Search Disease Associations, then review cancer-related evidence and pathway annotations.",
-        ),
-        (
-            "association_results",
-            "Association Results",
-            [
-                ("Disease evidence", "Lists diseases associated with the queried gene.", "Use it to support interpretation of a candidate gene."),
-                ("Related genes", "Shows genes connected to the queried gene.", "Use related genes to expand a hypothesis or build a small validation panel."),
-                ("GO / KEGG details", "Adds functional context.", "Use these annotations in reports or manuscript notes."),
-            ],
-            "For a key differential gene, use the disease evidence and KEGG records to decide whether it should be highlighted in the final figure.",
-        ),
-    ]
-    return _supplement_block(heading, bullets) + _control_examples("single_gene", examples) + _figure(resource_path_func, "single_gene_association.png", caption, 520)
-
-
-def _pathway_supplement(resource_path_func, lang):
-    if lang == "zh":
-        heading = "详细使用流程：Gene Set Enrichment Analysis"
-        bullets = [
-            f"在 {_target('pathway', 'ranked_gene_table', 'Ranked Gene Table')} 选择差异分析导出的完整结果表，至少应包含 gene ID 和 log2FC 或可排序统计量。",
-            f"在 {_target('pathway', 'gmt_file', 'Gene Set GMT File')} 选择 Gene Set Annotation 导出的 GMT 或公共基因集 GMT。",
-            f"在 {_target('pathway', 'method_settings', 'Analysis Method')} 中选择 GSEA、GSVA 或 ssGSEA；GSEA 通常适合有 log2FC 排序的差异结果。",
-            f"在 {_target('pathway', 'threshold_settings', 'Threshold / FDR Settings')} 设置 FDR、p value 或展示阈值。",
-            "通路去冗余是可选后处理，默认关闭。只有需要精简展示时才勾选：GO 使用 Wang 语义相似度，KEGG/Reactome/自定义基因集使用基因重叠；原始富集统计不会被重算。",
-            f"点击 {_target('pathway', 'run_enrichment', 'Run Enrichment Analysis')} 运行，并在结果区检查显著通路、NES、p value 和 FDR。",
-            "保存 Gene Set Enrichment Results 和 Save Plotting Data。后者可直接用于气泡图、山脊图、上下调通路图或网络通路图。",
-        ]
-        caption = "Gene Set Enrichment Analysis 输入区：差异表 + GMT 是核心输入。"
-    else:
-        heading = "Detailed Workflow: Gene Set Enrichment Analysis"
-        bullets = [
-            f"Choose the full differential result in {_target('pathway', 'ranked_gene_table', 'Ranked Gene Table')}; it should contain gene IDs and log2FC or another ranking statistic.",
-            f"Choose a GMT file in {_target('pathway', 'gmt_file', 'Gene Set GMT File')}, either exported from Gene Set Annotation or downloaded from public gene sets.",
-            f"Select GSEA, GSVA, or ssGSEA in {_target('pathway', 'method_settings', 'Analysis Method')}. GSEA is suited to log2FC-ranked differential results.",
-            f"Set FDR, p value, or display thresholds in {_target('pathway', 'threshold_settings', 'Threshold / FDR Settings')}.",
-            "Pathway redundancy reduction is optional and disabled by default. Enable it only for a simplified view: GO uses Wang semantic similarity, while KEGG/Reactome/custom sets use gene overlap; raw enrichment statistics are not recomputed.",
-            f"Click {_target('pathway', 'run_enrichment', 'Run Enrichment Analysis')} and review significant pathways, NES, p values, and FDR.",
-            "Save enrichment results and plotting data for bubble, ridge, up/down pathway, and pathway network charts.",
-        ]
-        caption = "Gene Set Enrichment Analysis input area: differential table plus GMT gene sets."
-    examples = [
-        (
-            "file_upload",
-            "File Upload",
-            [
-                ("Ranked Gene Table", "Selects the differential result table used for ranking genes.", "Use the full differential table, not only the significant subset, when running GSEA."),
-                ("Gene Set GMT File", "Selects pathway or gene-set definitions.", "Use GMT exported from Gene Set Annotation or a public database."),
-                ("Browse...", "Selects a local file.", "Use it when the input is outside the application cache."),
-                ("From Cache", "Selects a previous application output.", "Use it for Data Matrix Analysis results or Gene Set Annotation GMT output."),
-                ("Load Data", "Reads and validates the selected table or GMT.", "Click it before changing method settings if column choices depend on the file."),
-            ],
-            "Choose analysis_result_full.csv as Ranked Gene Table, choose exported_pathways.gmt as Gene Set GMT File, then load both files.",
-        ),
-        (
-            "analysis_method",
-            "Analysis Method",
-            [
-                ("GSEA", "Tests whether gene sets are enriched at the top or bottom of a ranked list.", "Use it for differential tables with log2FC or another ranking statistic."),
-                ("GSVA / ssGSEA", "Scores gene-set activity across samples.", "Use these modes when the input is an expression matrix rather than only a ranked result."),
-                ("Ranking metric", "Defines how genes are ordered.", "Use log2FC for direction-focused ranking or statistic score when available."),
-            ],
-            "For differential expression output, choose GSEA and rank genes by log2FC.",
-        ),
-        (
-            "threshold_fdr_settings",
-            "Threshold / FDR Settings",
-            [
-                ("FDR threshold", "Controls which enriched pathways are treated as significant.", "Use 0.25 for exploratory GSEA or 0.05 for stricter reporting."),
-                ("p value threshold", "Adds a nominal significance filter.", "Use it together with FDR, not as the only criterion."),
-                ("Top N display", "Limits how many pathways are prepared for plotting.", "Use a smaller number for clean figures."),
-            ],
-            "Set FDR <= 0.25 for first-pass GSEA, then export top pathways for a bubble plot.",
-        ),
-        (
-            "run_controls",
-            "Run Controls",
-            [
-                ("Run Enrichment Analysis", "Starts the enrichment calculation.", "Click it only after ranked table and GMT are both loaded."),
-                ("Progress / log output", "Shows analysis status and warnings.", "Check it for missing genes, empty gene sets, or column-detection problems."),
-            ],
-            "After loading files and choosing GSEA, click Run Enrichment Analysis and wait for the result table to populate.",
-        ),
-        (
-            "optional_redundancy",
-            "Optional Pathway Redundancy Reduction",
-            [
-                ("Remove redundant pathways", "Explicitly enables post-enrichment simplification.", "Leave it unchecked for the unchanged full result."),
-                ("Auto", "Uses GO Wang similarity or gene overlap according to the collection.", "Use it when one run contains known GO or pathway gene sets."),
-                ("Wang cutoff", "Controls GO semantic-similarity pruning.", "The default 0.70 removes only pairs with similarity strictly above 0.70."),
-                ("Jaccard / Overlap", "Controls KEGG/Reactome/custom gene-set redundancy.", "Defaults are Jaccard 0.25 or Overlap 0.50 with at least three shared genes."),
-            ],
-            "Run enrichment unchanged by leaving the option off; enable Auto only when a representative-pathway view is required.",
-        ),
-        (
-            "enrichment_results",
-            "Enrichment Results",
-            [
-                ("Gene Set Enrichment Results", "Displays enriched pathways and statistics such as NES, p value, and FDR.", "Sort by FDR or NES to select pathways for interpretation."),
-                ("Save Analysis Results", "Exports the full enrichment table.", "Use it for supplementary tables."),
-                ("Save Plotting Data", "Exports plot-ready data.", "Use it in Scientific Visualization for bubble, ridge, pathway, or network-pathway charts."),
-            ],
-            "Save Analysis Results for the report, then Save Plotting Data and draw an enrichment bubble plot.",
-        ),
-    ]
-    return _supplement_block(heading, bullets) + _control_examples("pathway", examples) + _figure(resource_path_func, "gene_set_enrichment.png", caption, 680)
-
-
-def _vis_supplement(resource_path_func, lang):
-    if lang == "zh":
-        heading = "详细使用流程：Scientific Visualization"
-        bullets = [
-            f"先在 {_target('vis', 'plot_modules', 'Plot Modules')} 选择图类型。差异结果通常对应 Volcano Plot、Heatmap；富集结果对应 Bubble、Ridge、Pathway；疾病关联结果对应 Network。",
-            "优先使用 From Cache 选择 Data Matrix Analysis、Gene Set Annotation 或 Enrichment 导出的 plot-ready CSV。",
-            f"以火山图为例，在 {_target('vis', 'volcano_data_file', 'Data File')} 选择差异结果，点击 Load Data 后设置 log2FC、p value、颜色、标签和展示数量。",
-            f"点击 {_target('vis', 'draw_plot', 'Generate Plot')} 预览。若文字拥挤，可减少标签数量、放大图像、调整 padding 或关闭图例。",
-            f"确认预览后点击 {_target('vis', 'save_image', 'Save Image')}，按论文、报告或补充图需要选择 PNG、SVG 或 PDF。",
-            "多张图需要组合时，进入 Figure Composer 继续排版，保持相同字体、颜色和图例风格。",
-        ]
-        caption1 = "Scientific Visualization 参数配置示例。"
-        caption2 = "Volcano Plot 预览示例；同类流程也适用于热图、气泡图、网络图和组合图。"
-    else:
-        heading = "Detailed Workflow: Scientific Visualization"
-        bullets = [
-            f"Choose a chart in {_target('vis', 'plot_modules', 'Plot Modules')}. Differential results fit Volcano/Heatmap; enrichment results fit Bubble/Ridge/Pathway; disease outputs fit Network.",
-            "Prefer From Cache for plot-ready CSV files exported by the analysis pages.",
-            f"For a volcano plot, select the differential result in {_target('vis', 'volcano_data_file', 'Data File')}, load it, then set log2FC, p value, colors, labels, and display limits.",
-            f"Click {_target('vis', 'draw_plot', 'Generate Plot')} and inspect the preview. Reduce labels, maximize, adjust padding, or hide legends if crowded.",
-            f"Click {_target('vis', 'save_image', 'Save Image')} and export PNG, SVG, or PDF as needed.",
-            "For multi-panel figures, continue in Figure Composer and keep fonts, colors, and legends consistent.",
-        ]
-        caption1 = "Scientific Visualization parameter panel example."
-        caption2 = "Volcano Plot preview example; the same pattern applies to heatmaps, bubble plots, networks, and composed panels."
-    examples = [
-        (
-            "plot_modules",
-            "Plot Modules",
-            [
-                ("Chart category", "Groups related charts such as Expression & QC, Enrichment, Network, and Composition.", "Choose a category first to narrow the chart list."),
-                ("Chart type", "Selects the exact plot module.", "Use Volcano Plot for differential results, Bubble Plot for enrichment, Network Chart for relationship tables."),
-                ("Sub-navigation buttons", "Quickly switch between common charts.", "Use them when comparing several plots from the same data source."),
-            ],
-            "Choose Enrichment as the category, select Bubble Plot, then load the plot-ready enrichment table.",
-        ),
-        (
-            "input_mode",
-            "Input Mode",
-            [
-                ("Single mode", "Draws one chart from one dataset.", "Use it for a single comparison such as treat vs control."),
-                ("Multi-group mode", "Draws or compares multiple datasets.", "Use it for several contrasts or several cohorts."),
-                ("From Cache", "Adds application-generated result files.", "Use it to avoid manually locating plot-ready CSV files."),
-            ],
-            "For three differential comparisons, switch to Multi-group mode and add each comparison result from cache.",
-        ),
-        (
-            "column_settings",
-            "Column Settings",
-            [
-                ("Gene / label column", "Defines the text label used in the chart.", "Use gene_name or pathway_name when available."),
-                ("p value / FDR column", "Defines significance values.", "Choose padj/FDR for confirmatory plots or raw pvalue for exploratory plots."),
-                ("Effect or score column", "Defines the plotted magnitude.", "Use log2FC for volcano plots and NES or enrichment score for pathway plots."),
-            ],
-            "For a volcano plot, set gene_name as label, choose padj or pvalue as the significance metric, and use log2fc as the effect column.",
-        ),
-        (
-            "parameter_settings",
-            "Parameter Settings",
-            [
-                ("Threshold controls", "Set p value, FDR, log2FC, top-N, or score cutoffs.", "Start with common thresholds, then tune for readability."),
-                ("Color controls", "Set colors for groups, up/down directions, or chart elements.", "Use consistent colors across related figures."),
-                ("Label controls", "Control which points, pathways, or genes receive text labels.", "Label only the most important features to avoid clutter."),
-                ("Generate Plot", "Draws the chart in the preview area.", "Click it after loading data and checking columns."),
-            ],
-            "For a volcano plot, choose padj or raw pvalue, set its threshold plus |log2FC| >= 1, label the top 10 genes, then click Generate Plot.",
-        ),
-        (
-            "display_settings",
-            "Display Settings",
-            [
-                ("Show legend", "Turns legends on or off.", "Hide legends when labels already explain all groups."),
-                ("Grid / background", "Controls visual scaffolding.", "Use light grids for quantitative comparison and clean backgrounds for presentation figures."),
-                ("Top N / maximum items", "Limits how much data appears.", "Reduce this value when labels overlap."),
-            ],
-            "For a pathway bubble plot, show only the top 20 pathways and keep the legend visible.",
-        ),
-        (
-            "colors",
-            "Colors",
-            [
-                ("Palette controls", "Set chart color themes.", "Use a consistent palette for all figures in the same report."),
-                ("Custom color swatches", "Override individual group or element colors.", "Use this for disease/control or up/down color consistency."),
-            ],
-            "Set upregulated genes to red and downregulated genes to blue, then reuse those colors in heatmap annotations.",
-        ),
-        (
-            "size_text_settings",
-            "Size and Text Settings",
-            [
-                ("Figure width / height", "Controls output canvas size.", "Increase width for long pathway names or many categories."),
-                ("Title / label / tick font size", "Controls text readability.", "Use larger labels for slides and smaller labels for dense supplementary figures."),
-                ("Padding / rotation", "Prevents text overlap.", "Rotate tick labels or increase padding when names are long."),
-            ],
-            "For a report figure, set width to 8, height to 6, title font to 14, label font to 11, then preview before saving.",
-        ),
-        (
-            "preview_save",
-            "Preview and Save",
-            [
-                ("Preview area", "Shows the generated chart before export.", "Check labels, legends, and whitespace before saving."),
-                ("Save Image", "Exports the current figure.", "Choose PNG for quick reports, SVG/PDF for vector editing or publication workflows."),
-                ("Figure Composer", "Combines multiple charts into one panel.", "Use it after generating several single figures."),
-            ],
-            "Generate a volcano plot, inspect the preview, click Save Image, and export SVG for later editing.",
-        ),
-    ]
+        )
     return (
-        _supplement_block(heading, bullets)
-        + _control_examples("vis", examples)
-        + _figure(resource_path_func, "scientific_visualization.png", caption1, 520)
-        + _figure(resource_path_func, "volcano_preview.png", caption2, 520)
+        "Gene Set Annotation",
+        "Query disease associations or pathway annotations for a list of genes and export tables for visualization or enrichment.",
+        [
+            ("upload_gene_list_file", "Load a gene list", (
+                f"Choose {_target('gene_list', 'add_gene_file', 'From local')} or From Cache, then click {_target('gene_list', 'load_gene_list', 'Load Data')}. A list can use one headered column of gene symbols.",
+                "Check the identifier type and species. For a list derived from differential analysis, check the filter metric, threshold, and direction used to create it.",
+            )),
+            ("disease_association_query", "Query disease associations", (
+                f"Enter a disease name filter if you need to narrow the lookup, then click {_target('gene_list', 'query_diseases', 'Query Disease Associations')}. Review the association scores alongside the database evidence.",
+            )),
+            ("disease_selection", "Select diseases", (
+                "Choose diseases in the selection panel after the query. Review the associated genes and scores, and select multiple diseases to compare their entries.",
+            )),
+            ("query_results", "Export disease results", (
+                "Use Export Results for the query table and Export Network Table for Network Chart. Check the gene, disease, and score fields before drawing.",
+            )),
+            ("pathway_annotation_query", "Query pathways and manage species", (
+                f"Select GO, KEGG, or Reactome and click {_target('gene_list', 'query_pathways', 'Query Pathway Annotations')}. Apply a pathway filter to narrow the displayed results and check the species and resource before exporting.",
+                "KEGG species management supports an online organism list, downloads, and local imports. Search by organism code or name and select a compatible KEGG hierarchy.",
+            )),
+            ("pathway_gene_mapping", "Export mappings and gene sets", (
+                "Use Export Pathway Mapping to save pathway-to-hit mappings and applicable GMT files. For standard preranked GSEA, supply a complete gene-set collection for the study species.",
+                "Each GMT row contains the set name, a description or stable ID, and the member genes, separated by tabs.",
+            )),
+            ("go_annotation_information", "Review GO and Reactome annotations", (
+                "Review GO terms by Biological Process, Molecular Function, and Cellular Component. Check Reactome pathway names and stable IDs. Use the statistical results from Gene Set Enrichment Analysis to interpret enrichment significance.",
+            )),
+        ],
     )
 
 
-def _supplement_block(heading, bullets):
-    items = "".join(f"<li style='margin:8px 0;'>{item}</li>" for item in bullets)
-    return f"""
-<div style="margin-top:22px; padding-top:14px; border-top:2px solid #d8e6f3;">
-<h3 style="color:#14856f;">{heading}</h3>
-<ol style="padding-left:24px;">{items}</ol>
-</div>
-"""
+def _single_gene(lang):
+    if lang == "zh":
+        return (
+            "单基因关联",
+            "查看某个基因的疾病证据、相关基因和可用的 GO、KEGG 注释。",
+            [
+                ("gene_query", "输入基因并搜索", (
+                    f"在 {_target('single_gene', 'gene_name', zh_control_label('page1_label_gene_name'))} 后的输入框填写待查询基因的标准符号，再点击 {_target('single_gene', 'search_disease', zh_control_label('page1_btn_search'))}。当前疾病查询以 human 为默认解析物种。若结果为空，先核对符号所属物种、标准名称、别名和网络连接。",
+                )),
+                ("association_results", "解读和保存结果", (
+                    "结合 Open Targets 的证据与分数解读疾病关联。相关基因可从 STRING 网络查看，并可结合 GO 功能与 KEGG 通路做后续核查。",
+                    f"点击“保存结果”可导出查询内容。需要一次查询多个基因时，可进入 {_link('gene_list', '基因集注释')}。",
+                )),
+            ],
+        )
+    return (
+        "Single-Gene Association",
+        "Review disease evidence, related genes, and available GO and KEGG annotations for an individual gene.",
+        [
+            ("gene_query", "Enter a gene and search", (
+                f"Enter the standard symbol for the gene of interest in {_target('single_gene', 'gene_name', 'Gene Name')}, then click {_target('single_gene', 'search_disease', 'Search Disease Associations')}. The current disease lookup resolves identifiers using human by default. For an empty result, check the symbol's organism, standard name, aliases, and connection.",
+            )),
+            ("association_results", "Interpret and export results", (
+                "Read disease associations alongside Open Targets evidence and scores. Review related genes from STRING and use GO functions and KEGG pathways for follow-up.",
+                f"Use Export Results to save the query. Use {_link('gene_list', 'Gene Set Annotation')} for batch lookup.",
+            )),
+        ],
+    )
 
 
-_SUPPLEMENTS = {
-    "help_raw_data_html": _raw_data_supplement,
-    "help_gene_list_html": _gene_list_supplement,
-    "help_single_gene_html": _single_gene_supplement,
-    "help_pathway_html": _pathway_supplement,
-    "help_vis_html": _vis_supplement,
+def _pathway(lang):
+    if lang == "zh":
+        return (
+            "基因集富集分析",
+            "按问题选择预排序 GSEA、ORA、ORA + GSEA，或单剖面 ssGSEA。",
+            [
+                ("file_upload", "分别加载特征表和基因集", (
+                    f"在 {_target('pathway', 'ranked_gene_table', zh_control_label('page4_label_data_file'))} 所在行选择输入表，点击“{zh_control_label('page4_btn_load_data')}”。在 {_target('pathway', 'gmt_file', zh_control_label('page4_label_gmt_file'))} 所在行选择 CSV、GMT 或 KEGG 层级资源，点击“{zh_control_label('page4_btn_load_gene_sets')}”。两个输入行都可以通过“From Cache”选文件。",
+                    f"预排序 GSEA 使用完整差异表{_file('pvalue_results.csv')}和完整基因集库。检查物种和 ID 类型是否匹配。",
+                )),
+                ("analysis_method", "选择与输入匹配的方法", (
+                    f"在 {_target('pathway', 'method_settings', zh_control_label('page4_group_method'))} 中，GSEA 使用包含所有可排序特征的表格及带方向的连续统计量，如 log2FC。ORA 使用筛选集，ORA + GSEA 会分别输出两种方法的结果。",
+                    "单剖面 ssGSEA 对一个样本或指定数值列进行评分。将剖面分数作为富集活性指标解读。",
+                )),
+                ("threshold_fdr_settings", "设置阈值、前景和背景", (
+                    f"在 {_target('pathway', 'threshold_settings', zh_control_label('page4_group_fdr'))} 中选择可用指标和值。ORA 的前景可按原始 P 值、校正 P 值或 FDR 选择，也可关闭基因过滤来使用已筛选列表。",
+                    "为 ORA 提供实际参与检测且可匹配的背景特征。当所有输入行都作为前景时，加载更大的实验背景，并确认前景基因属于该背景。",
+                )),
+                ("run_controls", "运行并检查匹配情况", (
+                    f"核对输入列、ID 与方向后，点击 {_target('pathway', 'run_enrichment', zh_control_label('page4_btn_run_analysis'))}。结果少时先查看有多少特征匹配基因集，再核对方向、大小限制和阈值。",
+                )),
+                ("optional_redundancy", "可选通路去冗余", (
+                    "需要代表性通路视图时启用去冗余。GO 可用 Wang 语义相似度，KEGG、Reactome 和自定义基因集可用基因重叠。代表性视图基于已有结果。",
+                )),
+                ("enrichment_results", "解读与导出", (
+                    "查看 GSEA 的 ES、NES、P 值、FDR 和命中成员。ORA 重点查看前景及背景比例、富集倍数和显著性。ssGSEA 查看剖面分数。",
+                    f"用“保存分析结果”导出统计表，用“保存绘图数据”导出可视化输入。在 {_link('vis', '科学可视化')} 中，GSEA 的有效 NES 可用于气泡图、山脊图或上下调通路图。ORA 可使用命中成员映射绘制通路或关系图。单剖面 ssGSEA 的评分列为 GSVA Score，可整理为通路与评分两列后绘制通用图表。",
+                )),
+            ],
+        )
+    return (
+        "Gene Set Enrichment Analysis",
+        "Choose preranked GSEA, ORA, ORA + GSEA, or single-profile ssGSEA for the question and input.",
+        [
+            ("file_upload", "Load feature data and gene sets", (
+                f"Select an input in {_target('pathway', 'ranked_gene_table', 'Ranked Feature Table')} and click Load Data. Select a CSV, GMT, or KEGG hierarchy in {_target('pathway', 'gmt_file', 'Pathway/Gene Set CSV/GMT File')} and click Load Gene Sets.",
+                f"For preranked GSEA, use the complete differential table {_file('pvalue_results.csv')} or an equivalent full table together with a full gene-set collection. Match the species and identifier type.",
+            )),
+            ("analysis_method", "Choose the method", (
+                f"In {_target('pathway', 'method_settings', 'Gene Set Enrichment Method')}, use GSEA with all rankable features and a signed continuous statistic such as log2FC. ORA analyzes a foreground set. ORA + GSEA produces results for both methods.",
+                "Single-profile ssGSEA scores gene sets for one sample or a selected numeric column. Interpret its values as profile scores.",
+            )),
+            ("threshold_fdr_settings", "Set thresholds, foreground, and background", (
+                f"Choose an available metric and value in {_target('pathway', 'threshold_settings', 'Significance Threshold')}. For ORA, select foreground genes by raw P, adjusted P, or FDR, or disable the gene filter to use an already screened list.",
+                "Use the detectable and mappable features of the experiment as the ORA background. If every input row is foreground, supply a larger experimental background that contains those genes.",
+            )),
+            ("run_controls", "Run and inspect matches", (
+                f"Check columns, identifiers, and direction, then click {_target('pathway', 'run_enrichment', 'Run Gene Set Enrichment Analysis')}. For sparse results, check gene-set matches, direction, size limits, and thresholds.",
+            )),
+            ("optional_redundancy", "Optional pathway redundancy reduction", (
+                "Enable redundancy reduction for a representative-pathway view. GO can use Wang semantic similarity. KEGG, Reactome, and custom sets can use gene overlap. This view summarizes the computed results.",
+            )),
+            ("enrichment_results", "Read and export results", (
+                "GSEA provides ES, NES, p values, FDR, and matched members. For ORA, inspect foreground and background ratios, fold enrichment, and significance. For ssGSEA, review the profile scores.",
+                f"Use Export Gene Set Enrichment Results for the statistical table and Export Plot-Ready Table for plotting. In {_link('vis', 'Scientific Visualization')}, use valid GSEA NES values for bubble, ridge, or up-down pathway plots, and ORA hit-member mappings for pathway or relationship charts. Single-profile ssGSEA uses GSVA Score, which can be prepared as pathway/score columns for a general chart.",
+            )),
+        ],
+    )
+
+
+def _vis(lang):
+    if lang == "zh":
+        return (
+            "科学可视化",
+            "加载分析结果或已整理的绘图表，在相应模块配置列、阈值和样式，再预览和保存图像。",
+            [
+                ("plot_modules", "按数据选择绘图模块", (
+                    f"在 {_target('vis', 'plot_modules', 'Plot Modules')} 中选择类别。表达与质控包含火山图、热图、PCA、箱线图、小提琴图、多组学相关图、证据热图和优先级图。集合与富集共 9 个模块，包括 Venn Plot、UpSet Plot、Bubble Plot、Pathway Chart、Ridge Plot、Up-Down Pathway Chart、Chord Diagram、Network Pathway Chart 和 Chord Chart。",
+                    "网络类包含基因–疾病网络、功能证据网络和四方法 Hub 网络。多组学图形共 12 个面板，包括 Pathway Overlap UpSet、Pathway-Omics Enrichment Matrix、Group Effect Correlation 和 Cross-Layer NES Profiles。通用图表包含柱状、折线和饼图，Figure Composer 用于组合面板。",
+                    f"打开{_help_section('vis', 'chart-guide', CHART_GUIDE_LABELS['zh'])}，按分类查看每种图的输入、设置和读图方法。",
+                )),
+                ("input_mode", "选择并加载数据", (
+                    f"在支持的模块中选择单数据或多组模式。用本地文件按钮或“From Cache”选定路径。普通图形的输入行点击“{zh_control_label('btn_load_data')}”，多组学面板的主、次输入点击“Load Data”。热图、箱线图等需要分组标注时，也要加载对应的分组文件。",
+                    f"从矩阵分析导出文件绘制分组热图时，将 {_file('heatmap_matrix.csv')} 与对应的 {_file('heatmap_group_config.csv')} 配对使用。比较多个数据集时，为各数据集设置不同标签。",
+                )),
+                ("column_settings", "按图种核对输入列", (
+                    f"火山图可加载 {_file('volcano_plot_data.csv')}，核对特征名、log2FC、原始 p 值或校正 p 值。PCA 图可加载 {_file('pca_plot_data.csv')}，核对 sample、group、PC1、PC2 及可用的方差解释比例。",
+                    "UpSet 或 Venn 需要集合归属信息。网络图需要节点或边的对应字段，富集气泡图使用含 Term、NES 和 FDR 的 GSEA 结果。可点击模块输入旁的“？”查看格式要求。",
+                )),
+                ("parameter_settings", "阈值和排序", (
+                    f"画火山图时，先在 {_target('vis', 'volcano_data_file', 'Data File:')} 所在行加载差异结果。选择原始或校正 p 值，检查阈值、|log2FC| 和需要标注的特征，再点击 {_target('vis', 'draw_plot', zh_control_label('vis_volcano_btn_draw'))}。",
+                )),
+                ("display_settings", "图例和显示范围", (
+                    "按需设置 Top N、绘制范围、图例、网格和背景。图中保留项数与分析时使用的统计筛选设置分别调整。",
+                )),
+                ("colors", "颜色", (
+                    "按对比、组别或上调和下调配置颜色，在相关面板之间保持对应关系一致。",
+                )),
+                ("size_text_settings", "尺寸与字体", (
+                    "根据标签长度调整图幅、标题、刻度、边距与旋转角度。网络图可进一步调整节点和连线的大小与标签。",
+                )),
+                ("preview_save", "预览、保存和拼版", (
+                    f"预览时检查列映射、图例、边距和标签。点击 {_target('vis', 'save_image', 'Save Image')}，按模块提供的格式导出，例如 PNG、SVG 或 PDF。",
+                    "在 Figure Composer 中加载已生成的面板，设置顺序、面板标签和布局，再导出整图。",
+                )),
+            ],
+        )
+    return (
+        "Scientific Visualization",
+        "Load analysis results or plot-ready tables, set columns, thresholds, and styles, then preview and save the figure.",
+        [
+            ("plot_modules", "Choose a module for your data", (
+                f"Open {_target('vis', 'plot_modules', 'Plot Modules')} and choose a category. Expression &amp; QC includes volcano, heatmap, PCA, box, violin, omics correlation, evidence heatmap, and priority plots. Set &amp; Enrichment has nine modules, including Venn Plot, UpSet Plot, Bubble Plot, Pathway Chart, Ridge Plot, Up-Down Pathway Chart, Chord Diagram, Network Pathway Chart, and Chord Chart.",
+                "Network includes gene–disease, functional evidence, and four-method hub networks. Multi-Omics Figures has twelve panels, including Pathway Overlap UpSet, Pathway-Omics Enrichment Matrix, Group Effect Correlation, and Cross-Layer NES Profiles. General Charts includes bar, line, and pie charts. Use Figure Composer to assemble panels.",
+                f"Open the {_help_section('vis', 'chart-guide', CHART_GUIDE_LABELS['en'])} to find inputs, settings, and interpretation by category.",
+            )),
+            ("input_mode", "Select and load inputs", (
+                "Choose single-data or multi-group mode where the module supports it. Select paths using a local picker or From Cache, then click Load Data on each input row. For group annotations in a heatmap or box plot, load the matching sample group file as well.",
+                f"For a grouped heatmap from the matrix exports, pair {_file('heatmap_matrix.csv')} with its {_file('heatmap_group_config.csv')}. Use distinct dataset labels when comparing multiple inputs.",
+            )),
+            ("column_settings", "Check the input columns", (
+                f"For a volcano plot, use {_file('volcano_plot_data.csv')} and check feature labels, log2FC, and the raw or adjusted p-value column. For PCA, use {_file('pca_plot_data.csv')} and check sample, group, PC1, PC2, and any explained-variance columns.",
+                "UpSet and Venn plots need set membership. Network charts need node or edge fields. Enrichment bubble plots use GSEA results with Term, NES, and FDR. Use the format hint next to the module input to check its columns.",
+            )),
+            ("parameter_settings", "Thresholds and ranking", (
+                f"Load the differential result in the volcano module's {_target('vis', 'volcano_data_file', 'Data File')} row. Select raw or adjusted p values, check the p-value and |log2FC| thresholds and labels, then click {_target('vis', 'draw_plot', 'Generate Volcano Plot')}.",
+            )),
+            ("display_settings", "Display range and legend", (
+                "Set Top N, plot range, legend, grid, and background as needed. Adjust display limits separately from statistical selection rules.",
+            )),
+            ("colors", "Colors", (
+                "Assign colors by comparison, group, or up/down direction. Keep these assignments consistent across related panels.",
+            )),
+            ("size_text_settings", "Size and text", (
+                "Adjust figure size, title, ticks, padding, and rotation to fit long labels. For networks, review node and edge sizing and labels.",
+            )),
+            ("preview_save", "Preview, save, and assemble", (
+                f"Review column mappings, legends, whitespace, and labels in the preview. Choose {_target('vis', 'save_image', 'Save Image')} and a format offered by the module, such as PNG, SVG, or PDF.",
+                "To combine panels, load the generated figures in Figure Composer. Arrange them, set panel labels and layout, and export the assembled figure.",
+            )),
+        ],
+    )
+
+
+def _ai_assistant(lang):
+    if lang == "zh":
+        return (
+            "AI Assistant",
+            "通过对话查询软件操作、检查数据、运行受支持的分析与绘图，以及筛选已有结果。",
+            [
+                ("settings", "配置模型和输出目录", (
+                    f"打开 {_link('ai_assistant', 'AI Assistant')}，展开设置，填写 OpenAI 兼容的 API Base URL 和 API Key，在 Model 输入框填写服务商提供的模型名，然后点击 Save Settings。",
+                    f"可单独设置 AI Assistant 的 Output Folder。留空时，任务保存到应用输出目录下的 {_file('ai_tasks')} 文件夹。API Key 保存在本机，导出的分析记录会隐藏它。",
+                )),
+                ("request", "附上文件并说明任务", (
+                    "把一个或多个文件拖入对话框，或粘贴文件路径。按 Enter 发送，按 Shift+Enter 换行。多个文件有相同或相近名称时，请分别说明它们的用途。",
+                    "说明附件各自用于什么步骤、需要的分析和交付物。涉及分组时写明实际组名和对照，涉及筛选和绘图时写明使用的指标及导出格式。",
+                    "如果数据尺度、分组、对比方向或其他关键输入需要确认，按提示在同一对话补充。任务卡会显示进度、用时与可用结果。",
+                )),
+                ("methods", "选择分析和结果查询", (
+                    "自动处理符合条件的原始 RNA-seq 计数时，默认使用 PyDESeq2。需要 R/Bioconductor DESeq2 或 limma-voom 时，在请求中明确指定。",
+                    "对已保存的结果，可直接要求排序、提取前 N 项、按指定列和阈值筛选，或查询富集通路。明确区分原始 p 值、校正 p 值和 FDR。要合并组学结果，分别标明输入是原始矩阵还是已完成的差异表。",
+                )),
+                ("outputs", "查看任务输出和复现记录", (
+                    f"先打开任务目录中的 {_file('README.txt')}，再查看结果表、图、参数和报告。任务只完成一部分时，可在 {_file('completion_report.txt')} 查看已完成项和需要补充的输入。",
+                    f"需要手动复现时，查阅 {_file('ai_manual_reproduction_guide.md')} 和 {_file('ai_reproducibility.txt')}。其中记录实际使用的输入、方法与参数。任务生成的图和表可以从该任务目录打开。",
+                    f"“{zh_control_label('btn_clear_chat')}”会清空并保存当前会话的消息历史，运行中执行会触发任务取消。需要保留当前历史并开始新任务时使用 New Chat。",
+                )),
+            ],
+        )
+    return (
+        "AI Assistant",
+        "Ask how to use the software, inspect data, run supported analyses and plots, or query existing results from chat.",
+        [
+            ("settings", "Configure the model and output folder", (
+                f"Open {_link('ai_assistant', 'AI Assistant')}, expand settings, and enter the OpenAI-compatible API Base URL and API Key. Enter the provider-specific model name in Model, then click Save Settings.",
+                f"Set an AI Assistant Output Folder if needed. When empty, tasks are saved under {_file('ai_tasks')} in the application output folder. The key is stored locally and redacted from exported analysis records.",
+            )),
+            ("request", "Attach files and describe the task", (
+                "Drag files into the conversation or paste one or more file paths. Press Enter to send or Shift+Enter for a new line. Name the role of each file when their names are similar.",
+                "State the role of each attachment and the required analysis and outputs. Identify group labels and control, then state filter metrics and plot export formats where relevant.",
+                "If the Assistant asks about a scale, group, contrast direction, or other required input, answer in the same conversation. The task card shows progress, elapsed time, and available outputs.",
+            )),
+            ("methods", "Choose analyses and query results", (
+                "Eligible raw RNA-seq counts default to PyDESeq2 in automatic analysis. Request R/Bioconductor DESeq2 or limma-voom explicitly to use those engines.",
+                "For saved results, ask for a sort, top-N selection, filter on a named column and threshold, or pathway lookup. Specify raw p, adjusted p, or FDR. For multi-omics integration, say which inputs are raw matrices and which are completed differential tables.",
+            )),
+            ("outputs", "Review outputs and reproduction records", (
+                f"Start with {_file('README.txt')} in the task folder, then open the tables, figures, parameters, and reports. For partial tasks, {_file('completion_report.txt')} records completed items and any inputs still needed.",
+                f"For manual reproduction, review {_file('ai_manual_reproduction_guide.md')} and {_file('ai_reproducibility.txt')} for the recorded inputs, methods, and parameters. Open task-generated figures and tables from the task folder.",
+                "Clear Chat saves a cleared message history for the current conversation and requests cancellation of an active task. Use New Chat to retain the current history while starting another task.",
+            )),
+        ],
+    )
+
+
+_TOPICS = {
+    "help_workflow_html": ("workflow", _workflow),
+    "help_raw_data_html": ("raw_data", _raw_data),
+    "help_gene_list_html": ("gene_list", _gene_list),
+    "help_single_gene_html": ("single_gene", _single_gene),
+    "help_pathway_html": ("pathway", _pathway),
+    "help_vis_html": ("vis", _vis),
+    "help_ai_assistant_html": ("ai_assistant", _ai_assistant),
 }
 
 
-def build_help_html(html_key, base_html, resource_path_func, lang="en"):
-    if html_key == "help_workflow_html":
-        return _workflow_html(resource_path_func, lang)
-
-    supplement_builder = _SUPPLEMENTS.get(html_key)
-    if supplement_builder is None:
-        return base_html
-
-    supplement = supplement_builder(resource_path_func, lang)
-    if "</div>" in base_html:
-        return base_html.rsplit("</div>", 1)[0] + supplement + "\n</div>"
-    return base_html + supplement
+def build_help_html(html_key, resource_path_func, lang="en"):
+    page, topic = _TOPICS[html_key]
+    title, intro, sections = topic(lang)
+    tutorial_label = "完整操作流程" if lang == "zh" else "Step-by-step workflow"
+    reference_label = "控件与参数说明" if lang == "zh" else "Controls and settings"
+    if page == "raw_data":
+        reference_label = "逐项控件说明" if lang == "zh" else "Control-by-control guide"
+    guidance = build_guidance(page, lang, _file, _link)
+    shortcut_items = [("tutorial", tutorial_label), ("reference", reference_label)]
+    if page == "vis":
+        shortcut_items.insert(1, ("chart-guide", CHART_GUIDE_LABELS["zh" if lang == "zh" else "en"]))
+    shortcut_items.extend((anchor, heading) for anchor, heading, _ in guidance)
+    shortcuts = " · ".join(
+        _help_section(page, anchor, label)
+        for anchor, label in shortcut_items
+    )
+    tutorial = render_tutorial(page, lang, _file)
+    section_links = ""
+    if page == "raw_data":
+        section_links = '<p>' + " · ".join(
+            _help_section(page, anchor, heading) for anchor, heading, _ in sections
+        ) + '</p>'
+    blocks = []
+    for anchor, heading, paragraphs in sections:
+        body = "".join(f'<p style="margin:0 0 8px 0;">{text}</p>' for text in paragraphs)
+        blocks.append(
+            f'<h3 style="margin:16px 0 6px 0; color:#146d63;">'
+            f'<a name="help-example-{page}-{anchor}"></a>{escape(heading)}</h3>{body}'
+        )
+    guidance_blocks = "".join(
+        f'<h2 style="color:#1f6fab; margin-top:24px;">'
+        f'<a name="help-example-{page}-{anchor}"></a>{escape(heading)}</h2>{table}'
+        for anchor, heading, table in guidance
+    )
+    return (
+        '<div style="font-family:Arial, Microsoft YaHei, sans-serif; color:#263b50;">'
+        f'<h2 style="color:#1f6fab;">{escape(title)}</h2><p>{escape(intro)}</p><p>{shortcuts}</p>'
+        f'{tutorial}<h2 style="color:#1f6fab; margin-top:24px;">'
+        f'<a name="help-example-{page}-reference"></a>{reference_label}</h2>'
+        + section_links + "".join(blocks) + guidance_blocks + "</div>"
+    )

@@ -1,4 +1,4 @@
-"""Gene-wise Cox proportional-hazards analysis for Gene2DiseaseTools.
+"""Gene-wise Cox proportional-hazards analysis for AMORA.
 
 The implementation uses statsmodels' unpenalized ``PHReg`` model so the
 desktop application does not acquire a second survival-analysis dependency.

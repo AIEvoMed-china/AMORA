@@ -1,4 +1,4 @@
-"""Minimal MCP stdio server for Gene2DiseaseTools Agent tools.
+"""Minimal MCP stdio server for AMORA Agent tools.
 
 This module avoids an external MCP dependency so the packaged desktop project
 can expose tools immediately.  It implements the core JSON-RPC methods used by
@@ -13,11 +13,11 @@ import sys
 import traceback
 from typing import Any, Dict, Optional
 
-from .headless import Gene2DiseaseHeadlessRunner, to_json
+from .headless import AmoraHeadlessRunner, to_json
 
 
 PROTOCOL_VERSION = "2025-06-18"
-SERVER_INFO = {"name": "gene2disease-tools", "version": "0.1.0"}
+SERVER_INFO = {"name": "amora", "version": "0.1.0"}
 
 
 class JsonRpcError(Exception):
@@ -78,7 +78,7 @@ def error_response(request_id: Any, error: JsonRpcError) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": payload}
 
 
-def handle_request(message: Dict[str, Any], runner: Gene2DiseaseHeadlessRunner, pretty: bool = False) -> Optional[Dict[str, Any]]:
+def handle_request(message: Dict[str, Any], runner: AmoraHeadlessRunner, pretty: bool = False) -> Optional[Dict[str, Any]]:
     method = message.get("method")
     request_id = message.get("id")
     params = message.get("params") or {}
@@ -97,7 +97,7 @@ def handle_request(message: Dict[str, Any], runner: Gene2DiseaseHeadlessRunner, 
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": SERVER_INFO,
                 "instructions": (
-                    "Use tools/list to discover Gene2DiseaseTools Agent tools. "
+                    "Use tools/list to discover AMORA Agent tools. "
                     "Use run_agent_plan for multi-step workflows that pass outputs between steps."
                 ),
             },
@@ -136,9 +136,9 @@ def handle_request(message: Dict[str, Any], runner: Gene2DiseaseHeadlessRunner, 
 def serve(args: argparse.Namespace) -> int:
     def progress(message: str) -> None:
         if args.show_progress:
-            print(f"[gene2disease-mcp] {message}", file=sys.stderr, flush=True)
+            print(f"[amora-mcp] {message}", file=sys.stderr, flush=True)
 
-    runner = Gene2DiseaseHeadlessRunner(
+    runner = AmoraHeadlessRunner(
         output_root=args.output_root or "",
         allow_external_paths=args.allow_external_paths,
         progress_callback=progress,
@@ -169,12 +169,15 @@ def serve(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="MCP stdio server for Gene2DiseaseTools.")
+    parser = argparse.ArgumentParser(
+        prog="amora-mcp",
+        description="MCP stdio server for AMORA (Agent-Mediated Omic Research and Analysis).",
+    )
     parser.add_argument("--output-root", default="", help="Agent output root. Defaults to outputs/ai_tasks.")
     parser.add_argument(
         "--allow-external-paths",
         action="store_true",
-        help="Allow input/output paths outside the Gene2DiseaseTools workspace.",
+        help="Allow input/output paths outside the AMORA workspace.",
     )
     parser.add_argument("--show-progress", action="store_true", help="Write progress events to stderr.")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print tool result JSON in MCP text content.")

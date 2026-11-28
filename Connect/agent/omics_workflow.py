@@ -1,7 +1,7 @@
 """Content-verified multi-omics planning and source-supported annotation.
 
 This module prepares metadata only. All differential tests, enrichment and
-integration are delegated to the existing native G2D tools.
+integration are delegated to the existing native AMORA tools.
 """
 from __future__ import annotations
 from pathlib import Path

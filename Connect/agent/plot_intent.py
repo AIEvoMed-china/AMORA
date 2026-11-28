@@ -71,6 +71,7 @@ SUPPORTED_PLOT_TYPES = (
     "nad_nadh_ratio_timecourse",
     "common_direction_metabolome_transcriptome_scatter",
     "common_direction_proteome_acetylome_scatter",
+    "common_direction_pathway_scatter",
     "ptmsea_enrichment_bubble_matrix",
     "multi_tissue_differential_gene_upset",
     "assay_tissue_differential_analyte_matrix",
@@ -792,7 +793,7 @@ def build_blocked_visualization_plan(decision: Mapping[str, Any]) -> Dict[str, A
         requirement_status = "needs_input"
     else:
         summary = (
-            f"The model-selected plot type '{plot_type}' is not a supported Gene2DiseaseTools "
+            f"The model-selected plot type '{plot_type}' is not a supported AMORA "
             "plot type, so no figure was executed."
         )
         requirement_status = "unsupported"

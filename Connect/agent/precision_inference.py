@@ -233,7 +233,7 @@ class PrecisionInference(DefaultInference):
 
 def _log_root():
     base=Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir())
-    return base/'Gene2DiseaseTools_PrecisionFast'/'precision_logs'
+    return base/'AMORA'/'precision_logs'
 
 
 def export_model_diagnostics(dds):

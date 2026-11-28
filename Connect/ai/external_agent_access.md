@@ -1,9 +1,9 @@
 # External Agent Access
 
-Gene2DiseaseTools exposes its built-in AI Agent tools through three layers:
+AMORA exposes its built-in AI Agent tools through three layers:
 
-1. `Connect.agent.headless.Gene2DiseaseHeadlessRunner`
-2. `gene2disease_cli.py` / `python -m Connect.agent.cli`
+1. `Connect.agent.headless.AmoraHeadlessRunner`
+2. `amora_cli.py` / `python -m Connect.agent.cli`
 3. `python -m Connect.agent.mcp_server`
 
 The current implementation is a thin headless bridge over the mature GUI Agent
@@ -28,61 +28,61 @@ only the displayed preview is capped. Omit top_n to export all matching rows.
 List tools:
 
 ```powershell
-python gene2disease_cli.py list-tools --pretty
+python amora_cli.py list-tools --pretty
 ```
 
 Inspect a table:
 
 ```powershell
-python gene2disease_cli.py inspect-table normalized_expression_matrix.csv --pretty
+python amora_cli.py inspect-table normalized_expression_matrix.csv --pretty
 ```
 
 Call one tool with JSON arguments:
 
 ```powershell
-python gene2disease_cli.py call inspect_table_columns --args-json "{""file_path"":""normalized_expression_matrix.csv""}" --pretty
+python amora_cli.py call inspect_table_columns --args-json "{""file_path"":""normalized_expression_matrix.csv""}" --pretty
 ```
 
 Understand a user request before any data processing:
 
 ```powershell
-python gene2disease_cli.py understand-request "Run differential analysis and make a volcano plot" --input-file normalized_expression_matrix.csv --pretty
+python amora_cli.py understand-request "Run differential analysis and make a volcano plot" --input-file normalized_expression_matrix.csv --pretty
 ```
 
 Read task instruction text without treating it as a data table:
 
 ```powershell
-python gene2disease_cli.py call read_text_file --args-json "{""file_path"":""C:\path\to\task\question.txt""}" --pretty
+python amora_cli.py call read_text_file --args-json "{""file_path"":""C:\path\to\task\question.txt""}" --pretty
 ```
 
 Read every TXT file in a selected directory and return a coverage manifest:
 
 ```powershell
-python gene2disease_cli.py call read_text_files --args-json "{""file_paths"":""C:\path\to\flat_tasks"",""pattern"":""*.txt"",""recursive"":false}" --allow-external-paths --pretty
+python amora_cli.py call read_text_files --args-json "{""file_paths"":""C:\path\to\flat_tasks"",""pattern"":""*.txt"",""recursive"":false}" --allow-external-paths --pretty
 ```
 
 Inspect a task folder before choosing analysis tools:
 
 ```powershell
-python gene2disease_cli.py call inspect_task_bundle --args-json "{""task_dir"":""C:\path\to\task""}" --pretty
+python amora_cli.py call inspect_task_bundle --args-json "{""task_dir"":""C:\path\to\task""}" --pretty
 ```
 
 Inspect a root directory containing many task subfolders:
 
 ```powershell
-python gene2disease_cli.py inspect-collection "C:\path\to\task_root" --pretty
+python amora_cli.py inspect-collection "C:\path\to\task_root" --pretty
 ```
 
 Solve supported tasks in a task collection and write `task_answers` outputs:
 
 ```powershell
-python gene2disease_cli.py solve-collection "C:\path\to\task_root" --allow-external-paths --output-root "C:\path\to\outputs" --pretty
+python amora_cli.py solve-collection "C:\path\to\task_root" --allow-external-paths --output-root "C:\path\to\outputs" --pretty
 ```
 
 Run a multi-step plan:
 
 ```powershell
-python gene2disease_cli.py run-plan plan.json --pretty
+python amora_cli.py run-plan plan.json --pretty
 ```
 
 Gene-wise Cox and pathway crosstalk are also callable through this same bridge
@@ -91,7 +91,7 @@ expression plus aligned clinical metadata; crosstalk takes paired GSEA/DE
 dataset definitions or a prebuilt long evidence table. Use `list-tools` for the
 complete current schemas and parameter constraints.
 
-By default, the CLI only allows file paths under the Gene2DiseaseTools workspace.
+By default, the CLI only allows file paths under the AMORA workspace.
 Use `--allow-external-paths` only when an external agent intentionally needs to
 read or write outside the project directory.
 
@@ -108,7 +108,7 @@ Example MCP client configuration:
 ```json
 {
   "mcpServers": {
-    "gene2disease-tools": {
+    "amora": {
       "command": "python",
       "args": [
         "-m",
@@ -116,7 +116,7 @@ Example MCP client configuration:
         "--output-root",
         "outputs/ai_tasks"
       ],
-      "cwd": "C:\\MyWork\\Gene2DiseaseTools"
+      "cwd": "C:\\path\\to\\AMORA"
     }
   }
 }
@@ -163,4 +163,4 @@ External agents should prefer this order:
 
 Cache controls are available independently of reporting: pass `force_recompute: true` to skip old cache reads and refresh valid results, or `use_cache: false` to disable reads and writes for this execution. Both keys are accepted by registered tools, `run_agent_plan`, plan JSON and runtime parameter JSON. CLI execution commands also accept `--force-recompute` and `--no-cache`. Original requests such as “不要读取缓存，重新分析” or “禁用缓存” are enforced locally even if the model omits the parameter. Defaults on child steps cannot override an inherited bypass. `force_continue` is unrelated. Cache files are preserved; bundled scientific resources are still input files. Inspect `cache_policy` in returned summaries and `04_parameters/cache_policy.json` in native analysis runs for the actual policy and bypass counters.
 
-All CLI execution commands accept --detail-mode auto|detailed|standard. Every MCP tool accepts detail_mode and user_request. Python callers can configure Gene2DiseaseHeadlessRunner(detail_mode="detailed"). User reporting intent takes priority over an invocation setting; omitting the new argument keeps existing behavior. Reports are linked in detailed_report_path, with independent detail_record_status, detail_record_errors and detail_step_count. build_detailed_report(task_dir=...) reconstructs saved evidence without recomputation. See detailed_record_usage.md for folder layout, factual parameter provenance, full statistical tables and examples.
+All CLI execution commands accept --detail-mode auto|detailed|standard. Every MCP tool accepts detail_mode and user_request. Python callers can configure AmoraHeadlessRunner(detail_mode="detailed"). User reporting intent takes priority over an invocation setting; omitting the new argument keeps existing behavior. Reports are linked in detailed_report_path, with independent detail_record_status, detail_record_errors and detail_step_count. build_detailed_report(task_dir=...) reconstructs saved evidence without recomputation. See detailed_record_usage.md for folder layout, factual parameter provenance, full statistical tables and examples.

@@ -217,9 +217,10 @@ def _default_go_obo_path() -> Path:
     bundled = resource_path("resources/go/go-basic.obo")
     if bundled.exists() and bundled.stat().st_size > 1024:
         return bundled
-    cached = Path(tempfile.gettempdir()) / "Gene2DiseaseTools" / "go_resources" / "go-basic.obo"
-    if cached.exists() and cached.stat().st_size > 1024:
-        return cached
+    for app_dir in ("AMORA", "Gene2DiseaseTools"):
+        cached = Path(tempfile.gettempdir()) / app_dir / "go_resources" / "go-basic.obo"
+        if cached.exists() and cached.stat().st_size > 1024:
+            return cached
     try:
         from Connect.agent.go_overrepresentation import _download_resource
     except ImportError:
@@ -750,7 +751,7 @@ def write_redundancy_outputs(
     )
     summary_path.write_text(
         "\n".join([
-            "G2D pathway redundancy reduction",
+            "AMORA pathway redundancy reduction",
             f"Enabled: {record.get('enabled', False)}",
             f"Method: {record.get('requested_method', record.get('redundancy_method', 'none'))}",
             f"Pathways: {record.get('before_count', 0)} -> {record.get('after_count', 0)}",

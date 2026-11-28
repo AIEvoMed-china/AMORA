@@ -71,7 +71,7 @@ def _worker_status_stem(value: str) -> str:
 def _enrichment_worker_command(job_path: str) -> List[str]:
     """Return the source-run or PyInstaller command for one isolated job."""
     if getattr(sys, "frozen", False):
-        return [sys.executable, "--g2d-enrichment-worker", job_path]
+        return [sys.executable, "--amora-enrichment-worker", job_path]
     worker_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enrichment_worker.py")
     return [sys.executable, "-X", "utf8", worker_script, "--job", job_path]
 
@@ -467,7 +467,7 @@ def run_local_ora_isolated(
     release_input_callback: Optional[Callable[[], None]] = None,
 ) -> Tuple[pd.DataFrame, str]:
     """Run one ORA collection/direction in a disposable process."""
-    resolved_worker_dir = worker_dir or os.path.join(tempfile.gettempdir(), "Gene2DiseaseTools", "enrichment_workers")
+    resolved_worker_dir = worker_dir or os.path.join(tempfile.gettempdir(), "AMORA", "enrichment_workers")
     label = f"ora_{collection}_{direction}"
     payload = {
         "foreground_genes": list(foreground_genes),
@@ -515,7 +515,7 @@ def run_local_ora_gmt_isolated(
     progress_callback: Optional[Callable[[str, Optional[int]], None]] = None,
 ) -> Tuple[pd.DataFrame, str]:
     """Run ORA while the disposable child alone reads one GMT collection."""
-    resolved_worker_dir = worker_dir or os.path.join(tempfile.gettempdir(), "Gene2DiseaseTools", "enrichment_workers")
+    resolved_worker_dir = worker_dir or os.path.join(tempfile.gettempdir(), "AMORA", "enrichment_workers")
     label = f"ora_{collection}_{direction}"
     payload = {
         "foreground_genes": list(foreground_genes),
@@ -602,7 +602,7 @@ def is_probably_filtered_gsea_input(file_path: str, input_role: str = "") -> boo
 
     GSEA must operate on the complete ranked result, while filtered/significant
     tables are foreground inputs for ORA or gene-list annotation.  The role check
-    is authoritative; filename markers cover G2D's generated downstream files and
+    is authoritative; filename markers cover AMORA's generated downstream files and
     common third-party exports.
     """
     role = str(input_role or "").strip().lower()

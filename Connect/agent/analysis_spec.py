@@ -15,7 +15,8 @@ from .resource_versioning import (
     build_resource_version_audits,
     parse_resource_requirements,
     resource_usages_from_execution_contract,
-    resource_version_warning_notices,
+    resource_version_warning_text,
+    resource_version_warnings,
 )
 
 
@@ -279,7 +280,7 @@ def build_analysis_spec(
         resource_usages_from_execution_contract(execution),
         language=audit_language,
     )
-    resource_version_warnings = resource_version_warning_notices(
+    resource_warnings = resource_version_warnings(
         resource_version_audits,
         language=audit_language,
     )
@@ -287,7 +288,7 @@ def build_analysis_spec(
     # wording (for example "no fallback") becomes an execution mismatch.
     for resource_audit in resource_version_audits:
         if resource_audit.get("status") != "matched" and resource_audit.get("strict"):
-            execution_mismatches.append(str(resource_audit.get("notice") or ""))
+            execution_mismatches.append(resource_version_warning_text(resource_audit))
     if requested_shrink == "apeglm" and executed_shrink != "apeglm":
         execution_mismatches.append(
             f"The question requests apeglm shrinkage, but the active Python backend executed {executed_shrink or 'no shrinkage'}."
@@ -356,6 +357,6 @@ def build_analysis_spec(
         "assumptions": assumptions,
         "execution_mismatches": execution_mismatches,
         "resource_version_audits": resource_version_audits,
-        "resource_version_warnings": resource_version_warnings,
+        "resource_version_warnings": resource_warnings,
         "engine_capabilities": capabilities,
     }

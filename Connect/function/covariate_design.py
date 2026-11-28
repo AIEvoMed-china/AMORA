@@ -1,4 +1,4 @@
-"""Shared covariate preparation and design-matrix helpers for G2D.
+"""Shared covariate preparation and design-matrix helpers for AMORA.
 
 The GUI, Agent, PyDESeq2, and linear-model paths all use this module so that
 sample alignment, missing-value handling, scaling, and rank checks are

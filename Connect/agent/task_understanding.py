@@ -1,9 +1,9 @@
-"""Read-only task-understanding helpers for Gene2DiseaseTools Agent.
+"""Read-only task-understanding helpers for AMORA Agent.
 
 These helpers intentionally do not execute analysis code, run shell commands,
 write to user data folders, or read hidden answer keys. They only read
 user-provided task text and list nearby data files so the Agent can choose
-existing Gene2DiseaseTools workflows more reliably.
+existing AMORA workflows more reliably.
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ DEFAULT_MAX_TEXT_CHARS = 20000
 DEFAULT_MAX_BUNDLE_FILES = 0  # zero means inventory all selected files
 DEFAULT_MAX_COLLECTION_TASKS = 0  # zero means discover all selected tasks
 DEFAULT_MAX_PROFILE_FILES = 100
-GENE2DISEASE_EXECUTION_TOOLS = {
+AMORA_EXECUTION_TOOLS = {
     "inspect_table_columns",
     "query_result_table",
     "auto_analyze_dataset",
@@ -1664,7 +1664,7 @@ def inspect_task_collection(
         "recommended_sequence": [
             "understand_user_request",
             "inspect_task_collection",
-            "For each selected task unit: consume its exact primary instruction file, assess feasibility, then use only Gene2DiseaseTools white-listed analysis/plotting tools. Use read_text_files when more than one instruction is selected.",
+            "For each selected task unit: consume its exact primary instruction file, assess feasibility, then use only AMORA white-listed analysis/plotting tools. Use read_text_files when more than one instruction is selected.",
         ],
         "execution_boundary": (
             "This collection scan is read-only. It lists task folders, instruction text, and data files; "
@@ -2123,7 +2123,7 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
     recommended_tools = []
     missing_info = []
     constraints = [
-        "Analysis and plotting must stay inside Gene2DiseaseTools white-listed software tools.",
+        "Analysis and plotting must stay inside AMORA white-listed software tools.",
         "Do not execute arbitrary Python/R/shell code.",
         "Do not read answer-key, solution, or target-answer files while solving tasks.",
     ]
@@ -2390,7 +2390,7 @@ def _classify_user_request(user_request: str, task_text: str = "") -> Dict[str, 
         "primary_intent": intents[0],
         "intents": _dedupe(intents),
         "requested_outputs": _dedupe(requested_outputs),
-        "recommended_tools": _dedupe(tool for tool in recommended_tools if tool in GENE2DISEASE_EXECUTION_TOOLS),
+        "recommended_tools": _dedupe(tool for tool in recommended_tools if tool in AMORA_EXECUTION_TOOLS),
         "structured_task_intent": task_intent,
         "missing_or_ambiguous_info": _dedupe(missing_info),
         "constraints": constraints,
@@ -2630,7 +2630,7 @@ def understand_user_request(
         intent in request["intents"]
         for intent in ("data_analysis", "differential_expression", "pathway_enrichment", "visualization", "multiomics_integration")
     ):
-        limitations.append("No supported data table was identified for downstream Gene2DiseaseTools execution.")
+        limitations.append("No supported data table was identified for downstream AMORA execution.")
 
     needs_user_confirmation = bool(request["missing_or_ambiguous_info"])
     if request["primary_intent"] == "general_question_or_unclear_request":
@@ -2697,7 +2697,7 @@ def understand_user_request(
         "execution_boundary": (
             "This layer only understands requirements and routes work. It does not process data, "
             "run statistics, generate plots, execute arbitrary code, or read answer keys. "
-            "Any later analysis/plotting must use Gene2DiseaseTools white-listed tools."
+            "Any later analysis/plotting must use AMORA white-listed tools."
         ),
         "read_only": True,
     }

@@ -1,4 +1,4 @@
-"""Pure-Python statistical helpers that extend G2D's existing methods.
+"""Pure-Python statistical helpers that extend AMORA's existing methods.
 
 The application continues to use PyDESeq2 for raw-count two-group Wald tests
 and its legacy ANOVA/Welch/Kruskal multi-group paths.  This module adds

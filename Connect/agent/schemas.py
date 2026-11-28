@@ -30,7 +30,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "run_agent_plan": {
         "name": "run_agent_plan",
         "description": (
-            "Execute a multi-step Gene2DiseaseTools Agent plan. Use this when "
+            "Execute a multi-step AMORA Agent plan. Use this when "
             "steps need to pass last_pvalue_result, last_enrichment_result, or "
             "other in-run artifacts to later steps."
         ),
@@ -105,7 +105,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "name": "understand_user_request",
         "description": (
             "Understand the user's goal, requested outputs, constraints, missing "
-            "information, and suitable Gene2DiseaseTools tool space before any "
+            "information, and suitable AMORA tool space before any "
             "data processing. It reads bounded text previews and profiles every "
             "detected worksheet/logical table so routing is based on content, not "
             "only filenames. It preserves all/listed/numeric source cardinality "
@@ -211,7 +211,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "name": "assess_task_feasibility",
         "description": (
             "Read-only feasibility assessment for a task question and local "
-            "data files. It suggests which existing Gene2DiseaseTools tools "
+            "data files. It suggests which existing AMORA tools "
             "may apply, but does not run calculations or plots."
         ),
         "inputSchema": {
@@ -228,7 +228,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "name": "solve_task_collection",
         "description": (
             "Solve supported tasks in a task collection using constrained local "
-            "Gene2DiseaseTools table operations and the built-in PCA variance "
+            "AMORA table operations and the built-in PCA variance "
             "utility. It first relies on the "
             "general task-understanding layer, never reads answer keys, writes "
             "task_answers.csv/xlsx/txt/json and per-question archives of actual intermediate "
@@ -300,7 +300,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "auto_analyze_dataset": {
         "name": "auto_analyze_dataset",
         "description": (
-            "Classify a dataset and run every supported Gene2DiseaseTools "
+            "Classify a dataset and run every supported AMORA "
             "analysis or plot that matches the detected columns."
         ),
         "inputSchema": {
@@ -411,7 +411,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 },
                 "rscript_path": {
                     "type": "string",
-                    "description": "Optional Rscript executable for test_method=deseq2_r or voom; otherwise uses G2D_RSCRIPT, R_HOME or PATH. Requires DESeq2 for deseq2_r, or limma and edgeR for voom.",
+                    "description": "Optional Rscript executable for test_method=deseq2_r or voom; otherwise uses AMORA_RSCRIPT, R_HOME or PATH. Requires DESeq2 for deseq2_r, or limma and edgeR for voom.",
                 },
                 "deseq2_alpha": {
                     "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1,
@@ -648,7 +648,7 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                         },
                     },
                     "description": (
-                        "Optional completed cohort-specific G2D Cox result tables. "
+                        "Optional completed cohort-specific AMORA Cox result tables. "
                         "When supplied, skip model refitting and combine/meta-analyze "
                         "their gene-wise log-HR and SE values."
                     ),
@@ -2070,6 +2070,8 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                         "sirt3_sirt4_timecourse_with_significance, nad_nadh_ratio_timecourse, "
                         "common_direction_metabolome_transcriptome_scatter, "
                         "common_direction_proteome_acetylome_scatter, "
+                        "common_direction_pathway_scatter (omics_x/omics_y labels; common-direction "
+                        "Spearman statistics with range from all input pairs), "
                         "ptmsea_enrichment_bubble_matrix, multi_tissue_differential_gene_upset, "
                         "and assay_tissue_differential_analyte_matrix"
                     ),
@@ -2734,6 +2736,17 @@ AGENT_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "input_table": {"type": "string"},
                 "x_col": {"type": "string"},
                 "y_col": {"type": "string"},
+                "correlation_method": {
+                    "type": "string", "enum": ["pearson", "spearman"], "default": "pearson",
+                    "description": "Correlation statistic for omics_correlation and pathway_omics_correlation.",
+                },
+                "color_col": {"type": "string"},
+                "pair_col": {"type": "string"},
+                "omics_col": {"type": "string"},
+                "value_col": {"type": "string"},
+                "show_labels": {"type": "boolean"},
+                "show_regression": {"type": "boolean"},
+                "show_grid": {"type": "boolean"},
                 "group_col": {"type": "string"},
                 "title": {"type": "string"},
                 "fig_width": {"type": "number"},
@@ -2839,5 +2852,5 @@ def get_tool_schema(name: str) -> Dict[str, Any]:
     """Return one schema by tool name."""
 
     if name not in AGENT_TOOL_SCHEMAS:
-        raise KeyError(f"Unknown Gene2DiseaseTools agent tool: {name}")
+        raise KeyError(f"Unknown AMORA agent tool: {name}")
     return deepcopy(AGENT_TOOL_SCHEMAS[name])

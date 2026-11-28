@@ -4,14 +4,20 @@ import os
 # Isolated precision-test process profile, before numerical imports.
 for _precision_thread_variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_precision_thread_variable] = "1"
-os.environ["G2D_PRECISION_POLICY"] = "g2d-precision-fast-20261015-r1"
+os.environ["AMORA_PRECISION_POLICY"] = "g2d-precision-fast-20261015-r1"
 
 
 def _run_enrichment_worker_before_gui_imports():
     """Dispatch frozen enrichment workers before loading the full GUI stack."""
-    if __name__ != '__main__' or '--g2d-enrichment-worker' not in sys.argv:
+    if __name__ != '__main__':
         return
-    worker_index = sys.argv.index('--g2d-enrichment-worker')
+    worker_flag = next(
+        (arg for arg in sys.argv[1:] if arg in ('--amora-enrichment-worker', '--g2d-enrichment-worker')),
+        None,
+    )
+    if worker_flag is None:
+        return
+    worker_index = sys.argv.index(worker_flag)
     if worker_index + 1 >= len(sys.argv):
         raise SystemExit('Missing enrichment worker job path.')
     connect_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,8 +48,8 @@ import warnings
 
 def _choose_joblib_temp_dir():
     candidates = [
-        os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'Gene2DiseaseTools_PrecisionFast', 'joblib_tmp'),
-        os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools_PrecisionFast_joblib_tmp'),
+        os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'AMORA', 'joblib_tmp'),
+        os.path.join(tempfile.gettempdir(), 'amora_joblib_tmp'),
     ]
     for candidate in candidates:
         try:
@@ -383,7 +389,7 @@ except ImportError:
 
 # Import HelpWindow
 from page.help_window import HelpWindow
-from page.translations import TRANSLATIONS
+from page.translations import APP_FULL_NAME, APP_NAME, TRANSLATIONS
 from page.message_boxes import QMessageBox
 from page.help_content import HELP_PAGE_ORDER, HELP_PAGE_TARGETS, build_help_html
 
@@ -427,14 +433,16 @@ _HELP_SECTION_LINKS = {
     'Gene Query': ('single_gene', 'gene_query'),
     'Association Results': ('single_gene', 'association_results'),
     'Input Data Files': ('raw_data', 'input_data_files'),
-    'Data Column Information': ('raw_data', 'data_column_settings'),
-    'Data Profile and Method Suggestion': ('raw_data', 'data_column_settings'),
+    'Data Column Information': ('raw_data', 'matrix_profile'),
+    'Data Profile and Method Suggestion': ('raw_data', 'matrix_profile'),
     'Data Column Settings': ('raw_data', 'data_column_settings'),
     'Custom Input': ('raw_data', 'data_column_settings'),
-    'Quick Generation': ('raw_data', 'data_column_settings'),
+    'Quick Generation': ('raw_data', 'matrix_quick_config'),
     'Group File Configuration': ('raw_data', 'data_column_settings'),
     'Contrast Setting': ('raw_data', 'contrast_setting'),
     'Statistical Test Method': ('raw_data', 'statistical_test_method'),
+    'Covariates (Optional)': ('raw_data', 'matrix_covariates'),
+    'Stratified Fisher Combination (Optional)': ('raw_data', 'matrix_fisher'),
     'Batch Correction (Optional)': ('raw_data', 'batch_correction'),
     'Run and Export': ('raw_data', 'run_and_export'),
     'Statistical Results': ('raw_data', 'statistical_results'),
@@ -445,6 +453,7 @@ _HELP_SECTION_LINKS = {
     'Pathway Annotation Query': ('gene_list', 'pathway_annotation_query'),
     'Pathway-Gene Mapping': ('gene_list', 'pathway_gene_mapping'),
     'GO Annotation Information': ('gene_list', 'go_annotation_information'),
+    'Reactome Annotation': ('gene_list', 'go_annotation_information'),
     'Parameter Settings': ('vis', 'parameter_settings'),
     'Column Settings': ('vis', 'column_settings'),
     'Input Mode': ('vis', 'input_mode'),
@@ -463,12 +472,14 @@ _PAGE4_HELP_SECTION_LINKS = {
     'page4_group_upload': ('pathway', 'file_upload'),
     'page4_group_method': ('pathway', 'analysis_method'),
     'page4_group_fdr': ('pathway', 'threshold_fdr_settings'),
+    'page4_group_ora_options': ('pathway', 'threshold_fdr_settings'),
+    'page4_group_redundancy': ('pathway', 'optional_redundancy'),
     'page4_group_control': ('pathway', 'run_controls'),
     'page4_group_results': ('pathway', 'enrichment_results'),
 }
 
 _HELP_TITLE_HINT = ' [?]'
-_HELP_TITLE_TOOLTIP = 'Click to open detailed Help example / 点击查看详细 Help 示例.'
+_HELP_TITLE_TOOLTIP = 'Click to open detailed Help instructions / 点击查看详细操作说明'
 
 
 class ResizableTextEdit(QTextEdit):
@@ -2874,7 +2885,12 @@ class GeneDiseaseApp(QMainWindow):
 
     def _default_output_files_dir(self):
         if _IS_FROZEN:
-            return os.path.join(os.path.expanduser('~'), 'Documents', 'Gene2DiseaseTools_PrecisionFast', 'outputs')
+            documents = os.path.join(os.path.expanduser('~'), 'Documents')
+            output_dir = os.path.join(documents, APP_NAME, 'outputs')
+            legacy_output = os.path.join(documents, 'Gene2DiseaseTools_PrecisionFast', 'outputs')
+            if not os.path.isdir(output_dir) and os.path.isdir(legacy_output):
+                return legacy_output
+            return output_dir
         return os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'outputs'))
 
     def _storage_import_files_dir(self):
@@ -2962,7 +2978,7 @@ class GeneDiseaseApp(QMainWindow):
         user_root = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
         if not user_root or user_root == '~':
             user_root = tempfile.gettempdir()
-        return os.path.abspath(os.path.join(user_root, 'Gene2DiseaseTools_PrecisionFast', folder_name))
+        return os.path.abspath(os.path.join(user_root, APP_NAME, folder_name))
 
     def _ensure_storage_dir_with_fallback(self, requested_path, folder_name, default_path):
         """Create a storage directory, falling back when its drive is unavailable."""
@@ -2970,7 +2986,7 @@ class GeneDiseaseApp(QMainWindow):
             requested_path,
             self._runtime_storage_fallback_dir(folder_name),
             default_path,
-            os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools_PrecisionFast', folder_name),
+            os.path.join(tempfile.gettempdir(), APP_NAME, folder_name),
         ]
         attempted = set()
         errors = []
@@ -2986,7 +3002,7 @@ class GeneDiseaseApp(QMainWindow):
                     return candidate
             except Exception as exc:
                 errors.append(f'{candidate}: {exc}')
-        raise OSError('Could not create a G2D storage folder. ' + ' | '.join(errors))
+        raise OSError('Could not create an AMORA storage folder. ' + ' | '.join(errors))
 
     def _ensure_storage_dirs(self):
         requested_page_dir = self._storage_page_selection_files_dir()
@@ -5764,7 +5780,7 @@ class GeneDiseaseApp(QMainWindow):
                 return fallback_files
             reason = 'not_run_input_files_are_not_ready_result_tables'
             return [self._write_raw_multiomics_integration_note(note_path, records, skipped, reason)]
-        base_dir = tempfile.mkdtemp(prefix='g2d_raw_multiomics_') if output_dirs else output_target
+        base_dir = tempfile.mkdtemp(prefix='amora_raw_multiomics_') if output_dirs else output_target
         os.makedirs(base_dir, exist_ok=True)
         pvalue_threshold, log2fc_threshold = self._raw_multiomics_thresholds_for_integration()
         omics_type_by_file = {}
@@ -6782,10 +6798,8 @@ class GeneDiseaseApp(QMainWindow):
         self._update_help_content()
 
     def _build_help_page_html(self, html_key):
-        """Return translated Help HTML plus workflow screenshots and local links."""
-        base_html = '' if html_key == 'help_workflow_html' else self._tr(html_key)
-        lang = getattr(self, '_current_lang', 'en')
-        return build_help_html(html_key, base_html, get_resource_path, lang)
+        """Render the localized Help topic and its local links."""
+        return build_help_html(html_key, get_resource_path, getattr(self, '_current_lang', 'en'))
 
     def _help_resource_path(self, relative):
         """Resolve Help asset paths for embedded Help windows."""
@@ -6807,8 +6821,8 @@ class GeneDiseaseApp(QMainWindow):
     # ==================== End Language Translation Methods ====================
 
     def initUI(self):# Initialize user interface
-        self.setWindowTitle('Gene2Disease')
-        icon_path = get_resource_path(os.path.join('assets', 'app_icon_g2d_wordmark.ico'))
+        self.setWindowTitle(self._tr('window_title'))
+        icon_path = get_resource_path(os.path.join('assets', 'app_icon_amora.ico'))
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
         
@@ -6840,7 +6854,7 @@ class GeneDiseaseApp(QMainWindow):
         
         # Generate checkmark icon for QCheckBox
         import tempfile
-        check_icon_path = os.path.join(tempfile.gettempdir(), 'g2d_check.png')
+        check_icon_path = os.path.join(tempfile.gettempdir(), 'amora_check.png')
         if not os.path.exists(check_icon_path):
             from PyQt5.QtGui import QPixmap, QPainter, QPen
             from PyQt5.QtCore import Qt as QtConst
@@ -7039,7 +7053,8 @@ class GeneDiseaseApp(QMainWindow):
         sidebar_layout.setSpacing(0)
 
         # 应用标题 — 深蓝底白字
-        self.app_title_label = QLabel('Gene2Disease')
+        self.app_title_label = QLabel(self._tr('app_title'))
+        self.app_title_label.setToolTip(APP_FULL_NAME)
         self.app_title_label.setAlignment(Qt.AlignCenter)
         self.app_title_label.setStyleSheet("""
             QLabel {
@@ -8920,7 +8935,7 @@ class GeneDiseaseApp(QMainWindow):
         upload_layout.addWidget(self.file_path_edit)
         
         # File format instructions
-        self.page2_format_note = QLabel('Note: Supports CSV and Excel files (.xlsx/.xls). The first column is treated as the feature/gene identifier.\nMultiple files with the same sample columns will be automatically merged.')
+        self.page2_format_note = QLabel('Note: Supports CSV, TSV, and Excel files (.xlsx/.xls). The first column is treated as the feature/gene identifier.\nMultiple files with the same sample columns will be automatically merged.')
         self.page2_format_note.setStyleSheet('color: red;')
         self.set_label_style(self.page2_format_note)
         self._register_widget(self.page2_format_note, 'page2_note_format', 'setText')
@@ -9083,7 +9098,7 @@ class GeneDiseaseApp(QMainWindow):
         group_file_layout = QVBoxLayout(self.group_file_input_group)
         
         group_file_note = QLabel(
-            'Import CSV/Excel: first two columns are Sample and Group; '
+            'Import CSV/TSV/Excel: first two columns are Sample and Group; '
             'additional columns can be selected as optional covariates or a Fisher stratum.'
         )
         self.set_label_style(group_file_note)
@@ -9758,7 +9773,7 @@ class GeneDiseaseApp(QMainWindow):
             self,
             self._tr('dlg_select_group_config_file'),
             self._storage_import_start_dir(),
-            'Group Files (*.csv *.xlsx *.xls *.xlxs);;Excel Files (*.xlsx *.xls *.xlxs);;CSV Files (*.csv);;All Files (*)'
+            'Group Files (*.csv *.tsv *.xlsx *.xls *.xlxs);;Excel Files (*.xlsx *.xls *.xlxs);;CSV Files (*.csv);;TSV Files (*.tsv);;All Files (*)'
         )
         if file_path:
             self.group_file_path_edit.setText(file_path)
@@ -9796,6 +9811,8 @@ class GeneDiseaseApp(QMainWindow):
             file_ext = os.path.splitext(file_path)[1].lower()
             if file_ext == '.csv':
                 df = pd.read_csv(file_path)
+            elif file_ext == '.tsv':
+                df = pd.read_csv(file_path, sep='\t')
             elif file_ext in ['.xlsx', '.xls', '.xlxs']:
                 read_kwargs = {}
                 if file_ext == '.xlxs':
@@ -10200,6 +10217,8 @@ class GeneDiseaseApp(QMainWindow):
                 if file_ext in ['.csv']:
                     # CSV file
                     df = CSV_Read(file_path)
+                elif file_ext == '.tsv':
+                    df = pd.read_csv(file_path, sep='\t', index_col=0)
                 elif file_ext in ['.xlsx', '.xls', '.xlxs']:
                     # Excel file
                     df = Excel_Read(file_path, 0)  # Assume header is in row 0
@@ -11703,7 +11722,7 @@ class GeneDiseaseApp(QMainWindow):
         self.species_online_fetch_btn.setEnabled(False)
         try:
             from urllib.request import Request, urlopen
-            request = Request(url, headers={'User-Agent': 'Gene2DiseaseTools/1.0'})
+            request = Request(url, headers={'User-Agent': 'AMORA/1.0'})
             with urlopen(request, timeout=30) as response:
                 text = response.read().decode('utf-8', errors='replace')
             rows = self._parse_kegg_organism_overview(text)
@@ -11835,12 +11854,12 @@ class GeneDiseaseApp(QMainWindow):
         if not code:
             raise ValueError(self._tr('species_mgr_select_online_species'))
         filename = f'{code}00001.keg'
-        temp_dir = os.path.join(tempfile.gettempdir(), 'Gene2DiseaseTools_species_downloads')
+        temp_dir = os.path.join(tempfile.gettempdir(), 'amora_species_downloads')
         os.makedirs(temp_dir, exist_ok=True)
         temp_path = os.path.join(temp_dir, filename)
         query = urlencode({'htext': f'{code}00001', 'format': 'htext'})
         url = f'https://www.genome.jp/kegg-bin/download_htext?{query}'
-        request = Request(url, headers={'User-Agent': 'Gene2DiseaseTools/1.0'})
+        request = Request(url, headers={'User-Agent': 'AMORA/1.0'})
         with urlopen(request, timeout=45) as response:
             data = response.read()
         sample = data[:1000].lower()
@@ -14113,7 +14132,7 @@ class GeneDiseaseApp(QMainWindow):
         return written
 
     def _write_cross_omics_feature_result_analysis(self, result_root, layer_results):
-        """Build result-layer statistics and render them with existing G2D plots."""
+        """Build result-layer statistics and render them with existing AMORA plots."""
         try:
             from function.multiomics_result_analysis import build_feature_result_analysis
             pvalue_threshold, log2fc_threshold = self._raw_multiomics_thresholds_for_integration()
@@ -16651,7 +16670,7 @@ class GeneDiseaseApp(QMainWindow):
             self, 
             self._tr('dlg_select_data_file'),
             self._storage_import_start_dir(),
-            'Data Matrix Files (*.csv *.xlsx *.xls *.xlxs);;Excel Files (*.xlsx *.xls *.xlxs);;CSV Files (*.csv);;All Files (*)'
+            'Data Matrix Files (*.csv *.tsv *.xlsx *.xls *.xlxs);;Excel Files (*.xlsx *.xls *.xlxs);;CSV Files (*.csv);;TSV Files (*.tsv);;All Files (*)'
         )
         if file_path:
             self._add_raw_data_file_item(file_path)
@@ -18434,7 +18453,7 @@ class GeneDiseaseApp(QMainWindow):
         return map_features_to_kegg_compounds(gene_names, mapping_file)
 
     def _metabolite_mapping_candidate_paths(self, source_path=''):
-        """Return bounded, nearby mapping candidates plus files already known to G2D."""
+        """Return bounded, nearby mapping candidates plus files already known to AMORA."""
         candidates = []
 
         def add_candidate(path):
@@ -18527,7 +18546,7 @@ class GeneDiseaseApp(QMainWindow):
 
         endpoint = str(endpoint or '').lstrip('/')
         url = f'https://rest.kegg.jp/{endpoint}'
-        request = Request(url, headers={'User-Agent': 'Gene2DiseaseTools/1.0'})
+        request = Request(url, headers={'User-Agent': 'AMORA/1.0'})
         with urlopen(request, timeout=timeout) as response:
             return response.read().decode('utf-8', errors='replace')
 
@@ -19731,7 +19750,7 @@ class GeneDiseaseApp(QMainWindow):
 
     def _make_help_section_link(self, page_key, anchor):
         """Build an internal Help link for a control-section usage example."""
-        return f'g2d://help/{page_key}#{self._help_example_anchor(page_key, anchor)}'
+        return f'amora://help/{page_key}#{self._help_example_anchor(page_key, anchor)}'
 
     def _help_example_anchor(self, page_key, anchor):
         return f'help-example-{page_key}-{anchor}'
@@ -19812,8 +19831,10 @@ class GeneDiseaseApp(QMainWindow):
     def _on_help_link_clicked(self, url):
         """Handle Help links that jump to pages or specific controls."""
         href = url.toString() if hasattr(url, 'toString') else str(url)
+        if href.startswith('g2d://'):
+            href = 'amora://' + href[len('g2d://'):]
 
-        help_prefix = 'g2d://help/'
+        help_prefix = 'amora://help/'
         if href.startswith(help_prefix):
             target = href[len(help_prefix):].strip('/')
             if '#' in target:
@@ -19826,20 +19847,24 @@ class GeneDiseaseApp(QMainWindow):
                 self._open_help_anchor(page_key, anchor)
             return
 
-        target_prefix = 'g2d://target/'
+        target_prefix = 'amora://target/'
         if href.startswith(target_prefix):
             parts = href[len(target_prefix):].strip('/').split('/')
             if len(parts) >= 2:
                 self._jump_to_help_target(parts[0], parts[1].split('#', 1)[0])
             return
 
-        page_prefix = 'g2d://page/'
+        page_prefix = 'amora://page/'
         if not href.startswith(page_prefix):
             return
         target = href[len(page_prefix):].strip('/').split('#', 1)[0]
         if target == 'workflow':
             if hasattr(self, 'help_list') and self.help_list.count():
                 self.help_list.setCurrentRow(0)
+            return
+        if target == 'ai_assistant':
+            if hasattr(self, 'ai_nav_list') and self.ai_nav_list.count():
+                self.ai_nav_list.setCurrentRow(0)
             return
         target_row = HELP_PAGE_TARGETS.get(target)
         if target_row is None:
@@ -20194,36 +20219,17 @@ class GeneDiseaseApp(QMainWindow):
 
         self.ai_model_label = QLabel('Model:')
         settings_layout.addWidget(self.ai_model_label, 2, 0)
-        self.ai_model_combo = QComboBox()
-        self.ai_model_combo.addItems([
-            'gpt-4o-mini',
-            'gpt-4.1-mini',
-            'gpt-4.1',
-            'deepseek-chat',
-            'deepseek-reasoner',
-            'qwen-plus',
-            'qwen-turbo',
-            'Custom...'
-        ])
-        self.set_input_style(self.ai_model_combo)
-        self.ai_model_combo.currentTextChanged.connect(self._on_ai_model_choice_changed)
-        settings_layout.addWidget(self.ai_model_combo, 2, 1, 1, 3)
-
-        self.ai_custom_model_label = QLabel('Custom Model:')
-        self.ai_custom_model_label.setVisible(False)
-        settings_layout.addWidget(self.ai_custom_model_label, 3, 0)
         self.ai_custom_model_edit = QLineEdit()
         self.ai_custom_model_edit.setPlaceholderText('Enter a provider-specific model name')
         self.set_input_style(self.ai_custom_model_edit)
-        self.ai_custom_model_edit.setVisible(False)
-        settings_layout.addWidget(self.ai_custom_model_edit, 3, 1, 1, 3)
+        settings_layout.addWidget(self.ai_custom_model_edit, 2, 1, 1, 3)
 
         self.ai_output_folder_label = QLabel('Output Folder:')
-        settings_layout.addWidget(self.ai_output_folder_label, 4, 0)
+        settings_layout.addWidget(self.ai_output_folder_label, 3, 0)
         self.ai_output_folder_edit = QLineEdit()
         self.ai_output_folder_edit.setPlaceholderText('Leave empty to use the configured Output Folder / ai_tasks')
         self.set_input_style(self.ai_output_folder_edit)
-        settings_layout.addWidget(self.ai_output_folder_edit, 4, 1, 1, 2)
+        settings_layout.addWidget(self.ai_output_folder_edit, 3, 1, 1, 2)
 
         self.ai_output_folder_btn = QToolButton()
         self.ai_output_folder_btn.setText('...')
@@ -20243,7 +20249,7 @@ class GeneDiseaseApp(QMainWindow):
             }
         """)
         self.ai_output_folder_btn.clicked.connect(self._browse_ai_output_folder)
-        settings_layout.addWidget(self.ai_output_folder_btn, 4, 3)
+        settings_layout.addWidget(self.ai_output_folder_btn, 3, 3)
 
         self.ai_save_settings_btn = QPushButton('Save Settings')
         self.ai_save_settings_btn.setObjectName('aiSaveSettingsButton')
@@ -20271,9 +20277,9 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_detail_mode_combo.addItem('详细 / Detailed', 'detailed')
         self.ai_detail_mode_combo.addItem('标准 / Standard', 'standard')
         self.ai_detail_mode_combo.setToolTip('详细模式保存每步工具、参数、全量统计和中间结果；自动模式依据本次要求。')
-        settings_layout.addWidget(self.ai_detail_mode_label, 5, 0)
-        settings_layout.addWidget(self.ai_detail_mode_combo, 5, 1, 1, 3)
-        settings_layout.addWidget(self.ai_save_settings_btn, 6, 0, 1, 2)
+        settings_layout.addWidget(self.ai_detail_mode_label, 4, 0)
+        settings_layout.addWidget(self.ai_detail_mode_combo, 4, 1, 1, 3)
+        settings_layout.addWidget(self.ai_save_settings_btn, 5, 0, 1, 2)
 
         self.ai_settings_detail_widgets = [
             self.ai_detail_mode_label, self.ai_detail_mode_combo,
@@ -20282,8 +20288,6 @@ class GeneDiseaseApp(QMainWindow):
             self.ai_api_key_label,
             self.ai_api_key_edit,
             self.ai_model_label,
-            self.ai_model_combo,
-            self.ai_custom_model_label,
             self.ai_custom_model_edit,
             self.ai_output_folder_label,
             self.ai_output_folder_edit,
@@ -20732,38 +20736,13 @@ class GeneDiseaseApp(QMainWindow):
         self._render_ai_chat()
         self._refresh_ai_action_buttons()
 
-    def _on_ai_model_choice_changed(self, value):
-        show_custom = value == 'Custom...'
-        if hasattr(self, 'ai_custom_model_label'):
-            self.ai_custom_model_label.setVisible(show_custom)
-        if hasattr(self, 'ai_custom_model_edit'):
-            self.ai_custom_model_edit.setVisible(show_custom)
-        self._schedule_layout_refresh()
-
     def _get_selected_ai_model(self):
-        if hasattr(self, 'ai_model_combo') and self.ai_model_combo.currentText() == 'Custom...':
+        if hasattr(self, 'ai_custom_model_edit'):
             return self.ai_custom_model_edit.text().strip()
-        if hasattr(self, 'ai_model_combo'):
-            return self.ai_model_combo.currentText().strip()
         return ''
 
     def _set_selected_ai_model(self, model):
-        model = (model or '').strip()
-        if not model:
-            return
-        idx = self.ai_model_combo.findText(model)
-        if idx >= 0:
-            self.ai_model_combo.setCurrentIndex(idx)
-            self.ai_custom_model_edit.clear()
-            self.ai_custom_model_label.setVisible(False)
-            self.ai_custom_model_edit.setVisible(False)
-        else:
-            custom_idx = self.ai_model_combo.findText('Custom...')
-            if custom_idx >= 0:
-                self.ai_model_combo.setCurrentIndex(custom_idx)
-            self.ai_custom_model_edit.setText(model)
-            self.ai_custom_model_label.setVisible(True)
-            self.ai_custom_model_edit.setVisible(True)
+        self.ai_custom_model_edit.setText((model or '').strip())
 
     def _browse_ai_output_folder(self):
         current = self._get_ai_output_root_setting() or self._default_ai_agent_output_root()
@@ -20820,17 +20799,41 @@ class GeneDiseaseApp(QMainWindow):
             self.ai_settings_group.layout().activate()
         self._schedule_layout_refresh()
 
+    def _user_app_data_dir(self):
+        base_dir = os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or os.path.expanduser('~')
+        return os.path.join(base_dir, APP_NAME)
+
+    def _read_user_app_file(self, current_path):
+        current_dir = os.path.normcase(os.path.dirname(current_path))
+        if os.path.isfile(current_path) or current_dir != os.path.normcase(self._user_app_data_dir()):
+            return current_path
+
+        filename = os.path.basename(current_path)
+        legacy_roots = (
+            os.environ.get('APPDATA') or os.path.expanduser('~'),
+            os.environ.get('LOCALAPPDATA'),
+        )
+        for base_dir in dict.fromkeys(filter(None, legacy_roots)):
+            for legacy_name in (
+                'Gene2DiseaseTools_PrecisionFast',
+                'Gene2DiseaseTools_PrecisionTest',
+                'Gene2DiseaseTools',
+            ):
+                legacy_path = os.path.join(base_dir, legacy_name, filename)
+                if os.path.isfile(legacy_path):
+                    return legacy_path
+        return current_path
+
     def _get_ai_config_path(self):
-        base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        return os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_assistant_config.json')
+        return os.path.join(self._user_app_data_dir(), 'ai_assistant_config.json')
 
     def _load_ai_settings(self):
         """Load locally saved AI settings into the form."""
         try:
             import json
 
-            config_path = self._get_ai_config_path()
-            if not os.path.exists(config_path):
+            config_path = self._read_user_app_file(self._get_ai_config_path())
+            if not os.path.isfile(config_path):
                 self.ai_settings_status_label.setText('Settings will be saved locally after you click Save Settings.')
                 self.ai_settings_status_label.setToolTip(config_path)
                 return False
@@ -20885,8 +20888,7 @@ class GeneDiseaseApp(QMainWindow):
             return False
 
     def _get_ai_conversations_path(self):
-        base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        return os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_assistant_conversations.json')
+        return os.path.join(self._user_app_data_dir(), 'ai_assistant_conversations.json')
 
     def _ai_now_iso(self):
         from datetime import datetime
@@ -20896,9 +20898,13 @@ class GeneDiseaseApp(QMainWindow):
         import uuid
         return uuid.uuid4().hex[:16]
 
-    def _default_ai_conversation_title(self):
+    def _default_ai_conversation_title(self, created_at=None):
         from datetime import datetime
-        return 'New Conversation ' + datetime.now().strftime('%m-%d %H:%M')
+        try:
+            created = datetime.fromisoformat(str(created_at))
+        except (TypeError, ValueError):
+            created = datetime.now()
+        return 'New Conversation ' + created.strftime('%m-%d %H:%M')
 
     def _default_ai_project_name(self):
         return ''
@@ -20989,24 +20995,6 @@ class GeneDiseaseApp(QMainWindow):
             prefix = '\u5b8c\u6210\u65f6\u95f4' if self._ai_prefers_chinese() else 'Completed'
         return f'{prefix}: {created_at}' if created_at else ''
 
-    def _ai_conversation_title_from_messages(self, messages, fallback='New Conversation'):
-        for message in messages or []:
-            if message.get('role') != 'user':
-                continue
-            content = str(message.get('content', '') or '').strip()
-            lines = [
-                line.strip() for line in content.splitlines()
-                if line.strip() and not line.strip().lower().startswith('file:')
-            ]
-            if not lines:
-                continue
-            title = lines[0]
-            title = ' '.join(title.split())
-            if len(title) > 42:
-                title = title[:39].rstrip() + '...'
-            return title
-        return fallback
-
     def _ensure_ai_conversation(self):
         if getattr(self, 'ai_current_conversation_id', '') in getattr(self, 'ai_conversations', {}):
             return self.ai_current_conversation_id
@@ -21015,8 +21003,8 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_current_conversation_id = conv_id
         self.ai_conversations[conv_id] = {
             'id': conv_id,
-            'title': self._default_ai_conversation_title(),
-            'auto_title': True,
+            'title': self._default_ai_conversation_title(now),
+            'auto_title': False,
             'created_at': now,
             'updated_at': now,
             'project': '',
@@ -21132,7 +21120,7 @@ class GeneDiseaseApp(QMainWindow):
 
     def _make_ai_conversation_row_item(self, conv_id, pinned_section=False, current=False, indent=False):
         conv = self.ai_conversations.get(conv_id, {})
-        title = conv.get('title') or self._default_ai_conversation_title()
+        title = conv.get('title') or self._default_ai_conversation_title(conv.get('created_at'))
         project = self._ai_conversation_project(conv)
         project_label = project or self._no_ai_project_label()
         is_pinned = bool(conv.get('pinned'))
@@ -21273,11 +21261,13 @@ class GeneDiseaseApp(QMainWindow):
         if not conv:
             return False
         messages = [self._clean_ai_message_for_history(message) for message in (getattr(self, 'ai_messages', []) or [])]
-        if conv.get('auto_title', True):
-            conv['title'] = self._ai_conversation_title_from_messages(messages, self._default_ai_conversation_title())
+        if not conv.get('created_at'):
+            conv['created_at'] = self._ai_now_iso()
+        if conv.get('auto_title') or not conv.get('title'):
+            conv['title'] = self._default_ai_conversation_title(conv['created_at'])
         state = {
             'title': conv.get('title', ''),
-            'auto_title': bool(conv.get('auto_title', True)),
+            'auto_title': False,
             'project': self._ai_conversation_project(conv),
             'pinned': bool(conv.get('pinned')),
             'messages': messages,
@@ -21293,7 +21283,6 @@ class GeneDiseaseApp(QMainWindow):
         if not force and signature == getattr(self, 'ai_last_conversation_signature', ''):
             return False
         conv.update(state)
-        conv.setdefault('created_at', self._ai_now_iso())
         conv['updated_at'] = self._ai_now_iso()
         self.ai_last_conversation_signature = signature
         saved = self._write_ai_conversations_file()
@@ -21325,7 +21314,7 @@ class GeneDiseaseApp(QMainWindow):
         self.ai_loading_conversation = True
         try:
             import json
-            path = self._get_ai_conversations_path()
+            path = self._read_user_app_file(self._get_ai_conversations_path())
             conversations = {}
             order = []
             projects = []
@@ -21350,9 +21339,10 @@ class GeneDiseaseApp(QMainWindow):
                         continue
                     cid = str(raw.get('id') or '').strip() or self._new_ai_conversation_id()
                     raw['id'] = cid
-                    raw.setdefault('title', self._default_ai_conversation_title())
-                    raw.setdefault('auto_title', False)
-                    raw.setdefault('created_at', raw.get('updated_at') or self._ai_now_iso())
+                    raw['created_at'] = raw.get('created_at') or raw.get('updated_at') or self._ai_now_iso()
+                    if raw.get('auto_title') or not raw.get('title'):
+                        raw['title'] = self._default_ai_conversation_title(raw['created_at'])
+                    raw['auto_title'] = False
                     raw.setdefault('updated_at', raw.get('created_at') or self._ai_now_iso())
                     raw['project'] = self._ai_conversation_project(raw)
                     if raw['project'] and raw['project'] not in projects:
@@ -21628,8 +21618,8 @@ class GeneDiseaseApp(QMainWindow):
             self._add_ai_project_if_needed(project)
         self.ai_conversations[conv_id] = {
             'id': conv_id,
-            'title': self._default_ai_conversation_title(),
-            'auto_title': True,
+            'title': self._default_ai_conversation_title(now),
+            'auto_title': False,
             'created_at': now,
             'updated_at': now,
             'project': project,
@@ -22444,7 +22434,7 @@ class GeneDiseaseApp(QMainWindow):
         }
 
     @staticmethod
-    def _pvalue_shrinkage_failure_notice(summary, prefer_cn=False):
+    def _pvalue_shrinkage_failure_warning(summary, prefer_cn=False):
         """Describe shrinkage failures without counting non-estimable rows."""
         summary = summary if isinstance(summary, dict) else {}
         failure_count = int(
@@ -22465,26 +22455,26 @@ class GeneDiseaseApp(QMainWindow):
             or 0
         )
         if prefer_cn:
-            notice = (
+            warning = (
                 f'LFC shrinkage 已请求，但有 {failure_count} 个可估计特征收缩失败'
                 f'（成功 {success_count} 个）。失败行的 log2fc 已回退为未收缩的原始估计；'
                 'pvalue 和 padj 仍来自未收缩模型，不受此次回退影响。'
             )
             if not_estimable_count:
-                notice += f'另有 {not_estimable_count} 个特征本身不可估计，不计为 shrinkage 失败。'
-            return notice
-        notice = (
+                warning += f'另有 {not_estimable_count} 个特征本身不可估计，不计为 shrinkage 失败。'
+            return warning
+        warning = (
             f'LFC shrinkage was requested, but failed for {failure_count} estimable '
             f'feature(s) (succeeded for {success_count}). Their log2fc values fall back '
             'to the original unshrunk estimates; pvalue and padj still come from the '
             'unshrunk model and are unaffected by this fallback.'
         )
         if not_estimable_count:
-            notice += (
+            warning += (
                 f' Another {not_estimable_count} feature(s) were not estimable and are '
                 'not counted as shrinkage failures.'
             )
-        return notice
+        return warning
 
     def _queue_pvalue_shrinkage_failure_warning(self, results):
         summary = self._pvalue_export_shrink_summary(results)
@@ -23055,12 +23045,12 @@ class GeneDiseaseApp(QMainWindow):
     def _build_ai_agent_system_prompt(self):
         return (
             f'{self._build_ai_system_prompt()}\n\n'
-            'You are now acting as the Gene2Disease local Agent planner. '
+            'You are now acting as the AMORA local Agent planner. '
             'Return ONLY a valid JSON object. Do not use markdown fences. '
             'The application will execute the JSON plan immediately, so make the plan complete and executable. '
             'Use only the white-listed tools from the AI Agent Tools context. '
             'Decompose the request into atomic operations and requested deliverables. Use partial_execution_policy="best_effort", give each executable step a stable id and goal, and add depends_on links for real prerequisites. If one meaningful operation is supported but another requested operation is unsupported or needs input, keep the supported operation in steps and put the unfinished operation in unfulfilled_requirements with status, reason, expected_outputs, and next_action. Never drop an unsupported requested operation, never reject a useful supported predecessor, and never describe partial completion as full completion. Ordinary result viewing, sorting, Top-N extraction, column selection, conditional filtering and summary counts are supported by query_result_table; always plan that tool rather than marking those operations unsupported. '
-            'For every request that may lead to data inspection, analysis, plotting, annotation, integration, or report generation, start with understand_user_request. This requirement-understanding step should summarize the user goal, expected outputs, constraints, missing information, and the allowed Gene2DiseaseTools tool space before processing data. '
+            'For every request that may lead to data inspection, analysis, plotting, annotation, integration, or report generation, start with understand_user_request. This requirement-understanding step should summarize the user goal, expected outputs, constraints, missing information, and the allowed AMORA tool space before processing data. '
             'For every visualization request written in natural language, classify the requested chart semantically and add a top-level visualization_intent object to the JSON plan. It must contain requested=true, selected_plot_type, confidence from 0 to 1, candidates (up to five objects with plot_type and confidence), evidence as short phrases grounded in the user request and available column names, requires_analysis_first, needs_clarification, ambiguities, clarification_question, and arguments. selected_plot_type and every candidate must be chosen only from the supported_plot_types supplied in Plot intent model context; never invent a plot type. Distinguish the scientific purpose from superficial words: sample separation means PCA, differential effect versus significance means volcano, expression patterns and clustering mean heatmap, set intersections mean UpSet or Venn, and gene-to-pathway membership links mean gene_pathway_interaction_network. Negative instructions such as "do not use a heatmap" exclude that candidate. If confidence is below 0.80 or alternative candidates for ONE chart differ by less than 0.12, record the uncertainty in ambiguities and warnings, choose the best supported chart, and still create executable plotting steps. needs_clarification is advisory: finish available work and disclose assumptions in the final report, never interrupt execution for recoverable ambiguity. Multiple explicitly requested chart types are separate deliverables, not competing candidates; preserve every requested supported plot and all prerequisite analysis steps. If the source table is already plot-ready, set requires_analysis_first=false and create generate_visualization_plot directly; otherwise preserve the required analysis steps before plotting. Explicit user-supplied plot_type remains authoritative. '
             'For every analysis request written in natural language, also add a top-level analysis_intent object. It must contain requested=true, primary_tool, confidence from 0 to 1, candidates (up to five objects with tool and confidence), evidence grounded in the request and source profiles, needs_clarification, ambiguities, and clarification_question. primary_tool and candidates must come only from supported_analysis_tools in the semantic intent context. The executable steps must contain the selected primary_tool and all real prerequisites. Map scientific goals rather than isolated words: calculate group P values or differential effects with run_pvalue_analysis; compare several input matrices in one PCA coordinate system with run_joint_pca_analysis; combine raw P values with Fisher using combine_differential_pvalues; pool same-omics effects and standard errors with meta_analyze_differential_results; aggregate ranked lists with run_robust_rank_aggregation; calculate gene-wise survival models with run_gene_cox_analysis; calculate paired RNA-protein correlations with run_rna_protein_spearman; perform ORA/GSEA with run_pathway_enrichment; calculate pathway crosstalk with run_pathway_crosstalk; and integrate different omics result layers with integrate_multiomics_results. Use auto_analyze_dataset only when the user truly asks for broad automatic processing rather than a specific supported analysis. Preserve explicit methods, grouping, contrasts, paired design, thresholds, and correction choices in step arguments. When a setting is unresolved, record the chosen supported default and uncertainty in warnings and continue all executable steps. Never discard the plan or demand an intermediate clarification for a recoverable issue. If an exact resource release is unavailable, use an available compatible release of the same resource unless the user explicitly forbids substitution; record requested versus actual release for the final report. Do not substitute unrelated primary experimental data or invent missing group labels. Truly impossible steps must be listed as unfulfilled while independent steps continue. '
             'Use the read-only task-understanding layer before analysis when the selected input is a task folder, task collection root, instruction text, prompt, README, task description, or task JSON. Task understanding is user-need driven and must not be hard-coded to BixBench, question.txt, or a data folder. Preserve explicit source cardinality: all/every/each or a list of file names must produce a complete source set and must never collapse to the first path. Use read_text_files for multiple text sources and read_text_file only for one explicitly selected source. If a root directory contains multiple child task folders or multiple numbered instruction files in one folder, call inspect_task_collection and do not ask the user to list them manually. For a single task folder, use inspect_task_bundle, then the appropriate text reader, then assess_task_feasibility. '
@@ -23075,7 +23065,7 @@ class GeneDiseaseApp(QMainWindow):
             'If the request explicitly names run_rna_protein_spearman, or requirement understanding reports primary_intent=rna_protein_spearman_correlation or recommends run_rna_protein_spearman, the executable plan must contain understand_user_request followed by run_rna_protein_spearman. Do not substitute integrate_multiomics_results, auto_analyze_dataset, run_pvalue_analysis, or a generic visualization tool. For wide input keep RNA, protein, and metadata as three separately bound files. '
             'When the user later asks to view/check/evaluate answer_key.json, official answers, standard answers, or compare solved results against answer keys, plan inspect_answer_keys_for_solved_tasks instead of rerunning solve_task_collection. '
             'Requirement understanding and task reading are read-only. They may route work and request clarification, but they must not calculate statistics, generate figures, execute code, or claim results. '
-            'Analysis, plotting, answer-key review, and constrained task solving steps must use only Gene2DiseaseTools built-in tools: solve_task_collection, inspect_answer_keys_for_solved_tasks, auto_analyze_dataset, run_pvalue_analysis, run_gene_os_survival, run_gene_cox_analysis, run_joint_pca_analysis, run_robust_rank_aggregation, combine_differential_pvalues, meta_analyze_differential_results, run_rna_protein_spearman, integrate_multiomics_results, run_pathway_enrichment, run_pathway_crosstalk, run_metabolite_msea, query_reactome, query_gene_list, search_single_gene, query_result_table, query_pathway_results, generate_visualization_plot, compose_figure_panels, or create_custom_plot_template. '
+            'Analysis, plotting, answer-key review, and constrained task solving steps must use only AMORA built-in tools: solve_task_collection, inspect_answer_keys_for_solved_tasks, auto_analyze_dataset, run_pvalue_analysis, run_gene_os_survival, run_gene_cox_analysis, run_joint_pca_analysis, run_robust_rank_aggregation, combine_differential_pvalues, meta_analyze_differential_results, run_rna_protein_spearman, integrate_multiomics_results, run_pathway_enrichment, run_pathway_crosstalk, run_metabolite_msea, query_reactome, query_gene_list, search_single_gene, query_result_table, query_pathway_results, generate_visualization_plot, compose_figure_panels, or create_custom_plot_template. '
             'Never call inspect_table_columns for question.txt, README.txt, markdown instructions, task.json, or any task-description text. inspect_table_columns is only for actual data tables. '
             'Do not read answer_key.json, solution files, or target-answer files while solving a task; task bundle inspection may report that they exist but must not use their contents. '
             'Use ATTACHED_FILE for the selected input file(s). When multiple expression files are attached, the Agent merges them with the same gene-index, filename-prefix, horizontal merge behavior used by Data Matrix Analysis. '
@@ -25568,7 +25558,7 @@ class GeneDiseaseApp(QMainWindow):
             task_dir = os.path.dirname(first)
             text_source = 'last_question_file' if is_answer_key_path(first) else 'ATTACHED_FILE'
             return {
-                'summary': 'Read task instructions and assess which existing Gene2DiseaseTools workflows may apply without running analysis.',
+                'summary': 'Read task instructions and assess which existing AMORA workflows may apply without running analysis.',
                 'steps': [
                     {'tool': 'understand_user_request', 'args': {'user_request': question or '', 'input_files': 'ATTACHED_FILE', 'task_dir': task_dir}},
                     {'tool': 'inspect_task_bundle', 'args': {'task_dir': task_dir}},
@@ -25714,12 +25704,14 @@ class GeneDiseaseApp(QMainWindow):
             r'dataset_labels|dataset_order|omics_layers|set_names|result_files|expression_files|metadata_files|gsea_files|de_files|'
             r'selected_genes|selected_genes_file|selected_genes_col|'
             r'gene_col|feature_col|label_col|pathway_col|dataset_col|effect_col|significance_col|'
+            r'x_col|y_col|pair_col|color_col|omics_col|value_col|correlation_method|'
             r'significant_col|annotation_col|row_group_col|element_col|value_suffix|'
             r'fdr_threshold|significance_threshold|filter_value|cell_linewidth|figure_width|figure_height|'
             r'top_n|hub_top_n|method_top_n|consensus_min|'
             r'max_genes|key_gene_top_n|show_row_labels|show_dendrograms|'
             r'show_row_dendrogram|show_column_dendrogram|cluster_rows|'
             r'show_values|show_annotation|show_nonsignificant|show_counts|'
+            r'show_labels|show_regression|show_grid|'
             r'cluster_method|cluster_metric|column_order_mode|'
             r'selection_strategy|significance_operator|cmap|effect_label|significance_label|'
             r'sort_by|case_mode|output_basename|filter_column|filter_operator|'
@@ -25798,6 +25790,8 @@ class GeneDiseaseApp(QMainWindow):
                 'significance_label', 'sort_by', 'case_mode', 'output_basename',
                 'filter_column', 'filter_operator',
                 'network_color_mode', 'pathway_fill_color', 'pathway_outline_color',
+                'x_col', 'y_col', 'pair_col', 'color_col', 'omics_col', 'value_col',
+                'correlation_method',
             ):
                 current[key] = raw_value.strip('`"\'')
             elif key in list_keys:
@@ -25837,6 +25831,7 @@ class GeneDiseaseApp(QMainWindow):
                 'show_row_dendrogram', 'show_column_dendrogram',
                 'show_values', 'show_annotation', 'show_nonsignificant',
                 'show_counts', 'deduplicate_shared_controls',
+                'show_labels', 'show_regression', 'show_grid',
                 'sex_order_within_group',
             ):
                 current[key] = raw_value.strip().casefold() in {
@@ -27402,9 +27397,9 @@ class GeneDiseaseApp(QMainWindow):
             )
         if self._ai_request_wants_task_solution(question) and self._ai_input_paths_look_like_task_context():
             return (
-                '可以计算。我会按你的指令逐个读取任务说明和本地数据，能在 Gene2DiseaseTools 本地功能空间内复现的任务会直接写出答案；不能计算的任务会在答案表里标明 unsupported 和具体原因，而不是只返回文件清单。'
+                '可以计算。我会按你的指令逐个读取任务说明和本地数据，能在 AMORA 本地功能空间内复现的任务会直接写出答案；不能计算的任务会在答案表里标明 unsupported 和具体原因，而不是只返回文件清单。'
                 if self._ai_prefers_chinese() else
-                'Yes. I will compute the task answers where the local Gene2DiseaseTools function space can reproduce them, and mark unsupported tasks with concrete reasons instead of only returning a file inventory.'
+                'Yes. I will compute the task answers where the local AMORA function space can reproduce them, and mark unsupported tasks with concrete reasons instead of only returning a file inventory.'
             )
         return (
             '\u5df2\u8bc6\u522b\u5230\u672c\u5730\u8f93\u5165\uff0c\u6b63\u5728\u542f\u52a8\u672c\u5730 Agent \u5de5\u5177\u6267\u884c\u4efb\u52a1...'
@@ -28211,9 +28206,9 @@ class GeneDiseaseApp(QMainWindow):
             )
         elif 'solve_task_collection' in plan_tools:
             running_text = (
-                '\u6b63\u5728\u6279\u91cf\u7406\u89e3\u5e76\u6c42\u89e3\u4efb\u52a1\u96c6\u5408\uff1a\u53ef\u5728\u672c\u5730 Gene2DiseaseTools \u529f\u80fd\u7a7a\u95f4\u5185\u5b8c\u6210\u7684\u4efb\u52a1\u4f1a\u5199\u5165\u7b54\u6848\u8868\uff0c\u4e0d\u80fd\u5b8c\u6210\u7684\u4f1a\u660e\u786e\u6807\u6ce8\u539f\u56e0\u3002'
+                '\u6b63\u5728\u6279\u91cf\u7406\u89e3\u5e76\u6c42\u89e3\u4efb\u52a1\u96c6\u5408\uff1a\u53ef\u5728\u672c\u5730 AMORA \u529f\u80fd\u7a7a\u95f4\u5185\u5b8c\u6210\u7684\u4efb\u52a1\u4f1a\u5199\u5165\u7b54\u6848\u8868\uff0c\u4e0d\u80fd\u5b8c\u6210\u7684\u4f1a\u660e\u786e\u6807\u6ce8\u539f\u56e0\u3002'
                 if self._ai_prefers_chinese() else
-                'I am solving the task collection now. Tasks that can be completed inside the local Gene2DiseaseTools function space will be written to an answer table; unsupported tasks will be labeled with reasons.'
+                'I am solving the task collection now. Tasks that can be completed inside the local AMORA function space will be written to an answer table; unsupported tasks will be labeled with reasons.'
             )
         if 'inspect_task_collection' in plan_tools and not plan_tools.intersection(execution_tools):
             running_text = (
@@ -28794,7 +28789,7 @@ class GeneDiseaseApp(QMainWindow):
 
     def _current_ai_runtime_settings_snapshot(self):
         api_key = self.ai_api_key_edit.text().strip() if hasattr(self, 'ai_api_key_edit') else ''
-        model_choice = self.ai_model_combo.currentText().strip() if hasattr(self, 'ai_model_combo') else ''
+        model_choice = self._get_selected_ai_model()
         return {
             'api_base': self.ai_api_base_edit.text().strip() if hasattr(self, 'ai_api_base_edit') else '',
             'model': self._get_selected_ai_model(),
@@ -28889,7 +28884,7 @@ class GeneDiseaseApp(QMainWindow):
         ai_settings['resolved_output_folder'] = self._ai_agent_output_root()
         manifest = {
             'created_at': datetime.now().isoformat(timespec='seconds'),
-            'software': 'Gene2DiseaseTools',
+            'software': APP_NAME,
             'task_dir': task_dir,
             'user_request': getattr(self, 'ai_agent_last_question', ''),
             'input_files': list(getattr(self, 'ai_agent_runtime_input_files', []) or []),
@@ -29439,9 +29434,9 @@ class GeneDiseaseApp(QMainWindow):
                     'User goal parsing',
                     'Requested outputs',
                     'Missing information',
-                    'Allowed Gene2DiseaseTools tool space',
+                    'Allowed AMORA tool space',
                 ],
-                'purpose': 'Clarify the user request before any data processing while keeping later analysis and plotting inside Gene2DiseaseTools functions.',
+                'purpose': 'Clarify the user request before any data processing while keeping later analysis and plotting inside AMORA functions.',
             },
             'read_text_file': {
                 'page': 'AI Assistant read-only task understanding',
@@ -29488,7 +29483,7 @@ class GeneDiseaseApp(QMainWindow):
                     'Data-format support check',
                     'Recommended existing Agent tools',
                 ],
-                'purpose': 'Decide which existing Gene2DiseaseTools workflows may apply without running calculations or plots.',
+                'purpose': 'Decide which existing AMORA workflows may apply without running calculations or plots.',
             },
             'solve_task_collection': {
                 'page': 'AI Assistant constrained task solving',
@@ -29715,7 +29710,7 @@ class GeneDiseaseApp(QMainWindow):
             },
         }
         return mapping.get(tool, {
-            'page': 'Gene2DiseaseTools',
+            'page': APP_NAME,
             'sections': ['Matching software feature'],
             'purpose': 'Run a white-listed Agent tool and save exact inputs, parameters, and outputs.',
         })
@@ -30327,7 +30322,7 @@ class GeneDiseaseApp(QMainWindow):
                     if prefer_cn else f'Step {index}/{total}: query the saved result table, preserve exact filters and sort rules, and export requested rows without refitting.')
         if prefer_cn:
             if tool == 'understand_user_request':
-                return f'Step {index}/{total}: I am understanding the user goal, requested outputs, constraints, and missing information before any data processing. Later analysis and plotting must stay inside Gene2DiseaseTools functions.'
+                return f'Step {index}/{total}: I am understanding the user goal, requested outputs, constraints, and missing information before any data processing. Later analysis and plotting must stay inside AMORA functions.'
             if tool == 'read_text_file':
                 return f'Step {index}/{total}: I am reading task instruction text only. This does not parse a table, run analysis, generate plots, or read answer keys.'
             if tool == 'read_text_files':
@@ -30337,7 +30332,7 @@ class GeneDiseaseApp(QMainWindow):
             if tool == 'inspect_task_collection':
                 return f'Step {index}/{total}: I am scanning the task collection root in read-only mode, automatically discovering child task folders, question text, data files, and excluded answer keys before choosing which tasks can run.'
             if tool == 'assess_task_feasibility':
-                return f'Step {index}/{total}: I am matching the question and data formats to existing Gene2DiseaseTools tools without executing calculations or visualizations.'
+                return f'Step {index}/{total}: I am matching the question and data formats to existing AMORA tools without executing calculations or visualizations.'
             if tool == 'solve_task_collection':
                 return f'Step {index}/{total}: I am solving supported tasks from discovered instruction text and local data tables. Unsupported tasks will be labeled with the missing dependency or workflow instead of being counted as completed.'
             if tool == 'inspect_answer_keys_for_solved_tasks':
@@ -30397,7 +30392,7 @@ class GeneDiseaseApp(QMainWindow):
                 return f'第 {index}/{total} 步：这个需求超出内置图像时，我只生成可审查的自定义绘图模板和参数，不直接运行任意代码。这样用户能先检查逻辑，再决定是否执行。'
             return f'第 {index}/{total} 步：我正在调用软件中的对应功能，并会把输入、参数、输出和可复现记录保存到本次任务目录。'
         if tool == 'understand_user_request':
-            return f'Step {index}/{total}: I am understanding the user goal, requested outputs, constraints, and missing information before any data processing. Later analysis and plotting must stay inside Gene2DiseaseTools functions.'
+            return f'Step {index}/{total}: I am understanding the user goal, requested outputs, constraints, and missing information before any data processing. Later analysis and plotting must stay inside AMORA functions.'
         if tool == 'read_text_file':
             return f'Step {index}/{total}: I am reading task instruction text only. This does not parse a table, run analysis, generate plots, or read answer keys.'
         if tool == 'read_text_files':
@@ -30407,7 +30402,7 @@ class GeneDiseaseApp(QMainWindow):
         if tool == 'inspect_task_collection':
             return f'Step {index}/{total}: I am scanning the task collection root in read-only mode, automatically discovering child task folders, question text, data files, and excluded answer keys before choosing which tasks can run.'
         if tool == 'assess_task_feasibility':
-            return f'Step {index}/{total}: I am matching the question and data formats to existing Gene2DiseaseTools tools without executing calculations or visualizations.'
+            return f'Step {index}/{total}: I am matching the question and data formats to existing AMORA tools without executing calculations or visualizations.'
         if tool == 'solve_task_collection':
             return f'Step {index}/{total}: I am solving supported tasks from discovered instruction text and local data tables. Unsupported tasks will be labeled with the missing dependency or workflow instead of being counted as completed.'
         if tool == 'inspect_answer_keys_for_solved_tasks':
@@ -30585,7 +30580,8 @@ class GeneDiseaseApp(QMainWindow):
         requirements_from_args = _import_resource_versioning_attr('resource_requirements_from_tool_args')
         discover_usages = _import_resource_versioning_attr('discover_tool_resource_usages')
         build_audits = _import_resource_versioning_attr('build_resource_version_audits')
-        warning_notices = _import_resource_versioning_attr('resource_version_warning_notices')
+        resource_version_warnings = _import_resource_versioning_attr('resource_version_warnings')
+        warning_text = _import_resource_versioning_attr('resource_version_warning_text')
         format_report = _import_resource_versioning_attr('format_resource_version_audit_report')
 
         requirements = merge_resource_requirements(
@@ -30610,8 +30606,7 @@ class GeneDiseaseApp(QMainWindow):
             if isinstance(item, dict)
         ]
         result['resource_version_audits'] = existing_audits + audits
-        notices = warning_notices(audits, language=language)
-        if notices:
+        if resource_version_warnings(audits, language=language):
             warnings_list = result.get('warnings') or []
             if isinstance(warnings_list, str):
                 warnings_list = [warnings_list]
@@ -30625,10 +30620,7 @@ class GeneDiseaseApp(QMainWindow):
                     'resource': audit_item.get('resource') or '',
                     'requested_version': audit_item.get('requested_version') or '',
                     'actual_version': audit_item.get('actual_version') or '',
-                    'message': (
-                        audit_item.get('notice_zh') if language == 'zh'
-                        else audit_item.get('notice_en')
-                    ) or audit_item.get('notice') or '',
+                    'message': warning_text(audit_item, language=language),
                     'next_action': (
                         audit_item.get('next_action_zh') if language == 'zh'
                         else audit_item.get('next_action_en')
@@ -30670,7 +30662,7 @@ class GeneDiseaseApp(QMainWindow):
                     'goal': f'Use exact {item.get("resource", "resource")} {item.get("requested_version", "")} release',
                     'status': 'needs_input',
                     'reason_code': 'strict_resource_version_unavailable',
-                    'reason': item.get('notice') or '',
+                    'reason': warning_text(item, language=language),
                     'next_action': item.get('next_action') or '',
                     'outputs': list(result_files),
                     'affects_completion': True,
@@ -31294,7 +31286,7 @@ class GeneDiseaseApp(QMainWindow):
 
         def format_timing_text(timing):
             lines = [
-                'Gene2DiseaseTools Agent Runtime Timing',
+                'AMORA Agent Runtime Timing',
                 '========================================',
                 f'Run ID: {timing["run_id"]}',
                 f'Status: {timing["status"]}',
@@ -32369,14 +32361,15 @@ class GeneDiseaseApp(QMainWindow):
             return None
         fully_answered = bool(final_answer) and not unfulfilled_parts
         version_audits = (enrichment_result.get('resource_version_audits') or []) if enrichment_succeeded else []
-        version_notices = [
-            str(item.get('notice') or item.get('notice_en') or '')
+        warning_text = _import_resource_versioning_attr('resource_version_warning_text')
+        version_warnings = [
+            warning_text(item)
             for item in version_audits if item.get('status') != 'matched'
         ]
         return {
-            'status': ('answered_with_assumptions' if version_notices else 'answered') if fully_answered else 'partially_completed',
+            'status': ('answered_with_assumptions' if version_warnings else 'answered') if fully_answered else 'partially_completed',
             'answer': final_answer,
-            'method': 'gene2disease_partial_task_pipeline',
+            'method': 'amora_partial_task_pipeline',
             'evidence': f'Completed {len(completed_parts)} supported stage(s); unfinished stages are listed separately.',
             'files_used': list(inputs.get('data_files') or []),
             'output_files': list(dict.fromkeys(path for path in output_files if path)),
@@ -32393,7 +32386,7 @@ class GeneDiseaseApp(QMainWindow):
                 'mapped_enrichment_input': enrichment_input if enrichment_requested and pvalue_file else '',
                 'resource_version_audits': version_audits,
             },
-            'limitations': [str(item.get('reason') or '') for item in unfulfilled_parts if item.get('reason')] + version_notices,
+            'limitations': [str(item.get('reason') or '') for item in unfulfilled_parts if item.get('reason')] + version_warnings,
         }
 
     @_record_detail_tool("solve_task_collection")
@@ -32575,7 +32568,7 @@ class GeneDiseaseApp(QMainWindow):
             'status': 'completed' if (result.get('coverage') or {}).get('coverage_complete', True) and not archive_incomplete else 'partially_completed',
             'message': (
                 f'Solved task collection: {total} total; {final_answers} final answers '
-                f'({answered} direct, {assumed} with recorded assumptions); {unsupported} unsupported; '
+                f'({answered} direct, {assumed} analyzed using the standard system workflow); {unsupported} unsupported; '
                 f'{other_outcomes} other non-answer outcome(s); {partial} partially completed; {errors} error(s). '
                 'See task_answers.csv/xlsx/txt for all remaining per-task statuses.' + coverage_note + archive_note
             ),
@@ -35837,12 +35830,12 @@ class GeneDiseaseApp(QMainWindow):
             if not values.empty:
                 actual_shrinkage_prior_variance = float(values.iloc[0])
         shrinkage_summary = self._pvalue_export_shrink_summary(audit_save_df)
-        shrinkage_failure_notice = self._pvalue_shrinkage_failure_notice(
+        shrinkage_failure_warning = self._pvalue_shrinkage_failure_warning(
             shrinkage_summary,
             prefer_cn=False,
         )
-        if shrinkage_failure_notice:
-            log('Warning: ' + shrinkage_failure_notice)
+        if shrinkage_failure_warning:
+            log('Warning: ' + shrinkage_failure_warning)
         deseq2_fit_group_count = len(deseq2_fit_groups)
         if 'deseq2_fit_group_count' in audit_save_df.columns:
             values = pd.to_numeric(
@@ -36036,7 +36029,7 @@ class GeneDiseaseApp(QMainWindow):
             'message': (
                 f'P-value analysis completed: {len(save_df)} genes; automatic PCA '
                 f'{"completed" if pca_result else "not generated"}.'
-                + (f' Warning: {shrinkage_failure_notice}' if shrinkage_failure_notice else '')
+                + (f' Warning: {shrinkage_failure_warning}' if shrinkage_failure_warning else '')
             ),
             'files': output_files,
             'state_updates': {
@@ -41106,6 +41099,7 @@ class GeneDiseaseApp(QMainWindow):
                     custom_title=title,
                     top_n_labels=int(args.get('top_n_labels', args.get('top_n', 8))),
                     max_pairs=int(args.get('max_pairs', 6)),
+                    correlation_method=str(args.get('correlation_method') or 'pearson').strip().casefold(),
                     show_labels=self._ai_bool(args.get('show_labels'), True),
                     show_regression=self._ai_bool(args.get('show_regression'), True),
                     show_grid=self._ai_bool(args.get('show_grid'), True),
@@ -41825,6 +41819,8 @@ class GeneDiseaseApp(QMainWindow):
                     if table is None or not isinstance(table, pd.DataFrame):
                         continue
                     safe_table_name = self._safe_ai_filename(table_name)
+                    if output_basename != plot_type:
+                        safe_table_name = f'{output_basename}_{safe_table_name}'
                     table_path = os.path.join(task_dir, f'{safe_table_name}.csv')
                     table.to_csv(table_path, index=False, encoding='utf-8-sig')
                     extra_output_files.append(table_path)
@@ -45143,12 +45139,12 @@ def custom_plot(inputs, params, output):
                     lines.append('AI assumption: ' + str(pvalue.get('assumption_warning') or 'The Agent continued with a recorded default assumption after the user explicitly asked it to run.'))
                 if pvalue.get('xlsx_written') is False:
                     lines.append('大表格默认优先输出 CSV 和可读参数文本；Excel 未强制写出，以降低内存和卡退风险。')
-                shrinkage_failure_notice = self._pvalue_shrinkage_failure_notice(
+                shrinkage_failure_warning = self._pvalue_shrinkage_failure_warning(
                     pvalue,
                     prefer_cn=True,
                 )
-                if shrinkage_failure_notice:
-                    lines.append('警告：' + shrinkage_failure_notice)
+                if shrinkage_failure_warning:
+                    lines.append('警告：' + shrinkage_failure_warning)
             else:
                 mode = pvalue.get('analysis_mode') or 'unknown'
                 method = pvalue.get('test_method') or pvalue.get('omnibus_method') or 'not recorded'
@@ -45168,12 +45164,12 @@ def custom_plot(inputs, params, output):
                     lines.append('AI assumption: ' + str(pvalue.get('assumption_warning') or 'The Agent continued with a recorded default assumption after the user explicitly asked it to run.'))
                 if pvalue.get('xlsx_written') is False:
                     lines.append('For large tables, CSV and readable parameter text records were written by default; Excel export was skipped to reduce memory pressure.')
-                shrinkage_failure_notice = self._pvalue_shrinkage_failure_notice(
+                shrinkage_failure_warning = self._pvalue_shrinkage_failure_warning(
                     pvalue,
                     prefer_cn=False,
                 )
-                if shrinkage_failure_notice:
-                    lines.append('Warning: ' + shrinkage_failure_notice)
+                if shrinkage_failure_warning:
+                    lines.append('Warning: ' + shrinkage_failure_warning)
 
         if isinstance(downstream, dict) and downstream:
             if prefer_cn:
@@ -45358,10 +45354,10 @@ def custom_plot(inputs, params, output):
                 lines.append('Interaction role: double-click figures to inspect originals; figure inputs and parameters should be traceable back to software pages.')
         return lines
 
-    def _ai_resource_version_notice_lines(self, summary, prefer_cn=None):
+    def _ai_resource_version_warning_lines(self, summary, prefer_cn=None):
         prefer_cn = self._ai_prefers_chinese() if prefer_cn is None else bool(prefer_cn)
         language = 'zh' if prefer_cn else 'en'
-        warning_notices = _import_resource_versioning_attr('resource_version_warning_notices')
+        resource_version_warnings = _import_resource_versioning_attr('resource_version_warnings')
         audits = []
 
         def collect(value, depth=0):
@@ -45378,7 +45374,7 @@ def custom_plot(inputs, params, output):
                     collect(item, depth + 1)
 
         collect(summary if isinstance(summary, dict) else {})
-        lines = warning_notices(audits, language=language)
+        lines = resource_version_warnings(audits, language=language)
         completion = summary.get('completion') if isinstance(summary, dict) else {}
         for item in (completion or {}).get('warnings') or []:
             if not isinstance(item, dict) or item.get('category') != 'resource_version':
@@ -45390,7 +45386,7 @@ def custom_plot(inputs, params, output):
                 lines.append(combined)
         return list(dict.fromkeys(line for line in lines if str(line).strip()))
 
-    def _ai_deferred_notice_lines(self, summary):
+    def _ai_deferred_warning_lines(self, summary):
         completion = (summary.get('completion') or {}) if isinstance(summary, dict) else {}
         return list(dict.fromkeys(
             str(item.get('message') or '').strip()
@@ -45513,15 +45509,15 @@ def custom_plot(inputs, params, output):
             unfinished_title = '\u672a\u5b8c\u6210\u7684\u7528\u6237\u8981\u6c42' if prefer_cn else 'Requested Items Not Completed'
             parts.append(self._ai_html_bullet_section(unfinished_title, incomplete_lines))
 
-        resource_version_lines = self._ai_resource_version_notice_lines(summary, prefer_cn=prefer_cn)
+        resource_version_lines = self._ai_resource_version_warning_lines(summary, prefer_cn=prefer_cn)
         if resource_version_lines:
-            resource_version_title = '资源版本提示' if prefer_cn else 'Resource Version Notices'
+            resource_version_title = '资源版本警告' if prefer_cn else 'Resource Version Warnings'
             parts.append(self._ai_html_bullet_section(resource_version_title, resource_version_lines))
 
-        deferred_lines = self._ai_deferred_notice_lines(summary)
+        deferred_lines = self._ai_deferred_warning_lines(summary)
         if deferred_lines:
             parts.append(self._ai_html_bullet_section(
-                '执行说明' if prefer_cn else 'Execution Notes', deferred_lines
+                '执行警告' if prefer_cn else 'Execution Warnings', deferred_lines
             ))
 
         expert_lines = self._ai_report_expert_panel_lines(summary, files, tools, prefer_cn=prefer_cn)
@@ -45654,7 +45650,7 @@ def custom_plot(inputs, params, output):
         if 'solve_task_collection' in tools:
             if prefer_cn:
                 lines.append('- 任务求解: 本次不是只读扫描；软件已经逐个子任务尝试计算答案，并把 answered、unsupported、error 状态写入 task_answers 结果表。')
-                lines.append('- 结果边界: answered 表示当前本地 Gene2DiseaseTools 功能空间内已得到可复现答案；unsupported 表示需要外部数据库、ID 映射、未启用的统计流程或额外规则，不能算作已完成。')
+                lines.append('- 结果边界: answered 表示当前本地 AMORA 功能空间内已得到可复现答案；unsupported 表示需要外部数据库、ID 映射、未启用的统计流程或额外规则，不能算作已完成。')
             else:
                 lines.append('- Task solving: This run did more than scan files. It attempted each child task and wrote answered, unsupported, and error statuses into task_answers result files.')
                 lines.append('- Result boundary: answered means a reproducible local result was computed; unsupported means the task requires an external database, ID mapping, unavailable workflow, or extra rule.')
@@ -45789,7 +45785,7 @@ def custom_plot(inputs, params, output):
             if prefer_cn:
                 collection_lines = [
                     f'\u4efb\u52a1\u96c6\u5408\u6267\u884c\u7ed3\u679c\uff1a{total} \u4e2a\u5b50\u4efb\u52a1\u4e2d\uff0c{final_answers} \u4e2a\u5df2\u751f\u6210\u6700\u7ec8\u7b54\u6848'
-                    f'\uff08{answered} \u4e2a\u76f4\u63a5\u56de\u7b54\uff0c{assumed} \u4e2a\u5728\u8bb0\u5f55\u9ed8\u8ba4\u5047\u8bbe\u540e\u56de\u7b54\uff09\uff1b'
+                    f'\uff08{answered} \u4e2a\u76f4\u63a5\u56de\u7b54\uff0c{assumed} 个采用系统标准流程分析\uff09\uff1b'
                     f'{unsupported} \u4e2a\u5f53\u524d\u4e0d\u652f\u6301\uff1b{other_outcomes} \u4e2a\u672a\u751f\u6210\u6700\u7ec8\u7b54\u6848\uff0c\u5177\u4f53\u72b6\u6001\u89c1 task_answers.*\uff1b'
                     f'{partial} \u4e2a\u90e8\u5206\u5b8c\u6210\uff0c{errors} \u4e2a\u6267\u884c\u5f02\u5e38\u3002'
                 ]
@@ -45797,7 +45793,7 @@ def custom_plot(inputs, params, output):
                     collection_lines.append('\u5df2\u8ba1\u7b97\u7684\u6700\u7ec8\u7b54\u6848\uff08\u524d10\u6761\uff09\uff1a')
                     for task in answered_tasks[:10]:
                         assumption_note = (
-                            '\uff08\u91c7\u7528\u5df2\u8bb0\u5f55\u7684\u9ed8\u8ba4\u5047\u8bbe\uff09'
+                            '\uff08采用系统标准流程分析\uff09'
                             if task.get('status') == 'answered_with_assumptions'
                             else ''
                         )
@@ -45870,7 +45866,7 @@ def custom_plot(inputs, params, output):
 
             collection_lines = [
                 f'Task collection result: {total} tasks; {final_answers} final answers '
-                f'({answered} direct, {assumed} with recorded assumptions); {unsupported} unsupported; '
+                f'({answered} direct, {assumed} analyzed using the standard system workflow); {unsupported} unsupported; '
                 f'{other_outcomes} without a final answer (see task_answers.*); '
                 f'{partial} partially completed; {errors} error(s).'
             ]
@@ -45878,7 +45874,7 @@ def custom_plot(inputs, params, output):
                 collection_lines.append('Answered tasks (first 10):')
                 for task in answered_tasks[:10]:
                     assumption_note = (
-                        ' [recorded assumptions]'
+                        ' [Analyzed using the standard system workflow]'
                         if task.get('status') == 'answered_with_assumptions'
                         else ''
                     )
@@ -46245,20 +46241,20 @@ def custom_plot(inputs, params, output):
             self._append_ai_agent_log(f'Could not build natural completion summary: {e}')
         completion_text = f'\n\n{completion_summary}' if completion_summary else ''
         try:
-            resource_version_lines = self._ai_resource_version_notice_lines(summary)
+            resource_version_lines = self._ai_resource_version_warning_lines(summary)
         except Exception as e:
             resource_version_lines = []
-            self._append_ai_agent_log(f'Could not build resource-version notices: {e}')
+            self._append_ai_agent_log(f'Could not build resource-version warnings: {e}')
         resource_version_text = ''
         if resource_version_lines:
-            resource_version_heading = '资源版本提示' if self._ai_prefers_chinese() else 'Resource version notices'
+            resource_version_heading = '资源版本警告' if self._ai_prefers_chinese() else 'Resource version warnings'
             resource_version_text = f'\n\n{resource_version_heading}:\n' + '\n'.join(
                 f'- {line}' for line in resource_version_lines
             )
-        deferred_lines = self._ai_deferred_notice_lines(summary)
+        deferred_lines = self._ai_deferred_warning_lines(summary)
         deferred_text = ''
         if deferred_lines:
-            heading = '执行说明' if self._ai_prefers_chinese() else 'Execution notes'
+            heading = '执行警告' if self._ai_prefers_chinese() else 'Execution warnings'
             deferred_text = f'\n\n{heading}:\n' + '\n'.join(f'- {line}' for line in deferred_lines)
         files_section = f'\n\nFiles:\n{file_text}' if file_text else ''
         self.ai_messages.append({
@@ -46357,7 +46353,7 @@ def custom_plot(inputs, params, output):
 
     def _fallback_ai_system_prompt(self):
         return (
-            'You are the built-in AI usage assistant for Gene2Disease Tools. '
+            'You are the built-in AI usage assistant for AMORA. '
             'Answer questions about how to use this software, required data formats, '
             'workflow choices, and chart configuration. Use the provided software context. '
             'Do not invent features. If the question asks for medical diagnosis or treatment, '
@@ -46371,7 +46367,7 @@ def custom_plot(inputs, params, output):
 
     def _fallback_ai_help_context(self):
         return (
-            'Gene2Disease Tools is a PyQt desktop application for gene-disease association analysis.\n'
+            f'AMORA ({APP_FULL_NAME}) is a PyQt desktop application for agent-mediated omic research and analysis.\n'
             'Main pages:\n'
             '1. Data Matrix Analysis: load matrices, configure sample groups, run differential/statistical analysis, and export p-value results. Data rows are features or genes; columns are samples. The first column is handled automatically, including ENSG-to-gene-symbol conversion when mapping data is available.\n'
             '2. Gene Set Annotation: load a gene list, query disease associations, query GO/KEGG pathways, export gene-disease data, network data, and GMT pathway files.\n'
@@ -46745,7 +46741,7 @@ def custom_plot(inputs, params, output):
                 'role': 'assistant',
                 'content': (
                     'I could not start the local Agent task automatically, and no model is selected for model planning. '
-                    'Please attach or paste a supported local task/data path, or select a model.'
+                    'Please attach or paste a supported local task/data path, or enter a model name.'
                 ),
             })
             self._render_ai_chat()
@@ -46841,8 +46837,7 @@ def custom_plot(inputs, params, output):
         return ''
 
     def _ai_guide_screenshot_root(self):
-        base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        root = os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_guide_screenshots_en_v6')
+        root = os.path.join(self._user_app_data_dir(), 'ai_guide_screenshots_en_v6')
         os.makedirs(root, exist_ok=True)
         return root
 
@@ -47049,12 +47044,12 @@ def custom_plot(inputs, params, output):
             'ai_settings': {
                 'filename': 'ai_guide_ai_settings.png',
                 'title': 'AI Assistant: settings',
-                'subtitle': 'Configure API Base URL, API Key, model, custom model, and output folder.',
+                'subtitle': 'Configure API Base URL, API Key, model name, and output folder.',
                 'caption_cn': 'AI Assistant 设置区：配置 API Base、API Key、模型和输出目录，设置会保存在本机。',
                 'caption_en': 'AI Assistant settings area for API, model, and output folder configuration.',
                 'widget': 'ai_settings_group',
                 'keywords': ['api', 'model', 'settings', '设置', '模型', 'output folder', 'api key'],
-                'steps': ['Choose a common model or Custom... for provider-specific names.', 'Set Output Folder when you want Agent outputs somewhere specific.', 'Save Settings stores values locally.'],
+                'steps': ['Enter the provider-specific model name in Model.', 'Set Output Folder when you want Agent outputs somewhere specific.', 'Save Settings stores values locally.'],
             },
         }
 
@@ -47384,8 +47379,7 @@ def custom_plot(inputs, params, output):
             painter.end()
 
     def _ai_feature_preview_root(self):
-        base_dir = os.environ.get('APPDATA') or os.path.expanduser('~')
-        root = os.path.join(base_dir, 'Gene2DiseaseTools_PrecisionFast', 'ai_feature_previews_v2')
+        root = os.path.join(self._user_app_data_dir(), 'ai_feature_previews_v2')
         os.makedirs(root, exist_ok=True)
         return root
 
@@ -47821,8 +47815,6 @@ def custom_plot(inputs, params, output):
         self.ai_history_summary = ''
         conv_id = getattr(self, 'ai_current_conversation_id', '')
         if conv_id in getattr(self, 'ai_conversations', {}):
-            self.ai_conversations[conv_id]['title'] = self._default_ai_conversation_title()
-            self.ai_conversations[conv_id]['auto_title'] = True
             self.ai_conversations[conv_id]['messages'] = []
             self.ai_conversations[conv_id]['history_summary'] = ''
         self._refresh_ai_action_buttons()
@@ -47896,14 +47888,14 @@ def custom_plot(inputs, params, output):
         rendered_messages = list(self.ai_messages[-max_rendered_messages:])
         omitted_messages = max(0, len(self.ai_messages) - len(rendered_messages))
         if omitted_messages:
-            notice = (
+            history_summary = (
                 f'前面 {omitted_messages} 条历史已折叠以保持界面流畅；完整历史仍保存在本地。'
                 if prefers_cn else
                 f'{omitted_messages} earlier message(s) are collapsed to keep the UI responsive; full history remains local.'
             )
             blocks.append(
                 '<div style="text-align:center; color:#6b7c8f; font-size:12px; margin:8px 0;">'
-                f'{html.escape(notice)}</div>'
+                f'{html.escape(history_summary)}</div>'
             )
         for message in rendered_messages:
             role = message.get('role', 'assistant')
@@ -51015,7 +51007,7 @@ def custom_plot(inputs, params, output):
                                                 msea_results, fdr_threshold,
                                                 msea_audit=None, layer_audit=None,
                                                 combined_results=None):
-        """Persist independent layer results and reuse G2D's bubble plotter."""
+        """Persist independent layer results and reuse AMORA's bubble plotter."""
         manifest_rows = []
         generated_files = []
         root_dir = os.path.join(output_dir, 'independent_omics')
@@ -51133,7 +51125,7 @@ def custom_plot(inputs, params, output):
         self, output_dir, layer_results, msea_results,
         *, combined_results=None, fdr_threshold=0.05,
     ):
-        """Create pathway result statistics and reuse G2D multi-omics panels."""
+        """Create pathway result statistics and reuse AMORA multi-omics panels."""
         if len(layer_results or {}) < 2:
             return []
         try:
@@ -73433,8 +73425,9 @@ def custom_plot(inputs, params, output):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("Gene2Disease")
-    icon_path = get_resource_path(os.path.join('assets', 'app_icon_g2d_wordmark.ico'))
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    icon_path = get_resource_path(os.path.join('assets', 'app_icon_amora.ico'))
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
     window = GeneDiseaseApp()
@@ -73446,7 +73439,7 @@ if __name__ == '__main__':
     # 这可以防止子进程创建新窗口
     import multiprocessing
     multiprocessing.freeze_support()
-    if '--g2d-self-check' in sys.argv:
+    if any(arg in sys.argv for arg in ('--amora-self-check', '--g2d-self-check')):
         from agent.release_self_check import main as release_self_check_main
         raise SystemExit(release_self_check_main(GeneDiseaseApp))
     main()

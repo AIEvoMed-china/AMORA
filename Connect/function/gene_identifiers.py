@@ -1,6 +1,6 @@
 """Human gene-identifier validation and canonicalization helpers.
 
-The generic G2D matrix loader must not silently treat spreadsheet-corrupted
+The generic AMORA matrix loader must not silently treat spreadsheet-corrupted
 gene symbols (for example ``1-Mar``) or missing-symbol composites (for example
 ``?|100130426``) as valid gene symbols.  Dataset-specific repair remains
 explicit because some historic aliases, notably ``DEC1``, are ambiguous
@@ -74,7 +74,7 @@ def validate_human_gene_identifiers(values: Iterable[Any], identifier_name: str 
         raise ValueError(
             f"Gene identifier '{identifier_name}' requires normalization before analysis: "
             + "; ".join(problems)
-            + ". Repair/map these identifiers explicitly; G2D will not silently analyze "
+            + ". Repair/map these identifiers explicitly; AMORA will not silently analyze "
             "them as independent gene symbols."
         )
     return audit

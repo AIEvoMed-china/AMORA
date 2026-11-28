@@ -119,14 +119,14 @@ Users can override this in the chat:
 The settings are saved outside the project repository:
 
 Windows path:
-%APPDATA%/Gene2DiseaseTools/ai_assistant_config.json
+%LOCALAPPDATA%/AMORA/ai_assistant_config.json
 
 The saved file contains API Base URL, API Key, model name, and optional Output Folder. It is not part of normal project git uploads.
 
 AI conversation history is also saved outside the repository:
 
 Windows path:
-%APPDATA%/Gene2DiseaseTools/ai_assistant_conversations.json
+%LOCALAPPDATA%/AMORA/ai_assistant_conversations.json
 
 This file stores chat messages and local file paths, but not API key values.
 
@@ -217,7 +217,7 @@ univariable model by default. Add continuous covariates such as age and
 categorical covariates such as sex or stage, and request `multivariable`, for an
 adjusted model. Results include log-HR/SE, HR and 95% CI, raw P, model-wise
 BH/BY, event/sample counts, and explicit fit failures. For several independent
-cohorts, use cohort definitions; G2D fits each cohort separately and can
+cohorts, use cohort definitions; AMORA fits each cohort separately and can
 meta-analyze log-HR plus SE without pooling matrices.
 
 ## How do I calculate pathway crosstalk evidence?
@@ -229,7 +229,7 @@ dataset support, and minimum number of eligible common pathways per gene. The
 ranked score is `sum[-log10(pathway FDR + epsilon)]` across unique
 gene-pathway-dataset leading-edge rows. It measures repeated enrichment
 evidence only. Intermediate intersection/master-table assembly may be done
-outside G2D and then supplied as a prebuilt long evidence table.
+outside AMORA and then supplied as a prebuilt long evidence table.
 
 ## How do I query the current Reactome database?
 

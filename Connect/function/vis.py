@@ -2726,7 +2726,7 @@ def get_string_interactions(gene_list, species=9606, score_threshold=150):
             "identifiers": genes_str,
             "species": species,
             "required_score": score_threshold,
-            "caller_identity": "Gene2Disease_Tool",
+            "caller_identity": "AMORA",
             "network_type": "functional"  # Functional association network
         }
         

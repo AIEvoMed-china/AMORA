@@ -46,15 +46,15 @@ ORA 保存每个方向的实际前景、背景、逐行去留与 ID 准备、完
 ## CLI、Python 和 MCP
 
 ```powershell
-python gene2disease_cli.py run-plan plan.json --detail-mode detailed --output-root outputs --pretty
-python gene2disease_cli.py call run_pvalue_analysis --args-json args.json --detail-mode auto --user-request "输出详细步骤，保存中间结果" --pretty
+python amora_cli.py run-plan plan.json --detail-mode detailed --output-root outputs --pretty
+python amora_cli.py call run_pvalue_analysis --args-json args.json --detail-mode auto --user-request "输出详细步骤，保存中间结果" --pretty
 ```
 
 Python：
 
 ```python
-from Connect.agent.headless import Gene2DiseaseHeadlessRunner
-runner = Gene2DiseaseHeadlessRunner(detail_mode="detailed", output_root="outputs")
+from Connect.agent.headless import AmoraHeadlessRunner
+runner = AmoraHeadlessRunner(detail_mode="detailed", output_root="outputs")
 result = runner.execute_plan(plan, input_files=["matrix.csv"])
 print(result["detailed_report_path"], result["detail_record_status"])
 ```
@@ -66,7 +66,7 @@ MCP 的每个工具参数均支持 `detail_mode` 和 `user_request`；`run_agent
 使用 `build_detailed_report`，提供已有任务根目录 `task_dir`：
 
 ```powershell
-python gene2disease_cli.py call build_detailed_report --args-json '{"task_dir":"C:/MyWork/Gene2DiseaseTools/outputs/已有任务"}' --pretty
+python amora_cli.py call build_detailed_report --args-json '{"task_dir":"outputs/已有任务"}' --pretty
 ```
 
 该工具仅读取已保存的 workflow_record 或 task_summary 并重建报告，不运行新的分析。旧任务没有保存的内部事件和模型材料会明确标为缺失。若需要重新计算，应另外明确提出新的分析请求。

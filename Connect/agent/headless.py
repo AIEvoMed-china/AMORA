@@ -1,4 +1,4 @@
-﻿"""Headless execution bridge for Gene2DiseaseTools Agent tools.
+﻿"""Headless execution bridge for AMORA Agent tools.
 
 The current GUI already owns the mature Agent executor.  This bridge lets
 external callers reuse that executor without showing the desktop window.  It is
@@ -117,8 +117,8 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-class Gene2DiseaseHeadlessRunner:
-    """Run Gene2DiseaseTools Agent plans from CLI, MCP, or future APIs."""
+class AmoraHeadlessRunner:
+    """Run AMORA Agent plans from CLI, MCP, or future APIs."""
 
     def __init__(
         self,
@@ -176,7 +176,7 @@ class Gene2DiseaseHeadlessRunner:
             plan.update({key: arguments[key] for key in ('force_recompute', 'use_cache') if key in arguments})
         else:
             if name not in AGENT_TOOL_SCHEMAS:
-                raise ValueError(f"Unsupported Gene2DiseaseTools Agent tool: {name}")
+                raise ValueError(f"Unsupported AMORA Agent tool: {name}")
             plan = {
                 "summary": f"External Agent call: {name}",
                 "steps": [{"tool": name, "args": arguments}],
@@ -211,7 +211,7 @@ class Gene2DiseaseHeadlessRunner:
         ai_settings: Optional[Dict[str, Any]] = None,
         progress_callback: Optional[ProgressCallback] = None,
     ) -> Dict[str, Any]:
-        """Execute a Gene2DiseaseTools Agent plan and return a JSON result."""
+        """Execute an AMORA Agent plan and return a JSON result."""
 
         self._validate_plan(plan)
         resolved_output_root = output_root if output_root is not None else self.output_root
@@ -276,7 +276,7 @@ class Gene2DiseaseHeadlessRunner:
 
         app = mainwindow.QApplication.instance()
         if app is None:
-            app = mainwindow.QApplication([sys.argv[0] or "gene2disease-agent"])
+            app = mainwindow.QApplication([sys.argv[0] or "amora-agent"])
         self._app = app
         window = mainwindow.GeneDiseaseApp()
         window.hide()
@@ -976,3 +976,7 @@ def to_json(data: Dict[str, Any], *, pretty: bool = False) -> str:
         indent=2 if pretty else None,
         default=str,
     )
+
+
+# Compatibility for existing Python clients.
+Gene2DiseaseHeadlessRunner = AmoraHeadlessRunner

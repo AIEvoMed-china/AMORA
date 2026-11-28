@@ -2,7 +2,7 @@
 
 This module never fits a shared model across assays.  It standardizes completed
 per-omics differential/enrichment tables, performs explicit cross-layer tests,
-and prepares tables consumed by G2D's existing plotting functions.
+and prepares tables consumed by AMORA's existing plotting functions.
 """
 
 from __future__ import annotations

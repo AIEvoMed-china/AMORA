@@ -66,7 +66,7 @@ def _profile_cache_file(cache_key: Tuple[Any, ...]) -> Path:
     digest = hashlib.sha256(
         json.dumps(cache_key, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
-    root = Path(tempfile.gettempdir()) / "Gene2DiseaseTools" / "table_profile_cache"
+    root = Path(tempfile.gettempdir()) / "AMORA" / "table_profile_cache"
     if cache_writes_allowed('table_profile_directory'):
         root.mkdir(parents=True, exist_ok=True)
     return root / f"{digest}.json"

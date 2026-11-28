@@ -1,6 +1,6 @@
-"""Repository-local entry point for the Gene2DiseaseTools Agent CLI."""
+"""Compatibility entry point for the AMORA Agent CLI."""
 
-from Connect.agent.cli import main
+from amora_cli import main
 
 
 if __name__ == "__main__":

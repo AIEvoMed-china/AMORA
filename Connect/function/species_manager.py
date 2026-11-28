@@ -29,7 +29,14 @@ def _get_user_data_dir():
     base_dir = os.environ.get('LOCALAPPDATA') or os.path.join(
         os.path.expanduser('~'), 'AppData', 'Local'
     )
-    return os.path.join(base_dir, 'Gene2DiseaseTools')
+    data_dir = os.path.join(base_dir, 'AMORA')
+    legacy_dir = os.path.join(base_dir, 'Gene2DiseaseTools')
+    registry = os.path.join('sql', 'species_registry.json')
+    if not os.path.isfile(os.path.join(data_dir, registry)) and os.path.isfile(
+        os.path.join(legacy_dir, registry)
+    ):
+        return legacy_dir
+    return data_dir
 
 
 def _get_base_path():

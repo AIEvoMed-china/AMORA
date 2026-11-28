@@ -1,12 +1,12 @@
-# Gene2Disease Tools Knowledge Base
+# AMORA Knowledge Base
 
-Gene2Disease Tools is a PyQt desktop application for gene-disease association analysis, differential expression analysis, gene set enrichment, biological visualization, and software usage assistance through a user-provided AI API.
+AMORA (Agent-Mediated Omic Research and Analysis) is a PyQt desktop application for gene-disease association analysis, differential expression analysis, gene set enrichment, biological visualization, and software usage assistance through a user-provided AI API.
 
 ## Main Pages
 
 ### AI Assistant
 
-Purpose: provide a chat-style usage assistant and local Agent from a standalone page in the left page menu. The AI Assistant answers questions about how to use Gene2Disease Tools and can execute supported local tasks through white-listed tools.
+Purpose: provide a chat-style usage assistant and local Agent from a standalone page in the left page menu. The AI Assistant answers questions about how to use AMORA and can execute supported local tasks through white-listed tools.
 
 Location:
 - It appears as a standalone, prominent item in the left page menu.
@@ -48,9 +48,9 @@ Default model choices:
 - Custom...
 
 Local settings path:
-- Windows: %APPDATA%/Gene2DiseaseTools/ai_assistant_config.json
+- Windows: %LOCALAPPDATA%/AMORA/ai_assistant_config.json
 - The config file is outside the project repository, so normal project git uploads do not include the user's API key.
-- Conversation history path: %APPDATA%/Gene2DiseaseTools/ai_assistant_conversations.json
+- Conversation history path: %LOCALAPPDATA%/AMORA/ai_assistant_conversations.json
 - Conversation history is also outside the repository. It may contain chat text and local file paths, but it must not contain API key values.
 
 Current AI Assistant behavior:

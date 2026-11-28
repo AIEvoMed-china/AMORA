@@ -29,7 +29,7 @@ except ImportError:  # Support loading from the standalone ``function`` path.
 
 STRING_DEFAULT_API_BASE = "https://version-12-0.string-db.org/api"
 STRING_BULK_DOWNLOAD_BASE = "https://stringdb-downloads.org/download"
-STRING_CALLER_IDENTITY = "Gene2DiseaseTools"
+STRING_CALLER_IDENTITY = "AMORA"
 DEFAULT_MAX_NETWORK_NODES = 30000
 DEFAULT_MAX_NETWORK_EDGES = 500000
 STRING_MAPPING_COLUMNS = [
@@ -826,9 +826,13 @@ def query_string_ppi_network(
     batch_size = max(1, int(mapping_batch_size or 500))
     request_count = 0
     bulk_mapping_info: Dict[str, Any] = {}
-    bulk_cache_root = bulk_cache_dir or os.path.join(
-        tempfile.gettempdir(), "Gene2DiseaseTools", "string_bulk"
-    )
+    bulk_cache_root = bulk_cache_dir
+    if use_bulk and not bulk_cache_root:
+        temp_root = tempfile.gettempdir()
+        bulk_cache_root = os.path.join(temp_root, "AMORA", "string_bulk")
+        legacy_cache = os.path.join(temp_root, "Gene2DiseaseTools", "string_bulk")
+        if not os.path.isdir(bulk_cache_root) and os.path.isdir(legacy_cache):
+            bulk_cache_root = legacy_cache
     if use_bulk:
         mapping_url = _string_bulk_protein_info_url(str(profile.taxid), provider_release)
         bulk_mapping_info = _download_bulk_file(
